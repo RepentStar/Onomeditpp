@@ -142,8 +142,13 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe -ScriptBl
         '--exclude'   = 'f','file','d','dir','l','link','r','readonly','h','hidden','s','system'
     }
 
-          # 当前补全目标前一个参数（用于值型选项）
-      $last = $tokens[$tokens.Count - 1]
+      # 当前补全目标前一个参数（用于值型选项）
+      $prevIdx = if ($tokens.Count -gt 1 -and $tokens[-1] -eq $wordToComplete -and $wordToComplete -ne '') {
+          $tokens.Count - 2
+      } else {
+          $tokens.Count - 1
+      }
+      $last = if ($prevIdx -ge 0) { $tokens[$prevIdx] } else { '' }
       if ($valueMap.ContainsKey($last)) {
           $valueMap[$last] | Where-Object { $_ -like "$wordToComplete*" } |
               ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
@@ -407,6 +412,9 @@ mod tests {
         let pwsh = generate("pwsh").unwrap();
         assert!(pwsh.contains("Register-ArgumentCompleter -Native"));
         assert!(pwsh.contains("-CommandName onomedit, onomedit.exe"));
+        assert!(pwsh.contains("$prevIdx = if ($tokens.Count -gt 1 -and $tokens[-1] -eq $wordToComplete -and $wordToComplete -ne '')"));
+        assert!(pwsh.contains("$tokens.Count - 2"));
+        assert!(pwsh.contains("$last = if ($prevIdx -ge 0) { $tokens[$prevIdx] } else { '' }"));
         let psc = generate("psc").unwrap();
         assert!(psc.contains("Register-ArgumentCompleter -CommandName onomedit, onomedit.exe"));
         assert!(!psc.contains("Register-ArgumentCompleter -Native"));

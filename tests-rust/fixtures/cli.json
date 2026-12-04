@@ -215,8 +215,8 @@
     {
       "name": "completion_pwsh",
       "args": ["completion", "pwsh"],
-      "stdout_len": 2391,
-      "stdout_fnv1a64": "aa3cf24b2c9e1270"
+      "stdout_len": 2602,
+      "stdout_fnv1a64": "7907bf5df2b21ad1"
     },
     {
       "name": "completion_fish",

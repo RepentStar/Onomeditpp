@@ -655,14 +655,16 @@ mkdir -p ~/.config/fish/completions
 onomedit completion fish > ~/.config/fish/completions/onomedit.fish
 ```
 
+以下两种 PowerShell 补全方式选择其一加载：
+
 ```powershell
+# 推荐：PSCompletions 模块版本，候选项带中文提示
+onomedit completion psc > "$HOME\Documents\PowerShell\onomedit.psc.ps1"
+. "$HOME\Documents\PowerShell\onomedit.psc.ps1"
+
 # PowerShell 原生参数补全；将 dot-source 行加入 $PROFILE 可永久生效
 onomedit completion pwsh > "$HOME\Documents\PowerShell\onomedit.ps1"
 . "$HOME\Documents\PowerShell\onomedit.ps1"
-
-# PSCompletions 模块版本，候选项带中文提示
-onomedit completion psc > "$HOME\Documents\PowerShell\onomedit.psc.ps1"
-. "$HOME\Documents\PowerShell\onomedit.psc.ps1"
 ```
 
 补全同时支持 `onomedit` 和 `onomedit.exe`。
