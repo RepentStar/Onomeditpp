@@ -636,7 +636,7 @@ onomedit gui
 
 ```powershell
 onomedit version
-# onomedit R0.1.1
+# onomedit R0.1.2
 ```
 
 ### `completion SHELL`
