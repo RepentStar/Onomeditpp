@@ -842,4 +842,4 @@ pwsh scripts/e2e_release.ps1
 
 ## 许可证
 
-Onomedit 使用 [MIT License](LICENSE)。
+Onomedit 使用 [GPL-3.0 License](LICENSE)。

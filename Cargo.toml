@@ -10,7 +10,7 @@ resolver = "2"
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
-license = "MIT"
+license = "GPL-3.0-or-later"
 authors = ["RepentStar <repent@repent.top>"]
 repository = "https://github.com/RepentStar/Onomeditpp"
 
