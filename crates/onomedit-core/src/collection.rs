@@ -19,7 +19,8 @@ pub fn read_stream_paths(reader: impl BufRead) -> io::Result<Vec<String>> {
         .collect()
 }
 
-/// With `recursive`, insert `**` before the final glob segment unless already present.
+/// `**` is recursive when it occupies a whole path segment. With `recursive`,
+/// insert it before the final glob segment unless already present.
 /// Explicit file and directory paths are left unchanged.
 pub fn collect_paths(raw_paths: &[String], recursive: bool) -> Vec<PathBuf> {
     collect(raw_paths, recursive, false)
@@ -45,18 +46,30 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
     };
     for raw in raw_paths {
         if has_magic(raw) {
-            let pattern = if recursive
+            let mut pattern = normalize_glob(raw);
+            if recursive
                 && !Path::new(raw)
                     .components()
                     .any(|part| part.as_os_str() == "**")
             {
-                let (parent, name) = raw
+                let name_start = pattern
+                    .trim_end_matches(std::path::is_separator)
                     .rfind(std::path::is_separator)
-                    .map_or(("", raw.as_str()), |index| raw.split_at(index + 1));
-                format!("{parent}**/{name}")
-            } else {
-                raw.clone()
-            };
+                    .map_or(0, |index| index + 1);
+                pattern.insert_str(name_start, "**/");
+            }
+            let base = without_trailing_globstars(&pattern);
+            if base.len() < pattern.len() {
+                // The glob crate yields only descendant directories for a terminal `**`.
+                // Match explicit starting directories, then use `**/*` for descendants.
+                if !base.is_empty() {
+                    if let Ok(matches) = glob_with(base, options) {
+                        output.extend(matches.filter_map(Result::ok).filter(|path| exists(path)));
+                    }
+                }
+                let end = pattern.trim_end_matches(std::path::is_separator).len();
+                pattern.insert_str(end, "/*");
+            }
             if let Ok(matches) = glob_with(&pattern, options) {
                 output.extend(matches.filter_map(Result::ok).filter(|path| exists(path)));
             }
@@ -72,6 +85,48 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
 
 fn has_magic(path: &str) -> bool {
     path.contains(['*', '?', '['])
+}
+
+fn normalize_glob(pattern: &str) -> String {
+    let mut normalized = String::with_capacity(pattern.len());
+    for part in pattern.split_inclusive(std::path::is_separator) {
+        if !part.contains("**") || part.trim_end_matches(std::path::is_separator) == "**" {
+            normalized.push_str(part);
+            continue;
+        }
+        let mut chars = part.chars().peekable();
+        while let Some(ch) = chars.next() {
+            normalized.push(ch);
+            match ch {
+                // Consecutive stars within a name pattern match the same as one star.
+                '*' => while chars.next_if_eq(&'*').is_some() {},
+                '[' => {
+                    normalized.extend(chars.next_if_eq(&'!'));
+                    // The first character in a class can be a literal `]`.
+                    normalized.extend(chars.next());
+                    for member in chars.by_ref() {
+                        normalized.push(member);
+                        if member == ']' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    normalized
+}
+
+fn without_trailing_globstars(mut pattern: &str) -> &str {
+    while let Some(parent) = pattern
+        .trim_end_matches(std::path::is_separator)
+        .strip_suffix("**")
+        .filter(|parent| parent.is_empty() || parent.ends_with(std::path::is_separator))
+    {
+        pattern = parent;
+    }
+    pattern
 }
 
 pub fn expand_subdirs(items: Vec<PathItem>, depth: i32) -> Vec<PathItem> {
@@ -411,8 +466,11 @@ mod tests {
         {
             fs::write(path, "content").unwrap();
         }
-        for pattern in ["report*.docx", "**/report*.docx"] {
-            let paths = collect_paths(&[root.join(pattern).to_string_lossy().into_owned()], true);
+        for (pattern, recursive) in [("report*.docx", true), ("**/report*.docx", false)] {
+            let paths = collect_paths(
+                &[root.join(pattern).to_string_lossy().into_owned()],
+                recursive,
+            );
             assert_eq!(paths.len(), expected.len());
             assert_eq!(
                 paths.into_iter().collect::<HashSet<_>>(),
@@ -426,6 +484,36 @@ mod tests {
             ),
             vec![expected[0].clone()]
         );
+    }
+
+    #[test]
+    fn globstars_recurse_only_as_whole_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("sub/deep")).unwrap();
+        for name in ["root.txt", "sub/one.txt", "sub/deep/two.txt"] {
+            fs::write(root.join(name), "content").unwrap();
+        }
+        let descendants = &["sub", "sub/deep", "sub/deep/two.txt", "sub/one.txt"];
+        let cases: &[(&str, bool, &[&str])] = &[
+            ("**.txt", false, &["root.txt"]),
+            ("**/sub/*.txt", true, &["sub/one.txt"]),
+            ("sub/**", false, descendants),
+            ("sub/**/**", false, descendants),
+            ("s?b/**/", false, &["sub", "sub/deep"]),
+            ("s?b/*/", true, &["sub/deep"]),
+            #[cfg(windows)]
+            (r"sub\**\*.txt", false, &["sub/one.txt", "sub/deep/two.txt"]),
+        ];
+        for &(pattern, recursive, expected) in cases {
+            let input = root.join(pattern).to_string_lossy().into_owned();
+            let mut actual = collect_paths(&[input], recursive);
+            actual.sort();
+            let mut expected: Vec<_> = expected.iter().map(|name| root.join(name)).collect();
+            expected.sort();
+            assert_eq!(actual, expected, "{pattern}");
+        }
+        assert_eq!(normalize_glob("x***[]**]**.txt"), "x*[]**]*.txt");
     }
 
     #[test]

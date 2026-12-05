@@ -102,7 +102,7 @@ impl Default for Config {
             enable_envvars: true,
             enable_auto_rules: true,
             expand_subdirs: true,
-            subdirs_depth: 10,
+            subdirs_depth: 0,
             exclude: ExcludeOptions::default(),
             preview: PreviewOptions::default(),
             safety: SafetyOptions::default(),
@@ -368,10 +368,13 @@ mod tests {
 
     #[test]
     fn defaults_and_missing_fields() {
+        assert!(Config::default().expand_subdirs);
+        assert_eq!(Config::default().subdirs_depth, 0);
         let config = from_value(serde_json::json!({"editor": "vim", "unknown": 1})).unwrap();
         assert_eq!(config.editor, "vim");
         assert_eq!(config.path_type, PathType::Stem);
         assert!(config.exclude.hidden);
+        assert_eq!(config.subdirs_depth, 0);
         assert_eq!(config.language, "zh-CN");
     }
 

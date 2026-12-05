@@ -530,7 +530,7 @@ impl OnomeditApp {
             }
             ui.label(language.text("层级:"));
             if ui
-                .add(egui::DragValue::new(&mut self.depth).range(1..=99))
+                .add(egui::DragValue::new(&mut self.depth).range(0..=99))
                 .changed()
             {
                 self.refresh_paths();

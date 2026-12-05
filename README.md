@@ -143,33 +143,30 @@ onomedit rename "*.jpg" "*.png"         # 同时匹配两类，推荐写法
 
 ### 递归匹配通配符
 
-添加 `-r` 或 `--recursive`，即可在模式所在目录及所有子目录中搜索匹配项。例如，递归修改测试目录下的所有 `report*.docx` 文件名：
+独占一个路径段的 `**` 匹配零层或任意多层目录。`./**/*.txt` 搜索当前目录及各层子目录，`./sub/**` 匹配 `sub` 本身及各层子项。写在同一个名称里的 `**` 按普通通配符处理，例如 `./**.txt` 等效于 `./*.txt`，如果想递归搜索匹配当前位置下所有 `.txt` 文件请用 `-r`
+
+`-r` 或 `--recursive` 会在通配符模式的最后一个路径段前插入 `**`。例如，`-r './src/*.txt'` 等效于 `'./src/**/*.txt'`。模式已有独立的 `**` 时沿用原模式，显式文件和目录路径直接进入目录展开步骤
 
 ```powershell
+onomedit rename './*.txt' -r --dry-run
+onomedit rename "C:\test_files\**\report*.docx" --dry-run
 onomedit rename "C:\test_files\report*.docx" -r --dry-run
-
-# 在编辑器中修改名称并检查预览后，去掉 --dry-run 执行
-onomedit rename "C:\test_files\report*.docx" -r
+onomedit rename './**/*.txt' --depth 0 --dry-run
 ```
 
-默认 `stem` 模式保留 `.docx` 扩展名，每个文件仍在原目录中改名。通配符请加引号，避免被 shell 提前展开
+默认 `stem` 模式保留 `.docx` 扩展名，每个文件仍在原目录中改名。通配符请加引号，避免被 shell 提前展开。确认预览后，去掉 `--dry-run` 执行
 
-递归匹配不受 `--depth` 或配置 `subdirs_depth` 限制，也支持显式的 `**` 模式：
-
-```powershell
-onomedit rename "*.docx" --recursive
-onomedit rename "C:\test_files\**\report*.docx" -r --dry-run
-```
-
-该参数只影响通配符匹配；显式文件路径保持不变，目录路径仍按下面的展开层级设置处理
+> [!IMPORTANT]
+> **匹配**和**展开**是两回事，Onomedit 先进行匹配，再对匹配好的目标进行展开
+> `--depth` 和 `subdirs_depth` 只控制匹配完成后如何处理目录项
 
 ### 目录和展开层级
 
-默认会展开目录，配置深度为 10：
+内建配置启用目录展开，深度为 `0`。例如，`onomedit rename './*'` 会选中当前目录的直接子项，包括文件和目录
 
-- `0`：不展开，目录本身作为一个待改名项目
-- `1`：目录的直接子项
-- `2`：直接子项及再下一层，以此类推
+- `0` 保留目录本身
+- `1` 用直接子项替换目录
+- `N` 用第 1 到第 `N` 层的子项替换目录
 
 ```powershell
 onomedit rename .\照片                       # 使用配置中的展开设置
@@ -178,7 +175,7 @@ onomedit rename .\照片 --depth 3 --dry-run   # 最多展开三层
 onomedit rename .\照片 --depth 0             # 修改“照片”目录本身
 ```
 
-只要显式使用 `--depth`，本次就会临时开启目录展开；它不会修改持久配置
+`--depth N` 在本次操作中覆盖配置深度并开启目录展开。省略该参数时，按配置文件中的 `expand_subdirs` 和 `subdirs_depth` 处理
 
 ### 剪贴板
 
@@ -216,6 +213,8 @@ Get-ChildItem -File -Name *.jpg | onomedit rename
 空管道会中止，不会回退剪贴板。文件名包含换行时不适合逐行管道输入
 
 ## `rename`：完整参数参考
+
+运行 `onomedit rename --help` 查看命令帮助
 
 ```text
 onomedit rename [--dry-run] [--no-editor]
@@ -329,11 +328,11 @@ onomedit rename a.jpg b.jpg c.jpg --reverse
 
 ### `-r` / `--recursive`
 
-递归匹配 glob 模式，搜索模式所在目录及任意层级的子目录，沿用现有的排除、去重和排序规则。不加此参数时，`*` 仍只匹配单层目录。详见[递归匹配通配符](#递归匹配通配符)
+在普通通配符模式的最后一个路径段前插入 `**`。详见[递归匹配通配符](#递归匹配通配符)
 
 ### `--depth N`
 
-临时设置非负目录搜索深度，并隐式开启目录展开
+临时覆盖匹配后的目录展开深度，并开启目录展开。内建深度为 `0`，保留目录本身
 
 ```powershell
 onomedit rename .\素材 --depth 0
@@ -644,7 +643,7 @@ onomedit completion pwsh > "$HOME\Documents\PowerShell\onomedit.ps1"
 | `enable_envvars`    | `true`    | 占位符开关                                      |
 | `enable_auto_rules` | `true`    | `auto_rules` 开关                               |
 | `expand_subdirs`    | `true`    | 是否展开输入目录                                |
-| `subdirs_depth`     | `10`      | 展开层级；`0` 表示不展开                        |
+| `subdirs_depth`     | `0`       | 匹配后的目录展开层级，`0` 保留目录本身          |
 | `exclude.files`     | `false`   | 排除普通文件                                    |
 | `exclude.dirs`      | `false`   | 排除目录                                        |
 | `exclude.symlinks`  | `true`    | 排除符号链接                                    |
@@ -742,7 +741,7 @@ onomedit config set editor_timeout 600
 
 ### glob 没匹配到文件
 
-检查当前目录、引号和模式。跨平台推荐 `"*.jpg" "*.png"`，不要用 `*.{jpg,png}`。`*` 不递归；目录递归请传目录并用 `--depth`
+检查当前目录、引号和模式。跨平台匹配多种扩展名可并列传入 `"*.jpg" "*.png"`。搜索多层目录时使用 `"**/*.jpg"` 或 `-r "*.jpg"`
 
 ### 管道输入无法解析
 

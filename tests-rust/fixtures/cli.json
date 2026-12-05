@@ -108,7 +108,7 @@
     },
     {
       "name": "rename_help_surface",
-      "args": ["help", "rename"],
+      "args": ["rename", "--help"],
       "exit_code": 0,
       "stdout_contains": [
         "文件/目录路径",
@@ -122,6 +122,8 @@
         "-r",
         "--recursive",
         "--depth",
+        "独立的 ** 匹配零层或任意多层目录",
+        "内建默认 0",
         "--exclude"
       ],
       "stderr": ""
@@ -185,10 +187,10 @@
     {
       "name": "help_rename",
       "args": ["help", "rename"],
-      "stdout_len": 2374,
-      "stdout_fnv1a64": "49d6f1755c506a8c",
-      "stdout_windows_len": 2412,
-      "stdout_windows_fnv1a64": "eca039dac3b426bc"
+      "stdout_len": 2513,
+      "stdout_fnv1a64": "ca35fc950a0c625a",
+      "stdout_windows_len": 2553,
+      "stdout_windows_fnv1a64": "64c803afe2960064"
     },
     {
       "name": "help_restore",
@@ -211,10 +213,10 @@
       "args": ["config"],
       "normalize_config_path": true,
       "normalize_editor": true,
-      "stdout_len": 740,
-      "stdout_fnv1a64": "08f6b39cba0376fa",
-      "stdout_windows_len": 779,
-      "stdout_windows_fnv1a64": "80c33a42501ccebd"
+      "stdout_len": 739,
+      "stdout_fnv1a64": "92f90a5aed92c441",
+      "stdout_windows_len": 778,
+      "stdout_windows_fnv1a64": "5939ce754d0e23f8"
     },
     {
       "name": "completion_bash",
@@ -544,10 +546,10 @@
       "args": ["config"],
       "normalize_config_path": true,
       "normalize_editor": true,
-      "stdout_len": 740,
-      "stdout_fnv1a64": "08f6b39cba0376fa",
-      "stdout_windows_len": 779,
-      "stdout_windows_fnv1a64": "80c33a42501ccebd",
+      "stdout_len": 739,
+      "stdout_fnv1a64": "92f90a5aed92c441",
+      "stdout_windows_len": 778,
+      "stdout_windows_fnv1a64": "5939ce754d0e23f8",
       "backup_equals_initial": true,
       "config_unchanged": false
     },
@@ -557,10 +559,10 @@
       "args": ["config"],
       "normalize_config_path": true,
       "normalize_editor": false,
-      "stdout_len": 744,
-      "stdout_fnv1a64": "73d38f50204249db",
-      "stdout_windows_len": 783,
-      "stdout_windows_fnv1a64": "c79dff27bd4333d0",
+      "stdout_len": 743,
+      "stdout_fnv1a64": "cb4540583f413a52",
+      "stdout_windows_len": 782,
+      "stdout_windows_fnv1a64": "79a91c5ea6b5a9b3",
       "backup_equals_initial": false,
       "config_unchanged": true
     }

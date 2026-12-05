@@ -483,6 +483,101 @@ fn recursive_rename_matches_reports_independently_of_depth_without_saving_config
 }
 
 #[test]
+fn rename_globs_and_depth_select_the_expected_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("files");
+    let config_root = directory.path().join("config");
+    fs::create_dir_all(root.join("sub/deep")).unwrap();
+    for path in ["root.txt", "notes.md", "sub/one.txt", "sub/deep/two.txt"] {
+        fs::write(root.join(path), "original").unwrap();
+    }
+
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_onomedit-cli"));
+        command
+            .current_dir(&root)
+            .env("APPDATA", &config_root)
+            .env("XDG_CONFIG_HOME", &config_root)
+            .env("HOME", &config_root);
+        command
+    };
+    let check = |args: &[&str], expected: &[&str]| {
+        let output = run_command(
+            command()
+                .args(["rename", "--no-editor", "--dry-run"])
+                .args(args),
+            None,
+        );
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut paths: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| line.split_once("  →  "))
+            .map(|(path, _)| {
+                let path = Path::new(path);
+                path.strip_prefix(".").unwrap_or(path)
+            })
+            .collect();
+        paths.sort();
+        let mut expected: Vec<_> = expected.iter().map(Path::new).collect();
+        expected.sort();
+        assert_eq!(paths, expected, "{args:?}: {stdout}");
+    };
+
+    let all_text = &["root.txt", "sub/one.txt", "sub/deep/two.txt"];
+    let direct_children = &["sub/one.txt", "sub/deep"];
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["./*"], &["root.txt", "notes.md", "sub"]),
+        (&["./*.txt"], &["root.txt"]),
+        (&["./**/*.txt"], all_text),
+        (&["./**.txt"], &["root.txt"]),
+        (&["-r", "*.txt"], all_text),
+        (&["-r", "./sub/*.txt"], &["sub/one.txt", "sub/deep/two.txt"]),
+        (&["-r", "./**/sub/*.txt"], &["sub/one.txt"]),
+        (&["./**/*.txt", "--depth", "0"], all_text),
+        (&["-r", "./sub"], &["sub"]),
+        (&["./sub", "--depth", "1"], direct_children),
+        (
+            &["./sub/**"],
+            &["sub", "sub/one.txt", "sub/deep", "sub/deep/two.txt"],
+        ),
+        (
+            &["**"],
+            &[
+                "root.txt",
+                "notes.md",
+                "sub",
+                "sub/one.txt",
+                "sub/deep",
+                "sub/deep/two.txt",
+            ],
+        ),
+    ];
+    for &(args, paths) in cases {
+        check(args, paths);
+    }
+
+    for (key, value) in [("subdirs_depth", "2"), ("expand_subdirs", "false")] {
+        assert!(
+            run_command(command().args(["config", "set", key, value]), None)
+                .status
+                .success()
+        );
+    }
+    check(&["./sub"], &["sub"]);
+    check(&["./sub", "--depth", "1"], direct_children);
+    check(
+        &["./sub", "--depth", "2"],
+        &["sub/one.txt", "sub/deep", "sub/deep/two.txt"],
+    );
+    check(&["./sub"], &["sub"]);
+}
+
+#[test]
 fn rust_cli_rename_history_restore_workflow() {
     let directory = tempfile::tempdir().unwrap();
     let config_root = directory.path().join("config");

@@ -115,6 +115,8 @@ enum ConfigAction {
 struct RenameArgs {
     /// 文件/目录路径（可含通配符）；缺省读剪贴板或 stdin 管道
     paths: Vec<String>,
+    #[arg(long, help = "显示 rename 帮助")]
+    help: bool,
     #[arg(long, help = "仅预览（差异/距离），不执行")]
     dry_run: bool,
     #[arg(long, help = "跳过编辑器（直接应用规则）")]
@@ -134,10 +136,13 @@ struct RenameArgs {
     #[arg(
         short,
         long,
-        help = "递归匹配通配符：搜索模式所在目录及所有子目录（不受 --depth 限制）"
+        help = "在通配符模式的最后一个路径段前插入 **（已有独立 ** 时沿用原模式）"
     )]
     recursive: bool,
-    #[arg(long, help = "临时目录搜索深度；指定时开启子文件夹展开")]
+    #[arg(
+        long,
+        help = "指定匹配后的目录展开深度并开启展开（内建默认 0，保留目录本身）"
+    )]
     depth: Option<i32>,
     #[arg(
         long,
@@ -197,6 +202,7 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
     match cli.command {
         Command::Help { topic } => command_help(topic.as_deref()),
         Command::Config { action } => command_config(action),
+        Command::Rename(args) if args.help => command_help(Some("rename")),
         Command::Rename(args) => command_rename(args),
         Command::Restore { all, partial, yes } => command_restore(all, partial, yes),
         Command::History { all } => command_history(all),
@@ -558,7 +564,8 @@ options:
                        [paths ...]
 
 把文件名列表写入临时文件并拉起编辑器；用户修改保存后读回并批量重命名。
-路径可含通配符；不提供路径时从剪贴板读取；若 stdin 来自管道则读其行作路径。
+路径可含通配符。* 匹配单个路径段内的名称，独立的 ** 匹配零层或任意多层目录。
+省略路径时从剪贴板或 stdin 管道读取。
 
 positional arguments:
   paths                 文件/目录路径（可含通配符）；缺省读剪贴板或 stdin 管道
@@ -574,8 +581,9 @@ options:
   --sort-by KEY         临时重命名顺序：default 原顺序、name 名称、path 路径、mtime 修改时间、ctime
                         创建时间、size 大小
   --reverse             临时反转重命名顺序：与 --sort-by 组合时按排序键降序，否则反转原顺序
-  -r, --recursive       递归匹配通配符：搜索模式所在目录及所有子目录（不受 --depth 限制）
-  --depth N             临时目录搜索深度：1 = 直接子项，0 = 不展开；指定时临时开启子文件夹展开
+  -r, --recursive       在通配符模式的最后一个路径段前插入 **（已有独立 ** 时沿用原模式）
+  --depth N             覆盖配置并开启匹配后的目录展开。内建默认 0，保留目录本身
+                        1 用直接子项替换目录，N 用第 1 到第 N 层的子项替换目录
   --exclude TYPE [TYPE ...]
                         临时排除路径类型（可多次/多值）：f/file 文件、d/dir 目录、l/link
                         符号链接、r/readonly 只读、h/hidden 隐藏、s/system 系统；在现有配置
@@ -690,7 +698,8 @@ Examples:
                        [paths ...]
 
 Write names to an edit file, open it in your editor, then apply the saved names.
-Paths may include globs; input defaults to the clipboard or piped stdin.
+In globs, * matches within one path segment and a standalone ** matches zero or more directory levels.
+Input defaults to the clipboard or piped stdin.
 
 options:
   --dry-run      Preview without applying
@@ -701,8 +710,10 @@ options:
   --timeout      Editor wait timeout in seconds
   --sort-by      Temporary rename order
   --reverse      Reverse the rename order
-  -r, --recursive  Match globs in their folder and all subfolders (independent of --depth)
-  --depth        Temporary folder expansion depth
+  -r, --recursive  Insert ** before the final segment of globs without a standalone **
+  --depth N      Override the configured depth and expand matched directories
+                 The built-in default is 0, which keeps the directory itself.
+                 Depth N replaces the directory with entries at levels 1 through N.
   --exclude      Temporarily exclude path types"#
         }
         Some("restore") => {
@@ -1296,6 +1307,5 @@ mod tests {
         assert!(Cli::try_parse_from(["onomedit", "rename", "a", "--path-type", "bad"]).is_err());
         assert!(Cli::try_parse_from(["onomedit", "completion", "bad"]).is_err());
         assert!(Cli::try_parse_from(["onomedit", "--help"]).is_err());
-        assert!(Cli::try_parse_from(["onomedit", "rename", "--help"]).is_err());
     }
 }
