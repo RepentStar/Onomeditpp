@@ -21,8 +21,12 @@ const WINDOW_TITLE: &str = "Onomedit - 批量重命名";
 
 pub fn run() -> eframe::Result<()> {
     let language = Language::from_code(&config::load().language);
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/onomedit.png"))
+        .expect("the embedded Onomedit window icon must be a valid PNG");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 640.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 640.0])
+            .with_icon(icon),
         ..eframe::NativeOptions::default()
     };
     eframe::run_native(
