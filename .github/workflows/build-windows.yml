@@ -29,12 +29,16 @@ jobs:
       - name: Build CLI-only Rust release
         run: cargo build --locked --release --no-default-features --bin onomedit-cli
 
+      - name: Build GUI-only Rust release
+        run: cargo build --locked --release --bin onomedit-gui
+
       - name: Stage release artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/onomedit.exe dist/onomedit.exe
           Copy-Item target/release/onomedit-cli.exe dist/onomedit-cli.exe
+          Copy-Item target/release/onomedit-gui.exe dist/onomedit-gui.exe
 
       - name: Test packaged executables
         shell: pwsh
@@ -47,6 +51,7 @@ jobs:
           path: |
             dist/onomedit.exe
             dist/onomedit-cli.exe
+            dist/onomedit-gui.exe
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -55,5 +60,6 @@ jobs:
           files: |
             dist/onomedit.exe
             dist/onomedit-cli.exe
+            dist/onomedit-gui.exe
           generate_release_notes: true
           fail_on_unmatched_files: true

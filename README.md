@@ -16,12 +16,13 @@ Onomedit 把待改名称写进临时文件，每行一个。你可以在记事�
 
 ### 使用 Windows 预编译程序
 
-从 [GitHub Releases](https://github.com/RepentStar/Onomeditpp/releases) 下载所需版本。两个版本都可直接运行，无需安装 Python 或额外的 GUI 依赖
+从 [GitHub Releases](https://github.com/RepentStar/Onomeditpp/releases) 下载所需版本。三个版本都可直接运行，无需安装 Python 或额外的 GUI 依赖
 
-| 文件               | 使用方式                                                 |
-| ------------------ | -------------------------------------------------------- |
-| `onomedit.exe`     | 双击打开 GUI，支持文件拖拽，也可在终端使用 CLI。         |
-| `onomedit-cli.exe` | 体积较小的纯命令行版本，在终端中以 `onomedit-cli` 运行。 |
+| 文件               | 使用方式                                                           |
+| ------------------ | ------------------------------------------------------------------ |
+| `onomedit.exe`     | GUI + CLI 完整版，双击启动 GUI 时会附带一个控制台窗口              |
+| `onomedit-cli.exe` | 体积较小的纯命令行版本，在终端中以 `onomedit-cli` 运行             |
+| `onomedit-gui.exe` | 纯 GUI 版，双击打开 GUI 且不弹终端窗口，支持文件拖拽，不支持命令行 |
 
 把下载的程序放进 `PATH` 中的目录，即可在任意终端调用。下文的命令以 `onomedit` 为例。自行编译见[从源码运行](#从源码运行)
 
@@ -576,7 +577,7 @@ onomedit history --all    # 当前历史日志中的全部记录
 onomedit gui
 ```
 
-`onomedit.exe` 默认包含基于 egui 的 GUI 和原生拖拽支持；双击或不带参数运行也会打开 GUI。`onomedit-cli.exe` 不包含 GUI，执行此命令时会返回明确的不可用提示
+`onomedit.exe` 默认包含基于 egui 的 GUI 和原生拖拽支持；双击或不带参数运行也会打开 GUI。`onomedit-cli.exe` 不包含 GUI，执行此命令时会返回明确的不可用提示。`onomedit-gui.exe` 只提供 GUI，双击直接显示界面且不弹终端窗口
 
 ### `version`
 
@@ -756,7 +757,7 @@ onomedit config set exclude.hidden false
 
 ### GUI 无法启动或无法拖拽
 
-确认使用的是完整版 `onomedit.exe`，而不是 `onomedit-cli.exe`。从源码运行时不要关闭默认 feature：
+确认使用的是完整版 `onomedit.exe` 或纯 GUI 版 `onomedit-gui.exe`，而不是 `onomedit-cli.exe`。从源码运行时不要关闭默认 feature：
 
 ```powershell
 cargo run -p onomedit --bin onomedit -- gui
@@ -814,6 +815,7 @@ cargo test --workspace --no-default-features
 ```powershell
 cargo build --locked --release --bin onomedit
 cargo build --locked --release --no-default-features --bin onomedit-cli
+cargo build --locked --release --bin onomedit-gui
 pwsh scripts/e2e_release.ps1
 ```
 

@@ -8,7 +8,7 @@ fn main() {
 
     embed_resource::compile_for(
         "assets/onomedit.rc",
-        ["onomedit", "onomedit-cli"],
+        ["onomedit", "onomedit-cli", "onomedit-gui"],
         embed_resource::NONE,
     )
     .manifest_required()

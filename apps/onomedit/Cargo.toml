@@ -33,3 +33,7 @@ required-features = ["gui"]
 name = "onomedit-cli"
 path = "src/bin/onomedit-cli.rs"
 
+[[bin]]
+name = "onomedit-gui"
+path = "src/bin/onomedit-gui.rs"
+required-features = ["gui"]
