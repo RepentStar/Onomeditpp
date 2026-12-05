@@ -72,6 +72,8 @@ enum Command {
         all: bool,
         #[arg(long)]
         partial: bool,
+        #[arg(long)]
+        yes: bool,
     },
     /// 查看重命名日志
     #[command(disable_help_flag = true)]
@@ -196,7 +198,7 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
         Command::Help { topic } => command_help(topic.as_deref()),
         Command::Config { action } => command_config(action),
         Command::Rename(args) => command_rename(args),
-        Command::Restore { all, partial } => command_restore(all, partial),
+        Command::Restore { all, partial, yes } => command_restore(all, partial, yes),
         Command::History { all } => command_history(all),
         Command::Gui => {
             if gui_available {
@@ -282,7 +284,7 @@ fn compatible_parse_error(arguments: &[OsString]) -> Option<String> {
             let unexpected = args
                 .iter()
                 .skip(1)
-                .filter(|argument| !matches!(argument.as_str(), "--all" | "--partial"))
+                .filter(|argument| !matches!(argument.as_str(), "--all" | "--partial" | "--yes"))
                 .cloned()
                 .collect::<Vec<_>>();
             (!unexpected.is_empty()).then(|| {
@@ -589,17 +591,20 @@ options:
   dir /b *.jpg | onomedit rename  从管道读入路径（编辑模式下重命名）"#
         }
         Some("restore") => {
-            r#"usage: onomedit restore [--all] [--partial]
+            r#"usage: onomedit restore [--all] [--partial] [--yes]
 
 按日志反向恢复：默认恢复最近一次；--all 恢复全部历史；--partial 在编辑器中筛选日志行。
+无参数和 --all 在执行前显示条数并请求 [y/N] 确认；--yes 跳过确认。
 
 options:
   --all      恢复全部历史
   --partial  恢复部分（编辑器筛选日志行）
+  --yes      跳过恢复确认
 
 示例:
   onomedit restore
   onomedit restore --all
+  onomedit restore --all --yes
   onomedit restore --partial"#
         }
         Some("version") => {
@@ -701,7 +706,7 @@ options:
   --exclude      Temporarily exclude path types"#
         }
         Some("restore") => {
-            "usage: onomedit restore [--all] [--partial]\n\nRestore the latest rename, all history, or entries selected in an editor."
+            "usage: onomedit restore [--all] [--partial] [--yes]\n\nRestore the latest rename, all history, or entries selected in an editor.\nDefault and --all modes show the entry count and ask for [y/N] confirmation; --yes skips confirmation."
         }
         Some("version") => "usage: onomedit version\n\nShow the version.",
         Some(_) => return None,
@@ -1026,7 +1031,7 @@ fn print_outcome(outcome: PipelineOutcome) -> i32 {
     i32::from(!outcome.result.failed.is_empty())
 }
 
-fn command_restore(all: bool, partial: bool) -> i32 {
+fn command_restore(all: bool, partial: bool, yes: bool) -> i32 {
     let logger = RenameLogger::new(config::log_dir());
     let selected_lines = if partial {
         match edit_restore_lines(&logger) {
@@ -1039,6 +1044,38 @@ fn command_restore(all: bool, partial: bool) -> i32 {
     } else {
         None
     };
+    if !partial && !yes {
+        let count = if all {
+            logger.read_history()
+        } else {
+            logger.read_last()
+        }
+        .len();
+        match current() {
+            Language::ZhCn => output_line!("本次将恢复 {count} 条记录"),
+            Language::EnUs => output_line!("Entries to restore: {count}"),
+        }
+        match current() {
+            Language::ZhCn => print!("确认执行恢复? [y/N] "),
+            Language::EnUs => print!("Proceed with restore? [y/N] "),
+        }
+        if let Err(error) = io::stdout().flush() {
+            localized_error(&error);
+            return 1;
+        }
+        let mut response = String::new();
+        if let Err(error) = io::stdin().read_line(&mut response) {
+            localized_error(&error);
+            return 1;
+        }
+        if !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            match current() {
+                Language::ZhCn => output_line!("已取消恢复"),
+                Language::EnUs => output_line!("Restore cancelled"),
+            }
+            return 0;
+        }
+    }
     match restore(&logger, all, selected_lines.as_deref()) {
         Ok(result) => {
             match current() {

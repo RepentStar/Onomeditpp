@@ -189,7 +189,7 @@ fn absolute_cli_edit_move_and_restore_from_another_directory() {
         String::from_utf8_lossy(&applied.stderr)
     );
     assert_eq!(fs::read_to_string(&target).unwrap(), "payload");
-    let restored = cli(dir.path(), &["restore"], None);
+    let restored = cli(dir.path(), &["restore", "--yes"], None);
     assert!(
         restored.status.success(),
         "{}",
@@ -531,13 +531,24 @@ fn rust_cli_rename_history_restore_workflow() {
         format!("{}<-->{}", source.display(), renamed.display())
     );
 
-    let restored = run(&["restore"], &config_root, None);
+    let cancelled = run(&["restore"], &config_root, None);
+    assert!(cancelled.status.success());
+    assert_eq!(
+        String::from_utf8(cancelled.stdout)
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "本次将恢复 1 条记录\n确认执行恢复? [y/N] 已取消恢复\n"
+    );
+    assert!(!source.exists());
+    assert_eq!(fs::read_to_string(&renamed).unwrap(), "payload");
+
+    let restored = run(&["restore", "--all"], &config_root, Some("y\n"));
     assert!(restored.status.success());
     assert_eq!(
         String::from_utf8(restored.stdout)
             .unwrap()
             .replace("\r\n", "\n"),
-        "恢复完成: 成功 1 / 失败 0 / 无变化 0 / 总计 1\n"
+        "本次将恢复 1 条记录\n确认执行恢复? [y/N] 恢复完成: 成功 1 / 失败 0 / 无变化 0 / 总计 1\n"
     );
     assert_eq!(fs::read_to_string(&source).unwrap(), "payload");
     assert!(!renamed.exists());

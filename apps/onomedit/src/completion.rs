@@ -22,7 +22,7 @@ _onomedit()
             ;;
 
         restore)
-            comps="--all --partial"
+            comps="--all --partial --yes"
             ;;
 
         history)
@@ -101,7 +101,7 @@ _onomedit() {
                 '*:文件:_files'
             ;;
         restore)
-            _arguments -s '--all[恢复全部历史]' '--partial[编辑器筛选日志行]'
+            _arguments -s '--all[恢复全部历史]' '--partial[编辑器筛选日志行]' '--yes[跳过恢复确认]'
             ;;
         history)
             _arguments -s '--all[查看全部历史]'
@@ -162,7 +162,7 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe -ScriptBl
               $candidates = '--dry-run','--no-editor','--absolute','--multi-tab','--reverse','-r','--recursive',
                   '--timeout','--depth','--sort-by','--exclude','--path-type'
           }
-          'restore' { $candidates = '--all','--partial' }
+          'restore' { $candidates = '--all','--partial','--yes' }
           'history' { $candidates = '--all' }
           'config'  { $candidates = 'set','set-editor','reset' }
           'completion' { $candidates = 'bash','zsh','pwsh','fish','psc' }
@@ -203,6 +203,7 @@ complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l depth -r -d '
 
 complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l all -d '--all'
 complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l partial -d '--partial'
+complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l yes -d '--yes'
 
 complete -c onomedit -f -n '__fish_seen_subcommand_from history' -l all -d '--all'
 
@@ -307,7 +308,7 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe -ScriptBlock {
     switch ($cmd) {
         ''           { $candidates = $commands }
         'rename'     { $candidates = $renameOpts }
-        'restore'    { $candidates = @(@{ name='--all'; tip='恢复全部历史' }, @{ name='--partial'; tip='用编辑器筛选日志行' }) }
+        'restore'    { $candidates = @(@{ name='--all'; tip='恢复全部历史' }, @{ name='--partial'; tip='用编辑器筛选日志行' }, @{ name='--yes'; tip='跳过恢复确认' }) }
         'history'    { $candidates = @(@{ name='--all'; tip='查看全部历史' }) }
         'config'     { $candidates = @(@{ name='set'; tip='设置配置项' }, @{ name='set-editor'; tip='设置编辑器' }, @{ name='reset'; tip='重置默认配置' }) }
         'completion' { $candidates = @(
@@ -346,6 +347,7 @@ pub fn generate(shell: &str) -> Option<String> {
         ("查看重命名日志", "View rename history"),
         ("编辑器模式批量重命名", "Batch rename in editor mode"),
         ("恢复重命名", "Restore renames"),
+        ("跳过恢复确认", "Skip restore confirmation"),
         ("版本信息", "Version information"),
         ("完整路径", "Full path"),
         ("递归匹配通配符", "Match globs recursively"),
@@ -391,6 +393,7 @@ mod tests {
             {
                 assert!(script.contains(command), "{shell} omitted {command}");
             }
+            assert!(script.contains("--yes"), "{shell} omitted --yes");
             assert!(!script.as_bytes().windows(2).any(|bytes| bytes == b"\r\n"));
             if shell == "fish" {
                 assert!(script.contains("-l recursive"));

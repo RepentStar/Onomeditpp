@@ -25,8 +25,24 @@
       "stderr": ""
     },
     {
-      "name": "empty_restore",
+      "name": "empty_restore_yes",
+      "args": ["restore", "--yes"],
+      "exit_code": 0,
+      "stdout": "恢复完成: 成功 0 / 失败 0 / 无变化 0 / 总计 0\n",
+      "stdout_windows": "恢复完成: 成功 0 / 失败 0 / 无变化 0 / 总计 0\r\n",
+      "stderr": ""
+    },
+    {
+      "name": "empty_restore_confirmation_defaults_to_cancel",
       "args": ["restore"],
+      "exit_code": 0,
+      "stdout": "本次将恢复 0 条记录\n确认执行恢复? [y/N] 已取消恢复\n",
+      "stdout_windows": "本次将恢复 0 条记录\r\n确认执行恢复? [y/N] 已取消恢复\r\n",
+      "stderr": ""
+    },
+    {
+      "name": "empty_all_restore_yes",
+      "args": ["restore", "--all", "--yes"],
       "exit_code": 0,
       "stdout": "恢复完成: 成功 0 / 失败 0 / 无变化 0 / 总计 0\n",
       "stdout_windows": "恢复完成: 成功 0 / 失败 0 / 无变化 0 / 总计 0\r\n",
@@ -177,10 +193,10 @@
     {
       "name": "help_restore",
       "args": ["help", "restore"],
-      "stdout_len": 347,
-      "stdout_fnv1a64": "ad6a5204ddabfd17",
-      "stdout_windows_len": 359,
-      "stdout_windows_fnv1a64": "84720774294ab245"
+      "stdout_len": 508,
+      "stdout_fnv1a64": "9ef413d8878d5217",
+      "stdout_windows_len": 523,
+      "stdout_windows_fnv1a64": "a2b928498293427a"
     },
     {
       "name": "help_version",
@@ -203,32 +219,32 @@
     {
       "name": "completion_bash",
       "args": ["completion", "bash"],
-      "stdout_len": 1595,
-      "stdout_fnv1a64": "691a3aa1f88fb46c"
+      "stdout_len": 1601,
+      "stdout_fnv1a64": "f74fcf3c46a9473d"
     },
     {
       "name": "completion_zsh",
       "args": ["completion", "zsh"],
-      "stdout_len": 2140,
-      "stdout_fnv1a64": "b15a6cc893523772"
+      "stdout_len": 2168,
+      "stdout_fnv1a64": "f9fca2d0ca16b6ee"
     },
     {
       "name": "completion_pwsh",
       "args": ["completion", "pwsh"],
-      "stdout_len": 2602,
-      "stdout_fnv1a64": "7907bf5df2b21ad1"
+      "stdout_len": 2610,
+      "stdout_fnv1a64": "dc8da51731382eb8"
     },
     {
       "name": "completion_fish",
       "args": ["completion", "fish"],
-      "stdout_len": 2469,
-      "stdout_fnv1a64": "d7b8b096f689c095"
+      "stdout_len": 2552,
+      "stdout_fnv1a64": "6eb43954d8072b7e"
     },
     {
       "name": "completion_psc",
       "args": ["completion", "psc"],
-      "stdout_len": 5406,
-      "stdout_fnv1a64": "74b2038edf92a778"
+      "stdout_len": 5451,
+      "stdout_fnv1a64": "bfb963f34f2a0e7d"
     }
   ],
   "error_snapshots": [

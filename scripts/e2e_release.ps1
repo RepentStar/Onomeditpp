@@ -63,7 +63,7 @@ try {
         throw "history 缺少重命名目标"
     }
 
-    Invoke-Checked $cli @("restore") | Out-Host
+    Invoke-Checked $cli @("restore", "--yes") | Out-Host
     if (-not (Test-Path -LiteralPath $source) -or (Test-Path -LiteralPath $renamed)) {
         throw "restore 后文件树不符合预期"
     }
