@@ -341,9 +341,13 @@ impl RenamePipeline {
                 }
                 if self.config.safety.sanitize {
                     let current = PathItem::with_directory_hint(&full, item.full().is_dir());
-                    full = current
-                        .directory()
-                        .join(sanitize_name(&current.name(), "_"));
+                    let name = if self.config.path_type == PathType::Stem {
+                        let stem = sanitize_name(&current.stem(), "_");
+                        sanitize_name(&format!("{stem}{}", current.ext()), "_")
+                    } else {
+                        sanitize_name(&current.name(), "_")
+                    };
+                    full = current.directory().join(name);
                 }
                 RenamePair::new(item.full(), full)
             })

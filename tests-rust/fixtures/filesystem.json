@@ -79,6 +79,58 @@
       }
     },
     {
+      "name": "stem_sanitize_removes_trailing_dots_and_spaces_before_extension",
+      "inputs": ["album/first 01.txt"],
+      "config": {
+        "open_editor": false,
+        "path_type": "stem",
+        "apply_rules": false
+      },
+      "edited_lines": ["  trail.  "],
+      "expected": {
+        "items": ["album/first 01.txt"],
+        "edit_lines": ["first 01"],
+        "pairs": [{"old": "album/first 01.txt", "new": "album/trail.txt"}]
+      }
+    },
+    {
+      "name": "stem_sanitize_runs_after_rules_and_placeholders",
+      "inputs": ["album/first 01.txt"],
+      "config": {
+        "open_editor": false,
+        "path_type": "stem",
+        "auto_rules": [
+          {
+            "scope": "stem",
+            "kind": "regex",
+            "find": "^.*$",
+            "replace": "item_<n>1;2;1;. "
+          }
+        ]
+      },
+      "expected": {
+        "items": ["album/first 01.txt"],
+        "edit_lines": ["first 01"],
+        "pairs": [{"old": "album/first 01.txt", "new": "album/item_01.txt"}]
+      }
+    },
+    {
+      "name": "stem_sanitize_can_be_disabled",
+      "inputs": ["album/first 01.txt"],
+      "config": {
+        "open_editor": false,
+        "path_type": "stem",
+        "apply_rules": false,
+        "safety": {"sanitize": false}
+      },
+      "edited_lines": ["  trail.  "],
+      "expected": {
+        "items": ["album/first 01.txt"],
+        "edit_lines": ["first 01"],
+        "pairs": [{"old": "album/first 01.txt", "new": "album/  trail.  .txt"}]
+      }
+    },
+    {
       "name": "depth_two_rules_and_counter_follow_sorted_order",
       "inputs": ["album"],
       "config": {
