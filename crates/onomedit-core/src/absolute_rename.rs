@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::absolute_path::{self, DirectoryIdentity, Parent, Source, key};
-use crate::journal::{CheckedSession, RenameLogger};
+use crate::journal::{CheckedSession, RenameLogger, RestoreEntryRef};
 use crate::model::{PipelineError, RenamePair, RenameResult};
 use crate::native_move::{self, Identity, entry_identity, occupied, rename_no_replace};
 use crate::safe_name::numbered_path;
@@ -17,6 +17,7 @@ struct Move {
     occupant: Option<Identity>,
     skipped: bool,
     case_only: bool,
+    restore_entry: Option<RestoreEntryRef>,
 }
 
 impl Move {
@@ -41,7 +42,28 @@ impl MovePlan {
         pairs: &[RenamePair],
         logger: Option<&RenameLogger>,
     ) -> Result<Self, PipelineError> {
+        Self::build_inner(sources, pairs, logger, None)
+    }
+
+    pub(crate) fn build_with_restore_entries(
+        sources: Vec<Source>,
+        pairs: &[RenamePair],
+        logger: Option<&RenameLogger>,
+        entry_refs: Vec<RestoreEntryRef>,
+    ) -> Result<Self, PipelineError> {
+        Self::build_inner(sources, pairs, logger, Some(entry_refs))
+    }
+
+    fn build_inner(
+        sources: Vec<Source>,
+        pairs: &[RenamePair],
+        logger: Option<&RenameLogger>,
+        entry_refs: Option<Vec<RestoreEntryRef>>,
+    ) -> Result<Self, PipelineError> {
         if sources.len() != pairs.len()
+            || entry_refs
+                .as_ref()
+                .is_some_and(|refs| refs.len() != pairs.len())
             || sources
                 .iter()
                 .zip(pairs)
@@ -65,6 +87,7 @@ impl MovePlan {
                     &logger.history_path,
                     &logger.error_path,
                     &logger.identity_path,
+                    &logger.undo_path,
                     &logger.log_dir.join("operation.lock"),
                 ] {
                     if let Some(entry) = entry_identity(path)? {
@@ -86,7 +109,7 @@ impl MovePlan {
         let mut ancestors = HashSet::new();
         let mut reserved = HashSet::new();
         for (index, (source, pair)) in sources.into_iter().zip(pairs).enumerate() {
-            let movement =
+            let mut movement =
                 Self::check_move(index + 1, source, &pair.requested_new).map_err(|error| {
                     PipelineError::Absolute(absolute_path::row_error(
                         index + 1,
@@ -95,6 +118,7 @@ impl MovePlan {
                         error,
                     ))
                 })?;
+            movement.restore_entry = entry_refs.as_ref().map(|refs| refs[index]);
             let source_key = movement.source.key();
             let target_key = movement.target_key();
             let source_parent = parent_of(&movement.source.path);
@@ -183,6 +207,7 @@ impl MovePlan {
             occupant,
             skipped,
             case_only,
+            restore_entry: None,
         })
     }
 
@@ -193,7 +218,7 @@ impl MovePlan {
     pub(crate) fn execute_with_log(
         self,
         reset_log: bool,
-        checked: Option<CheckedSession>,
+        checked: Option<&mut CheckedSession>,
     ) -> Result<RenameResult, PipelineError> {
         let Self {
             moves,
@@ -207,16 +232,19 @@ impl MovePlan {
             reserved,
             created: HashMap::new(),
         };
-        let mut log = if checked.is_some() {
+        let mut opened_log;
+        let log = if checked.is_some() {
             checked
         } else {
-            logs.map(|(path, parent)| {
-                runner.check_parent(&path, &parent, true)?;
-                RenameLogger::new(parent.resolved).begin_checked_session(reset_log)
-            })
-            .transpose()?
+            opened_log = logs
+                .map(|(path, parent)| {
+                    runner.check_parent(&path, &parent, true)?;
+                    RenameLogger::new(parent.resolved).begin_checked_session(reset_log)
+                })
+                .transpose()?;
+            opened_log.as_mut()
         };
-        Ok(runner.run(moves, log.as_mut()))
+        Ok(runner.run(moves, log))
     }
 }
 
@@ -314,6 +342,18 @@ impl Runner {
         for (index, movement) in moves.iter().enumerate() {
             if movement.skipped {
                 result.skipped.push(movement.source.path.clone());
+                if let Some(log) = log.as_deref_mut()
+                    && log.is_restore()
+                {
+                    let recorded = log.record_restore(
+                        movement.restore_entry.expect("absolute restore entry ref"),
+                    );
+                    if let Err(error) = recorded {
+                        result
+                            .log_errors
+                            .push(format!("无变化项目的撤销状态更新失败: {error}"));
+                    }
+                }
                 continue;
             }
             if stage_failures.contains(&index) {
@@ -331,9 +371,15 @@ impl Runner {
             };
             match operation {
                 Ok(actual) => {
-                    let recorded = log
-                        .as_deref_mut()
-                        .map_or(Ok(()), |log| log.record(&movement.source.path, &actual));
+                    let recorded = log.as_deref_mut().map_or(Ok(()), |log| {
+                        if log.is_restore() {
+                            log.record_restore(
+                                movement.restore_entry.expect("absolute restore entry ref"),
+                            )
+                        } else {
+                            log.record(&movement.source.path, &actual)
+                        }
+                    });
                     if let Err(error) = recorded {
                         result.log_errors.push(format!(
                             "项目已移动至 \"{}\"，写入恢复日志失败: {error}",

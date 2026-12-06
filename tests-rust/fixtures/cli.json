@@ -28,24 +28,24 @@
       "name": "empty_restore_yes",
       "args": ["restore", "--yes"],
       "exit_code": 0,
-      "stdout": "恢复完成: 成功 0 / 失败 0 / 无变化 0 / 总计 0\n",
-      "stdout_windows": "恢复完成: 成功 0 / 失败 0 / 无变化 0 / 总计 0\r\n",
+      "stdout": "没有可恢复的记录\n",
+      "stdout_windows": "没有可恢复的记录\r\n",
       "stderr": ""
     },
     {
       "name": "empty_restore_confirmation_defaults_to_cancel",
       "args": ["restore"],
       "exit_code": 0,
-      "stdout": "本次将恢复 0 条记录\n确认执行恢复? [y/N] 已取消恢复\n",
-      "stdout_windows": "本次将恢复 0 条记录\r\n确认执行恢复? [y/N] 已取消恢复\r\n",
+      "stdout": "没有可恢复的记录\n",
+      "stdout_windows": "没有可恢复的记录\r\n",
       "stderr": ""
     },
     {
       "name": "empty_all_restore_yes",
       "args": ["restore", "--all", "--yes"],
       "exit_code": 0,
-      "stdout": "恢复完成: 成功 0 / 失败 0 / 无变化 0 / 总计 0\n",
-      "stdout_windows": "恢复完成: 成功 0 / 失败 0 / 无变化 0 / 总计 0\r\n",
+      "stdout": "没有可恢复的记录\n",
+      "stdout_windows": "没有可恢复的记录\r\n",
       "stderr": ""
     },
     {

@@ -1095,6 +1095,13 @@ fn command_restore(all: bool, partial: bool, yes: bool, settings: &Config) -> i3
             return 1;
         }
     };
+    if !partial && snapshot.entries().is_empty() {
+        match current() {
+            Language::ZhCn => output_line!("没有可恢复的记录"),
+            Language::EnUs => output_line!("Nothing to restore"),
+        }
+        return 0;
+    }
     let selected_lines = if partial {
         match edit_restore_lines(&snapshot, settings) {
             Ok(lines) => Some(lines),

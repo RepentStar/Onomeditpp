@@ -461,6 +461,9 @@ impl OnomeditApp {
     fn restore_last(&mut self) {
         let logger = RenameLogger::new(config::log_dir());
         match logger.snapshot(false) {
+            Ok(snapshot) if snapshot.entries().is_empty() => {
+                self.status = self.language().text("没有可恢复的记录").to_owned();
+            }
             Ok(snapshot) => self.view = View::RestoreConfirm(snapshot),
             Err(error) => self.status = error.to_string(),
         }

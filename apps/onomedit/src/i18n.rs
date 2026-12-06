@@ -57,6 +57,7 @@ impl Language {
             "清空" => "Clear",
             "已清空" => "Cleared",
             "恢复上次" => "Restore last",
+            "没有可恢复的记录" => "Nothing to restore",
             "确认恢复" => "Confirm restore",
             "设置…" => "Settings…",
             "路径类型:" => "Path type:",

@@ -9,7 +9,9 @@ use crate::collection::{self, path_key};
 use crate::config::Config;
 use crate::diff::{diff_text, levenshtein};
 use crate::edit_file::{EditFile, EditFileError};
-use crate::journal::{RenameLogger, RestoreSnapshot, partial_indexes};
+use crate::journal::{
+    CheckedSession, RenameLogger, RestoreEntryRef, RestoreSnapshot, partial_indexes,
+};
 use crate::native_move::{Identity, entry_identity, occupied, rename_no_replace};
 use crate::path::{PathItem, PathType};
 use crate::rules;
@@ -454,6 +456,7 @@ pub struct Renamer {
     checked_log: Option<crate::journal::CheckedSession>,
     expected_identities: Option<HashMap<PathBuf, Identity>>,
     restore_identities: Option<Vec<Option<Identity>>>,
+    restore_entry_refs: Option<Vec<RestoreEntryRef>>,
     temp_sequence: usize,
 }
 
@@ -464,6 +467,7 @@ impl Renamer {
             checked_log: None,
             expected_identities: None,
             restore_identities: None,
+            restore_entry_refs: None,
             temp_sequence: 0,
         }
     }
@@ -474,6 +478,7 @@ impl Renamer {
             checked_log: log,
             expected_identities: None,
             restore_identities: None,
+            restore_entry_refs: None,
             temp_sequence: 0,
         }
     }
@@ -487,19 +492,7 @@ impl Renamer {
             checked_log: log,
             expected_identities,
             restore_identities: None,
-            temp_sequence: 0,
-        }
-    }
-
-    fn with_checked_log_and_restore_identities(
-        log: Option<crate::journal::CheckedSession>,
-        identities: Vec<Option<Identity>>,
-    ) -> Self {
-        Self {
-            logger: None,
-            checked_log: log,
-            expected_identities: None,
-            restore_identities: Some(identities),
+            restore_entry_refs: None,
             temp_sequence: 0,
         }
     }
@@ -511,18 +504,14 @@ impl Renamer {
     fn run_with_move(
         mut self,
         pairs: &[RenamePair],
-        mut move_entry: impl FnMut(&Path, &Path) -> io::Result<()>,
+        move_entry: impl FnMut(&Path, &Path) -> io::Result<()>,
     ) -> Result<RenameResult, DuplicateTargetError> {
-        let conflicts = find_duplicate_targets(pairs);
-        if !conflicts.is_empty() {
-            return Err(DuplicateTargetError { conflicts });
-        }
-
-        let mut result = RenameResult::default();
+        check_duplicate_targets(pairs)?;
         if let Some(logger) = self.logger.take() {
             match logger.begin_checked_session(false) {
                 Ok(log) => self.checked_log = Some(log),
                 Err(error) => {
+                    let mut result = RenameResult::default();
                     for pair in pairs {
                         result.failed.push((
                             pair.old.clone(),
@@ -534,6 +523,17 @@ impl Renamer {
                 }
             }
         }
+        let mut log = self.checked_log.take();
+        Ok(self.run_pairs(pairs, move_entry, log.as_mut()))
+    }
+
+    fn run_pairs(
+        mut self,
+        pairs: &[RenamePair],
+        mut move_entry: impl FnMut(&Path, &Path) -> io::Result<()>,
+        mut log: Option<&mut CheckedSession>,
+    ) -> RenameResult {
+        let mut result = RenameResult::default();
         let identities: Vec<_> = self.restore_identities.take().unwrap_or_else(|| {
             pairs
                 .iter()
@@ -561,6 +561,15 @@ impl Renamer {
             if pair.old == pair.requested_new {
                 pending.remove(&old_key);
                 result.skipped.push(pair.old.clone());
+                if log.as_ref().is_some_and(|log| log.is_restore()) {
+                    self.record(
+                        log.as_deref_mut(),
+                        index,
+                        &pair.old,
+                        &pair.requested_new,
+                        &mut result,
+                    );
+                }
                 continue;
             }
             let mut actual_new = pair.requested_new.clone();
@@ -604,13 +613,20 @@ impl Renamer {
             match operation {
                 Ok(()) => {
                     result.success.push((pair.old.clone(), actual_new.clone()));
-                    self.record(&pair.old, &actual_new, &mut result);
+                    self.record(
+                        log.as_deref_mut(),
+                        index,
+                        &pair.old,
+                        &actual_new,
+                        &mut result,
+                    );
                 }
                 Err(error) => {
                     result
                         .failed
                         .push((pair.old.clone(), actual_new.clone(), error.to_string()));
-                    self.record_error(
+                    Self::record_error(
+                        log.as_deref_mut(),
                         &format!(
                             "{} -> {}: {error}",
                             pair.old.display(),
@@ -643,21 +659,22 @@ impl Renamer {
             match operation {
                 Ok(()) => {
                     result.success.push((old.clone(), target.clone()));
-                    self.record(&old, &target, &mut result);
+                    self.record(log.as_deref_mut(), index, &old, &target, &mut result);
                 }
                 Err(error) => {
                     let reason = format!("{error}；暂存项保留在: {}", temporary.display());
                     result
                         .failed
                         .push((old.clone(), target.clone(), reason.clone()));
-                    self.record_error(
+                    Self::record_error(
+                        log.as_deref_mut(),
                         &format!("{} -> {}: {reason}", old.display(), target.display()),
                         &mut result,
                     );
                 }
             }
         }
-        Ok(result)
+        result
     }
 
     pub fn run_checked(
@@ -718,9 +735,25 @@ impl Renamer {
         }
     }
 
-    fn record(&mut self, old: &Path, new: &Path, result: &mut RenameResult) {
-        if let Some(log) = self.checked_log.as_mut() {
-            if let Err(error) = log.record(old, new) {
+    fn record(
+        &self,
+        log: Option<&mut CheckedSession>,
+        index: usize,
+        old: &Path,
+        new: &Path,
+        result: &mut RenameResult,
+    ) {
+        if let Some(log) = log {
+            let recorded = if log.is_restore() {
+                let entry = self
+                    .restore_entry_refs
+                    .as_ref()
+                    .expect("restore entry refs")[index];
+                log.record_restore(entry)
+            } else {
+                log.record(old, new)
+            };
+            if let Err(error) = recorded {
                 result.log_errors.push(format!(
                     "项目已移动至 \"{}\"，写入恢复日志失败: {error}",
                     new.display()
@@ -729,8 +762,8 @@ impl Renamer {
         }
     }
 
-    fn record_error(&mut self, message: &str, result: &mut RenameResult) {
-        if let Some(log) = self.checked_log.as_mut() {
+    fn record_error(log: Option<&mut CheckedSession>, message: &str, result: &mut RenameResult) {
+        if let Some(log) = log {
             if let Err(error) = log.record_error(message) {
                 result.log_errors.push(format!("写入错误日志失败: {error}"));
             }
@@ -793,7 +826,6 @@ pub fn restore_snapshot(
     let operation = logger.lock_operation()?;
     snapshot.verify(logger)?;
     let original = snapshot.entries();
-    let all_history = snapshot.all_history();
     let indexes = if let Some(lines) = partial_lines {
         partial_indexes(original, lines)?
     } else {
@@ -802,27 +834,52 @@ pub fn restore_snapshot(
     if indexes.is_empty() {
         return Ok(RenameResult::default());
     }
-    let (original_identities, warnings) = logger.read_identities(original);
-    let identities: Vec<_> = indexes.iter().map(|&i| original_identities[i]).collect();
-    let pairs: Vec<_> = indexes.iter().map(|&i| original[i].clone()).collect();
-    let reverse: Vec<(RenamePair, Option<Identity>)> = pairs
-        .into_iter()
-        .zip(identities.iter().copied())
+    let legacy_session = snapshot.import_legacy_for_restore(logger)?;
+    let original_refs = snapshot.entry_refs(legacy_session)?;
+    let original_identities = snapshot.identities();
+    let mut checked = logger.begin_restore_locked_session(operation)?;
+    let mut result = RenameResult::default();
+    for session in indexes
+        .chunk_by(|&left, &right| original_refs[left].session_id == original_refs[right].session_id)
         .rev()
-        .map(|((old, new), identity)| (RenamePair::new(new, old), identity))
-        .collect();
-    let result = RenameResult {
-        identity_warnings: warnings,
-        ..RenameResult::default()
-    };
-    let reverse_pairs: Vec<RenamePair> = reverse.iter().map(|(pair, _)| pair.clone()).collect();
-    let expected: Vec<Option<Identity>> = reverse.iter().map(|(_, identity)| *identity).collect();
+    {
+        let mut pairs = Vec::with_capacity(session.len());
+        let mut identities = Vec::with_capacity(session.len());
+        let mut entry_refs = Vec::with_capacity(session.len());
+        for &index in session.iter().rev() {
+            let (old, new) = &original[index];
+            pairs.push(RenamePair::new(new, old));
+            identities.push(original_identities[index]);
+            entry_refs.push(original_refs[index]);
+        }
+        if result.identity_warnings.is_empty() && identities.iter().any(Option::is_none) {
+            result
+                .identity_warnings
+                .push("部分日志记录没有身份数据，缺失项按路径兼容恢复".to_owned());
+        }
+        let current = restore_session(logger, &mut checked, &pairs, identities, entry_refs)?;
+        result.success.extend(current.success);
+        result.skipped.extend(current.skipped);
+        result.failed.extend(current.failed);
+        result.log_errors.extend(current.log_errors);
+        if !result.failed.is_empty() || !result.log_errors.is_empty() {
+            break;
+        }
+    }
+    Ok(result)
+}
+
+fn restore_session(
+    logger: &RenameLogger,
+    checked: &mut CheckedSession,
+    reverse_pairs: &[RenamePair],
+    expected: Vec<Option<Identity>>,
+    entry_refs: Vec<RestoreEntryRef>,
+) -> Result<RenameResult, PipelineError> {
     let absolute_identities_match = reverse_pairs.iter().zip(&expected).all(|(pair, expected)| {
         expected.is_none_or(|expected| entry_identity(&pair.old).ok().flatten() == Some(expected))
     });
-    if !all_history
-        && !reverse_pairs.is_empty()
-        && absolute_identities_match
+    if absolute_identities_match
         && reverse_pairs.iter().all(|pair| {
             absolute_path::target(&pair.old, true).is_ok()
                 && absolute_path::target(&pair.requested_new, true).is_ok()
@@ -848,31 +905,27 @@ pub fn restore_snapshot(
         if sources.len() == reverse_pairs.len() {
             let reverse: Vec<_> = sources
                 .iter()
-                .zip(&reverse_pairs)
+                .zip(reverse_pairs)
                 .map(|(source, pair)| RenamePair::new(&source.path, &pair.requested_new))
                 .collect();
-            let plan = MovePlan::build(sources, &reverse, Some(logger))?;
-            let checked = logger.begin_locked_session(false, operation)?;
-            let mut moved = plan.execute_with_log(false, Some(checked))?;
-            moved.failed.extend(result.failed);
-            moved.identity_warnings.extend(result.identity_warnings);
-            return Ok(moved);
+            let plan =
+                MovePlan::build_with_restore_entries(sources, &reverse, Some(logger), entry_refs)?;
+            return plan.execute_with_log(false, Some(checked));
         }
     }
-    if reverse_pairs.is_empty() {
-        return Ok(result);
-    }
-    let checked = Some(logger.begin_locked_session(false, operation)?);
-    let mut moved =
-        Renamer::with_checked_log_and_restore_identities(checked, expected).run(&reverse_pairs)?;
-    moved.failed.extend(result.failed);
-    moved.identity_warnings.extend(result.identity_warnings);
-    Ok(moved)
+    check_duplicate_targets(reverse_pairs)?;
+    let renamer = Renamer {
+        restore_identities: Some(expected),
+        restore_entry_refs: Some(entry_refs),
+        ..Renamer::new(None)
+    };
+    Ok(renamer.run_pairs(reverse_pairs, rename_ensure_parent, Some(checked)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::SEPARATOR;
     use crate::path::PathType;
     use crate::rules::Rule;
 
@@ -1174,6 +1227,363 @@ mod tests {
         assert_eq!(result.success.len(), 2);
         assert_eq!(fs::read(a).unwrap(), b"payload");
         assert!(!b.exists() && !c.exists());
+    }
+
+    #[test]
+    fn consecutive_restores_consume_sessions_without_rewriting_forward_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let x = dir.path().join("x.txt");
+        let y = dir.path().join("y.txt");
+        let p = dir.path().join("p.txt");
+        let q = dir.path().join("q.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        Renamer::run_checked(&[pair(&a, &x), pair(&b, &y)], Some(logger.clone())).unwrap();
+        Renamer::run_checked(&[pair(&x, &p), pair(&y, &q)], Some(logger.clone())).unwrap();
+        let last = fs::read(&logger.last_path).unwrap();
+        let history = fs::read(&logger.history_path).unwrap();
+
+        let first = restore(&logger, false, None).unwrap();
+        assert_eq!(first.success.len(), 2, "{first:?}");
+        assert_eq!(fs::read(&x).unwrap(), b"A");
+        assert_eq!(fs::read(&y).unwrap(), b"B");
+        assert!(!p.exists() && !q.exists());
+
+        let second = restore(&logger, false, None).unwrap();
+        assert_eq!(second.success.len(), 2, "{second:?}");
+        assert_eq!(fs::read(&a).unwrap(), b"A");
+        assert_eq!(fs::read(&b).unwrap(), b"B");
+        assert!(!x.exists() && !y.exists());
+        assert!(logger.snapshot(false).unwrap().entries().is_empty());
+        assert_eq!(fs::read(&logger.last_path).unwrap(), last);
+        assert_eq!(fs::read(&logger.history_path).unwrap(), history);
+    }
+
+    #[test]
+    fn empty_rename_sessions_do_not_hide_previous_undo_session() {
+        for fail_empty_session in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source.txt");
+            let target = dir.path().join("target.txt");
+            fs::write(&source, "payload").unwrap();
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            Renamer::run_checked(&[pair(&source, &target)], Some(logger.clone())).unwrap();
+
+            let empty = if fail_empty_session {
+                pair(
+                    &dir.path().join("missing.txt"),
+                    &dir.path().join("failed.txt"),
+                )
+            } else {
+                pair(&target, &target)
+            };
+            Renamer::run_checked(&[empty], Some(logger.clone())).unwrap();
+            assert!(logger.read_last().is_empty());
+            assert_eq!(
+                logger.snapshot(false).unwrap().entries(),
+                &[(source.clone(), target.clone())]
+            );
+
+            let restored = restore(&logger, false, None).unwrap();
+            assert_eq!(restored.success, [(target, source.clone())]);
+            assert_eq!(fs::read_to_string(source).unwrap(), "payload");
+            assert!(logger.snapshot(false).unwrap().entries().is_empty());
+        }
+    }
+
+    #[test]
+    fn history_restore_stops_at_failed_session_and_resumes_remaining_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let c = dir.path().join("c.txt");
+        let x = dir.path().join("x.txt");
+        let y = dir.path().join("y.txt");
+        let z = dir.path().join("z.txt");
+        let saved = dir.path().join("saved.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        fs::write(&c, "C").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        Renamer::run_checked(&[pair(&a, &x)], Some(logger.clone())).unwrap();
+        Renamer::run_checked(&[pair(&b, &y), pair(&c, &z)], Some(logger.clone())).unwrap();
+        fs::rename(&z, &saved).unwrap();
+        fs::write(&z, "replacement").unwrap();
+
+        let first = restore(&logger, true, None).unwrap();
+        assert_eq!(first.success, [(y, b)], "{first:?}");
+        assert_eq!(first.failed.len(), 1);
+        assert!(!a.exists() && x.exists());
+        assert_eq!(fs::read(&z).unwrap(), b"replacement");
+        assert_eq!(
+            logger.snapshot(false).unwrap().entries(),
+            &[(c.clone(), z.clone())]
+        );
+        assert_eq!(
+            logger.snapshot(true).unwrap().entries(),
+            &[(a.clone(), x.clone()), (c.clone(), z.clone())]
+        );
+
+        fs::remove_file(&z).unwrap();
+        fs::rename(&saved, &z).unwrap();
+        let second = restore(&logger, true, None).unwrap();
+        assert_eq!(second.success, [(z, c), (x, a)]);
+        assert!(logger.snapshot(true).unwrap().entries().is_empty());
+        assert!(restore(&logger, true, None).unwrap().success.is_empty());
+    }
+
+    #[test]
+    fn default_restore_then_history_restore_does_not_replay_consumed_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let x = dir.path().join("x.txt");
+        let y = dir.path().join("y.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        Renamer::run_checked(&[pair(&a, &x)], Some(logger.clone())).unwrap();
+        Renamer::run_checked(&[pair(&b, &y)], Some(logger.clone())).unwrap();
+
+        assert_eq!(restore(&logger, false, None).unwrap().success.len(), 1);
+        assert_eq!(
+            logger.snapshot(true).unwrap().entries(),
+            &[(a.clone(), x.clone())]
+        );
+        assert_eq!(restore(&logger, true, None).unwrap().success.len(), 1);
+        assert!(a.exists() && b.exists() && !x.exists() && !y.exists());
+        assert!(logger.snapshot(true).unwrap().entries().is_empty());
+    }
+
+    #[test]
+    fn duplicate_restore_sources_consume_the_completed_entry_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let x = dir.path().join("x.txt");
+        fs::write(&x, "payload").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        let log = format!(
+            "{}<-->{}\n{}<-->{}\n",
+            a.display(),
+            x.display(),
+            b.display(),
+            x.display()
+        );
+        fs::write(&logger.last_path, &log).unwrap();
+        fs::write(&logger.history_path, &log).unwrap();
+
+        let result = restore(&logger, false, None).unwrap();
+        assert_eq!(result.success, [(x.clone(), b)]);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(logger.snapshot(false).unwrap().entries(), &[(a, x)]);
+    }
+
+    #[test]
+    fn legacy_last_import_preserves_the_matching_history_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("older.txt");
+        let latest = dir.path().join("latest.txt");
+        let p = dir.path().join("p.txt");
+        let x = dir.path().join("x.txt");
+        fs::write(&p, "older").unwrap();
+        fs::write(&x, "latest").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::write(
+            &logger.last_path,
+            format!("{}<-->{}\n", latest.display(), x.display()),
+        )
+        .unwrap();
+        fs::write(
+            &logger.history_path,
+            format!(
+                "{}<-->{}\n{}<-->{}\n",
+                older.display(),
+                p.display(),
+                latest.display(),
+                x.display()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(restore(&logger, false, None).unwrap().success.len(), 1);
+        assert_eq!(
+            logger.snapshot(false).unwrap().entries(),
+            &[(older.clone(), p.clone())]
+        );
+        assert_eq!(restore(&logger, false, None).unwrap().success.len(), 1);
+        assert!(older.exists() && latest.exists());
+        assert!(logger.snapshot(false).unwrap().entries().is_empty());
+    }
+
+    #[test]
+    fn partial_restore_keeps_unselected_entries_in_the_current_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let x = dir.path().join("x.txt");
+        let y = dir.path().join("y.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        Renamer::run_checked(&[pair(&a, &x), pair(&b, &y)], Some(logger.clone())).unwrap();
+        let snapshot = logger.snapshot(false).unwrap();
+        let selected = vec![format!("{}{SEPARATOR}{}", a.display(), x.display())];
+        let first = restore_snapshot(&logger, &snapshot, Some(&selected)).unwrap();
+        assert_eq!(first.success.len(), 1, "{first:?}");
+        assert!(a.exists() && !x.exists() && y.exists());
+
+        let remaining = logger.snapshot(false).unwrap();
+        assert_eq!(remaining.entries(), &[(b.clone(), y.clone())]);
+        let second = restore_snapshot(&logger, &remaining, None).unwrap();
+        assert_eq!(second.success.len(), 1, "{second:?}");
+        assert!(b.exists() && !y.exists());
+        assert!(logger.snapshot(false).unwrap().entries().is_empty());
+    }
+
+    #[test]
+    fn new_rename_after_partial_restore_preserves_the_remaining_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let c = dir.path().join("c.txt");
+        let x = dir.path().join("x.txt");
+        let y = dir.path().join("y.txt");
+        let z = dir.path().join("z.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        fs::write(&c, "C").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        Renamer::run_checked(&[pair(&a, &x), pair(&b, &y)], Some(logger.clone())).unwrap();
+
+        let snapshot = logger.snapshot(false).unwrap();
+        let selected = vec![format!("{}{SEPARATOR}{}", a.display(), x.display())];
+        restore_snapshot(&logger, &snapshot, Some(&selected)).unwrap();
+        Renamer::run_checked(&[pair(&c, &z)], Some(logger.clone())).unwrap();
+
+        assert_eq!(restore(&logger, false, None).unwrap().success.len(), 1);
+        assert_eq!(
+            logger.snapshot(false).unwrap().entries(),
+            &[(b.clone(), y.clone())]
+        );
+        assert_eq!(restore(&logger, false, None).unwrap().success.len(), 1);
+        assert!(a.exists() && b.exists() && c.exists());
+        assert!(logger.snapshot(false).unwrap().entries().is_empty());
+    }
+
+    #[test]
+    fn legacy_empty_last_survives_noop_and_first_successful_rename() {
+        for successful_new_session in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let old = dir.path().join("old.txt");
+            let target = dir.path().join("target.txt");
+            let new_source = dir.path().join("new-source.txt");
+            let new_target = dir.path().join("new-target.txt");
+            fs::write(&target, "old").unwrap();
+            fs::write(&new_source, "new").unwrap();
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            fs::create_dir_all(&logger.log_dir).unwrap();
+            fs::write(&logger.last_path, "").unwrap();
+            fs::write(
+                &logger.history_path,
+                format!("{}<-->{}\n", old.display(), target.display()),
+            )
+            .unwrap();
+
+            let new_pair = if successful_new_session {
+                pair(&new_source, &new_target)
+            } else {
+                pair(&new_source, &new_source)
+            };
+            Renamer::run_checked(&[new_pair], Some(logger.clone())).unwrap();
+            let restored = restore(&logger, true, None).unwrap();
+            assert_eq!(
+                restored.success.len(),
+                if successful_new_session { 2 } else { 1 },
+                "{restored:?}"
+            );
+            assert!(old.exists() && new_source.exists());
+            assert!(!target.exists() && !new_target.exists());
+            assert!(logger.snapshot(true).unwrap().entries().is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_history_partial_failure_is_not_imported_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let x = dir.path().join("x.txt");
+        let y = dir.path().join("y.txt");
+        fs::write(&x, "A").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::write(
+            &logger.history_path,
+            format!(
+                "{}<-->{}\n{}<-->{}\n",
+                a.display(),
+                x.display(),
+                b.display(),
+                y.display()
+            ),
+        )
+        .unwrap();
+
+        let first = restore(&logger, true, None).unwrap();
+        assert_eq!(first.success, [(x, a)]);
+        assert_eq!(first.failed.len(), 1);
+        assert_eq!(
+            logger.snapshot(true).unwrap().entries(),
+            &[(b.clone(), y.clone())]
+        );
+
+        fs::write(&y, "B").unwrap();
+        let second = restore(&logger, true, None).unwrap();
+        assert_eq!(second.success, [(y, b)]);
+        assert!(logger.snapshot(true).unwrap().entries().is_empty());
+    }
+
+    #[test]
+    fn failed_restore_entries_stay_current_while_successful_entries_are_consumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin.txt");
+        let older = dir.path().join("older.txt");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let x = dir.path().join("x.txt");
+        let y = dir.path().join("y.txt");
+        let saved = dir.path().join("saved.txt");
+        fs::write(&origin, "origin").unwrap();
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        Renamer::run_checked(&[pair(&origin, &older)], Some(logger.clone())).unwrap();
+        Renamer::run_checked(&[pair(&a, &x), pair(&b, &y)], Some(logger.clone())).unwrap();
+        fs::rename(&y, &saved).unwrap();
+        fs::write(&y, "replacement").unwrap();
+
+        let first = restore(&logger, false, None).unwrap();
+        assert_eq!(first.success, vec![(x.clone(), a.clone())]);
+        assert_eq!(first.failed.len(), 1);
+        assert_eq!(
+            logger.snapshot(false).unwrap().entries(),
+            &[(b.clone(), y.clone())]
+        );
+
+        fs::remove_file(&y).unwrap();
+        fs::rename(&saved, &y).unwrap();
+        let second = restore(&logger, false, None).unwrap();
+        assert_eq!(second.success, vec![(y.clone(), b.clone())]);
+        assert_eq!(
+            logger.snapshot(false).unwrap().entries(),
+            &[(origin.clone(), older.clone())]
+        );
     }
 
     #[test]

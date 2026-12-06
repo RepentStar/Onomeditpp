@@ -183,6 +183,71 @@ fn absolute_swap_and_skipped_items_reserve_their_paths() {
 }
 
 #[test]
+fn absolute_restore_consumes_normalized_and_noop_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.txt");
+    let target = dir.path().join("target.txt");
+    let dotted_source = PathBuf::from(format!(r"{}\.\source.txt", dir.path().display()));
+    let dotted_target = PathBuf::from(format!(r"{}\.\target.txt", dir.path().display()));
+    fs::write(&target, "payload").unwrap();
+    let logger = RenameLogger::new(dir.path().join("log"));
+    fs::create_dir_all(&logger.log_dir).unwrap();
+    fs::write(
+        &logger.last_path,
+        format!(
+            "{}<-->{}\n",
+            dotted_source.display(),
+            dotted_target.display()
+        ),
+    )
+    .unwrap();
+
+    let result = restore(&logger, false, None).unwrap();
+    assert_eq!(result.success, [(target, source.clone())], "{result:?}");
+    assert!(result.log_errors.is_empty(), "{result:?}");
+    assert!(logger.snapshot(false).unwrap().entries().is_empty());
+
+    fs::write(
+        &logger.last_path,
+        format!("{}<-->{}\n", source.display(), source.display()),
+    )
+    .unwrap();
+    fs::remove_file(&logger.undo_path).unwrap();
+    let result = restore(&logger, false, None).unwrap();
+    assert_eq!(result.skipped, [source]);
+    assert!(result.log_errors.is_empty(), "{result:?}");
+    assert!(logger.snapshot(false).unwrap().entries().is_empty());
+}
+
+#[test]
+fn absolute_history_restore_handles_reused_targets_in_separate_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let x = dir.path().join("x.txt");
+    let y = dir.path().join("y.txt");
+    let numbered = dir.path().join("a (1).txt");
+    let logger = RenameLogger::new(dir.path().join("log"));
+    fs::write(&a, "older").unwrap();
+    edit(&pipeline(), &[&a], &[&x], false, &logger).unwrap();
+    fs::write(&a, "newer").unwrap();
+    edit(&pipeline(), &[&a], &[&y], false, &logger).unwrap();
+
+    let result = restore(&logger, true, None).unwrap();
+    assert!(
+        result.failed.is_empty() && result.log_errors.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.success,
+        [(y.clone(), a.clone()), (x.clone(), numbered.clone())]
+    );
+    assert_eq!(fs::read(a).unwrap(), b"newer");
+    assert_eq!(fs::read(numbered).unwrap(), b"older");
+    assert!(!x.exists() && !y.exists());
+    assert!(logger.snapshot(true).unwrap().entries().is_empty());
+}
+
+#[test]
 fn absolute_path_rules_cannot_inject_directories_with_name_scope() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("first.txt");

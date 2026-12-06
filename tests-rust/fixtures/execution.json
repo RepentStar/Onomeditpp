@@ -147,13 +147,11 @@
         "tree": {"a.txt": "Z", "y.txt": "Y"},
         "last": [
           {"old": "a.txt", "new": "z.txt"},
-          {"old": "b.txt", "new": "y.txt"},
-          {"old": "z.txt", "new": "a.txt"}
+          {"old": "b.txt", "new": "y.txt"}
         ],
         "history": [
           {"old": "a.txt", "new": "z.txt"},
-          {"old": "b.txt", "new": "y.txt"},
-          {"old": "z.txt", "new": "a.txt"}
+          {"old": "b.txt", "new": "y.txt"}
         ]
       }
     },
@@ -174,13 +172,9 @@
         "tree": {"a.txt": "AAA", "b.txt": "BBB"},
         "last": [
           {"old": "a.txt", "new": "b.txt"},
-          {"old": "b.txt", "new": "a.txt"},
-          {"old": "a.txt", "new": "b.txt"},
           {"old": "b.txt", "new": "a.txt"}
         ],
         "history": [
-          {"old": "a.txt", "new": "b.txt"},
-          {"old": "b.txt", "new": "a.txt"},
           {"old": "a.txt", "new": "b.txt"},
           {"old": "b.txt", "new": "a.txt"}
         ]
@@ -203,15 +197,10 @@
         "failed": [],
         "skipped": [],
         "tree": {"a.txt": "Z", "b.txt": "Y"},
-        "last": [
-          {"old": "y.txt", "new": "b.txt"},
-          {"old": "z.txt", "new": "a.txt"}
-        ],
+        "last": [],
         "history": [
           {"old": "a.txt", "new": "z.txt"},
-          {"old": "b.txt", "new": "y.txt"},
-          {"old": "y.txt", "new": "b.txt"},
-          {"old": "z.txt", "new": "a.txt"}
+          {"old": "b.txt", "new": "y.txt"}
         ]
       }
     }

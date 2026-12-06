@@ -193,12 +193,11 @@ fn partial_restore_only_deletes_rows_and_preserves_normal_editor_line_counts() {
             2 - expected_count,
             "{mode}"
         );
-        if !success {
-            assert_eq!(
-                fs::read_to_string(config_dir.join("log/last.log")).unwrap(),
-                log
-            );
-        }
+        assert_eq!(
+            fs::read_to_string(config_dir.join("log/last.log")).unwrap(),
+            log,
+            "{mode}: restore changed the forward log"
+        );
     }
 
     let root = tempfile::tempdir().unwrap();
@@ -779,6 +778,17 @@ fn rust_cli_rename_history_restore_workflow() {
     );
     assert_eq!(fs::read_to_string(&source).unwrap(), "payload");
     assert!(!renamed.exists());
+    let history_after = run(&["history"], &config_root, None);
+    assert_eq!(
+        String::from_utf8(history_after.stdout).unwrap().trim(),
+        format!("{}<-->{}", source.display(), renamed.display())
+    );
+    let empty = run(&["restore", "--yes"], &config_root, None);
+    assert!(empty.status.success());
+    assert_eq!(
+        String::from_utf8(empty.stdout).unwrap().trim(),
+        "没有可恢复的记录"
+    );
 
     let preview = run(
         &["rename", source_arg.as_str(), "--no-editor", "--dry-run"],
@@ -793,6 +803,81 @@ fn rust_cli_rename_history_restore_workflow() {
     );
     assert!(source.exists());
     assert!(!renamed.exists());
+}
+
+#[test]
+fn consecutive_cli_restores_step_back_through_sessions_then_report_empty() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_root = directory.path().join("config");
+    let source = directory.path().join("a.txt");
+    let middle = directory.path().join("x.txt");
+    let last = directory.path().join("y.txt");
+    fs::write(&source, "payload").unwrap();
+    for (key, value) in [
+        ("open_editor", "false"),
+        ("expand_subdirs", "false"),
+        (
+            "auto_rules",
+            r#"[{"scope":"stem","kind":"replace","find":"a","replace":"x"}]"#,
+        ),
+    ] {
+        assert!(
+            run(&["config", "set", key, value], &config_root, None)
+                .status
+                .success()
+        );
+    }
+    assert!(
+        run(
+            &["rename", source.to_str().unwrap(), "--no-editor"],
+            &config_root,
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &[
+                "config",
+                "set",
+                "auto_rules",
+                r#"[{"scope":"stem","kind":"replace","find":"x","replace":"y"}]"#,
+            ],
+            &config_root,
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &["rename", middle.to_str().unwrap(), "--no-editor"],
+            &config_root,
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(last.exists());
+    let history_before = run(&["history", "--all"], &config_root, None).stdout;
+
+    let first = run(&["restore", "--yes"], &config_root, None);
+    assert!(first.status.success());
+    assert!(middle.exists() && !source.exists() && !last.exists());
+    let second = run(&["restore", "--yes"], &config_root, None);
+    assert!(second.status.success());
+    assert!(source.exists() && !middle.exists() && !last.exists());
+    let third = run(&["restore", "--yes"], &config_root, None);
+    assert!(third.status.success());
+    assert_eq!(
+        String::from_utf8(third.stdout).unwrap().trim(),
+        "没有可恢复的记录"
+    );
+    assert_eq!(
+        run(&["history", "--all"], &config_root, None).stdout,
+        history_before
+    );
 }
 
 #[test]
@@ -1007,13 +1092,23 @@ fn editor_failure_and_timeout_preserve_sources_and_cleanup_edit_files() {
     for (command, timeout) in [
         (format!("\"{}\" save-fail", editor.display()), 2.0),
         (format!("\"{}\" launcher", editor.display()), 0.1),
+        (format!("\"{}\" sleep 1", editor.display()), 0.1),
         ("\"\"".into(), 0.1),
     ] {
         let data = serde_json::json!({ "editor": command, "editor_timeout": timeout,
             "temp_dir": edit_dir, "auto_rules": [{"scope":"stem", "find":"a", "replace":"rule"}] });
         fs::write(cfg.join("config.json"), serde_json::to_vec(&data).unwrap()).unwrap();
+        let process_timeout = command.contains(" sleep ");
         let output = run(&["rename", source.to_str().unwrap()], root.path(), None);
         assert_eq!(output.status.code(), Some(1));
+        if process_timeout {
+            let messages = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(messages.contains("等待编辑器超时"), "{messages}");
+        }
         assert_eq!(fs::read(&source).unwrap(), b"payload");
         assert!(!root.path().join("rule.txt").exists());
         assert!(!root.path().join("changed.txt").exists());

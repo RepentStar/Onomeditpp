@@ -2,11 +2,54 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::native_move::{Identity, check_log_file, entry_identity, lock_log, log_options};
 
 pub const SEPARATOR: &str = "<-->";
 pub const ROTATE_BYTES: u64 = 1024 * 1024;
 pub const ROTATE_KEEP: usize = 5;
+const UNDO_VERSION: u64 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UndoState {
+    version: u64,
+    next_session_id: u64,
+    cursor: UndoCursor,
+    sessions: Vec<UndoSession>,
+}
+
+impl Default for UndoState {
+    fn default() -> Self {
+        Self {
+            version: UNDO_VERSION,
+            next_session_id: 1,
+            cursor: UndoCursor::Last,
+            sessions: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum UndoCursor {
+    Last,
+    Session(u64),
+    Done,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UndoSession {
+    id: u64,
+    entries: Vec<UndoEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UndoEntry {
+    id: u64,
+    old: PathBuf,
+    new: PathBuf,
+    identity: Option<[u64; 4]>,
+}
 
 /// Return the original occurrences retained by an editor. Compare text exactly:
 /// Path equality normalizes spellings that must count as edits here.
@@ -38,33 +81,83 @@ pub struct RenameLogger {
     pub last_path: PathBuf,
     pub error_path: PathBuf,
     pub identity_path: PathBuf,
+    pub undo_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RestoreEntryRef {
+    pub(crate) session_id: u64,
+    pub(crate) entry_id: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SnapshotEntryRef {
+    Archived(RestoreEntryRef),
+    Legacy(u64),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LegacySource {
+    Last,
+    History,
 }
 
 /// Immutable input shared by confirmation, editor filtering and execution.
 #[derive(Debug, Clone)]
 pub struct RestoreSnapshot {
     entries: Vec<(PathBuf, PathBuf)>,
-    all_history: bool,
-    journal_bytes: Option<Vec<u8>>,
+    entry_refs: Vec<SnapshotEntryRef>,
+    identities: Vec<Option<Identity>>,
+    legacy_source: Option<LegacySource>,
+    last_bytes: Option<Vec<u8>>,
+    history_bytes: Option<Vec<u8>>,
     identity_bytes: Option<Vec<u8>>,
+    undo_bytes: Option<Vec<u8>>,
 }
 
 impl RestoreSnapshot {
     pub fn entries(&self) -> &[(PathBuf, PathBuf)] {
         &self.entries
     }
-    pub fn all_history(&self) -> bool {
-        self.all_history
+
+    pub(crate) fn import_legacy_for_restore(
+        &self,
+        logger: &RenameLogger,
+    ) -> io::Result<Option<u64>> {
+        match self.legacy_source {
+            Some(LegacySource::Last) => logger.import_last_for_restore().map(Some),
+            Some(LegacySource::History) => logger.import_history_for_restore().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn entry_refs(
+        &self,
+        legacy_session: Option<u64>,
+    ) -> io::Result<Vec<RestoreEntryRef>> {
+        self.entry_refs
+            .iter()
+            .map(|entry| match *entry {
+                SnapshotEntryRef::Archived(entry) => Ok(entry),
+                SnapshotEntryRef::Legacy(entry_id) => legacy_session
+                    .map(|session_id| RestoreEntryRef {
+                        session_id,
+                        entry_id,
+                    })
+                    .ok_or_else(|| io::Error::other("撤销状态缺少导入会话")),
+            })
+            .collect()
+    }
+
+    pub(crate) fn identities(&self) -> Vec<Option<Identity>> {
+        self.identities.clone()
     }
 
     pub(crate) fn verify(&self, logger: &RenameLogger) -> io::Result<()> {
-        let path = if self.all_history {
-            &logger.history_path
-        } else {
-            &logger.last_path
-        };
-        if read_optional(path)? != self.journal_bytes
+        if read_optional(&logger.last_path)? != self.last_bytes
+            || read_optional(&logger.history_path)? != self.history_bytes
             || read_optional(&logger.identity_path)? != self.identity_bytes
+            || logger.read_undo_bytes()? != self.undo_bytes
         {
             return Err(io::Error::other(
                 "Restore log changed; review the entries and confirm again",
@@ -82,6 +175,7 @@ impl RenameLogger {
             last_path: log_dir.join("last.log"),
             error_path: log_dir.join("error.log"),
             identity_path: log_dir.join("identity.jsonl"),
+            undo_path: log_dir.join("undo.json"),
             log_dir,
         }
     }
@@ -123,17 +217,79 @@ impl RenameLogger {
 
     pub fn snapshot(&self, all_history: bool) -> io::Result<RestoreSnapshot> {
         let _lock = self.lock_operation()?;
-        let journal_bytes = read_optional(if all_history {
-            &self.history_path
+        let last_bytes = read_optional(&self.last_path)?;
+        let history_bytes = read_optional(&self.history_path)?;
+        let undo_bytes = self.read_undo_bytes()?;
+        let undo_initialized = undo_bytes.as_ref().is_some_and(|bytes| !bytes.is_empty());
+        let undo = parse_undo_state(undo_bytes.as_deref())?;
+        let mut entries = Vec::new();
+        let mut entry_refs = Vec::new();
+        let mut identities = Vec::new();
+        let mut legacy_source = None;
+
+        let mut append_session = |session: &UndoSession| {
+            for entry in &session.entries {
+                entries.push((entry.old.clone(), entry.new.clone()));
+                entry_refs.push(SnapshotEntryRef::Archived(RestoreEntryRef {
+                    session_id: session.id,
+                    entry_id: entry.id,
+                }));
+                identities.push(
+                    entry
+                        .identity
+                        .and_then(|values| Identity::from_components(&values)),
+                );
+            }
+        };
+
+        if all_history && !undo_initialized {
+            let history = parse_pairs_checked(history_bytes.as_deref().unwrap_or_default())?;
+            if !history.is_empty() {
+                entry_refs.extend((0..history.len() as u64).map(SnapshotEntryRef::Legacy));
+                identities.extend(self.read_identities(&history).0);
+                entries.extend(history);
+                legacy_source = Some(LegacySource::History);
+            }
         } else {
-            &self.last_path
-        })?;
-        let entries = parse_pairs_checked(journal_bytes.as_deref().unwrap_or_default())?;
+            if all_history {
+                for session in &undo.sessions {
+                    append_session(session);
+                }
+            }
+            match undo.cursor {
+                UndoCursor::Last => {
+                    let last = parse_pairs_checked(last_bytes.as_deref().unwrap_or_default())?;
+                    if !last.is_empty() {
+                        entry_refs.extend((0..last.len() as u64).map(SnapshotEntryRef::Legacy));
+                        identities.extend(self.read_identities(&last).0);
+                        entries.extend(last);
+                        legacy_source = Some(LegacySource::Last);
+                    } else if !all_history && let Some(session) = undo.sessions.last() {
+                        append_session(session);
+                    }
+                }
+                UndoCursor::Session(id) if !all_history => {
+                    let session = undo
+                        .sessions
+                        .iter()
+                        .find(|session| session.id == id)
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "撤销状态缺少当前会话")
+                        })?;
+                    append_session(session);
+                }
+                UndoCursor::Session(_) | UndoCursor::Done => {}
+            }
+        }
         Ok(RestoreSnapshot {
             entries,
-            all_history,
-            journal_bytes,
+            entry_refs,
+            identities,
+            legacy_source,
+            last_bytes,
+            history_bytes,
             identity_bytes: read_optional(&self.identity_path)?,
+            undo_bytes,
         })
     }
 
@@ -149,6 +305,140 @@ impl RenameLogger {
         let lock = open_log(&self.log_dir.join("operation.lock"), false)?;
         lock_log(&lock)?;
         Ok(lock)
+    }
+
+    fn read_undo_bytes(&self) -> io::Result<Option<Vec<u8>>> {
+        let bytes = read_optional(&self.undo_path)?;
+        if bytes.is_some() {
+            drop(open_log(&self.undo_path, false)?);
+        }
+        Ok(bytes)
+    }
+
+    fn read_undo_state(&self) -> io::Result<UndoState> {
+        parse_undo_state(self.read_undo_bytes()?.as_deref())
+    }
+
+    fn push_session(
+        state: &mut UndoState,
+        pairs: Vec<(PathBuf, PathBuf)>,
+        identities: Vec<Option<Identity>>,
+    ) -> Option<u64> {
+        if pairs.is_empty() {
+            return None;
+        }
+        let id = state.next_session_id;
+        state.next_session_id += 1;
+        state.sessions.push(UndoSession {
+            id,
+            entries: pairs
+                .into_iter()
+                .zip(identities)
+                .enumerate()
+                .map(|(index, ((old, new), identity))| UndoEntry {
+                    id: index as u64,
+                    old,
+                    new,
+                    identity: identity.map(Identity::components),
+                })
+                .collect(),
+        });
+        Some(id)
+    }
+
+    fn archive_last(
+        &self,
+        state: &mut UndoState,
+        import_legacy_history: bool,
+    ) -> io::Result<Option<u64>> {
+        let pairs = read_pairs_checked(&self.last_path)?;
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        let history = if import_legacy_history {
+            read_pairs_checked(&self.history_path)?
+        } else {
+            Vec::new()
+        };
+        let suffix_start = history.len().checked_sub(pairs.len());
+        if let Some(start) = suffix_start.filter(|&start| history[start..] == pairs) {
+            let identities = self.read_identities(&history).0;
+            Self::push_session(
+                state,
+                history[..start].to_vec(),
+                identities[..start].to_vec(),
+            );
+            Ok(Self::push_session(
+                state,
+                pairs,
+                identities[start..].to_vec(),
+            ))
+        } else {
+            let identities = self.read_identities(&pairs).0;
+            Ok(Self::push_session(state, pairs, identities))
+        }
+    }
+
+    fn archive_history(&self, state: &mut UndoState) -> io::Result<Option<u64>> {
+        let pairs = read_pairs_checked(&self.history_path)?;
+        let identities = self.read_identities(&pairs).0;
+        Ok(Self::push_session(state, pairs, identities))
+    }
+
+    fn prepare_new_session(&self) -> io::Result<()> {
+        let undo_bytes = self.read_undo_bytes()?;
+        let import_legacy_history = undo_bytes.as_ref().is_none_or(|bytes| bytes.is_empty());
+        let mut state = parse_undo_state(undo_bytes.as_deref())?;
+        if state.cursor == UndoCursor::Last {
+            let mut archived = self.archive_last(&mut state, import_legacy_history)?;
+            if archived.is_none() && import_legacy_history {
+                archived = self.archive_history(&mut state)?;
+            }
+            if let Some(id) = archived {
+                state.cursor = UndoCursor::Session(id);
+                write_undo_state(&self.log_dir, &self.undo_path, &state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_new_session(&self) -> io::Result<()> {
+        let mut state = self.read_undo_state()?;
+        state.cursor = UndoCursor::Last;
+        write_undo_state(&self.log_dir, &self.undo_path, &state)
+    }
+
+    pub(crate) fn import_last_for_restore(&self) -> io::Result<u64> {
+        let undo_bytes = self.read_undo_bytes()?;
+        let import_legacy_history = undo_bytes.as_ref().is_none_or(|bytes| bytes.is_empty());
+        let mut state = parse_undo_state(undo_bytes.as_deref())?;
+        if state.cursor != UndoCursor::Last {
+            return Err(io::Error::other(
+                "Restore log changed; review the entries and confirm again",
+            ));
+        }
+        let id = self
+            .archive_last(&mut state, import_legacy_history)?
+            .ok_or_else(|| io::Error::other("没有可恢复的记录"))?;
+        state.cursor = UndoCursor::Session(id);
+        write_undo_state(&self.log_dir, &self.undo_path, &state)?;
+        Ok(id)
+    }
+
+    pub(crate) fn import_history_for_restore(&self) -> io::Result<u64> {
+        let undo_bytes = self.read_undo_bytes()?;
+        if undo_bytes.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
+            return Err(io::Error::other(
+                "Restore log changed; review the entries and confirm again",
+            ));
+        }
+        let mut state = parse_undo_state(undo_bytes.as_deref())?;
+        let id = self
+            .archive_history(&mut state)?
+            .ok_or_else(|| io::Error::other("没有可恢复的记录"))?;
+        state.cursor = UndoCursor::Session(id);
+        write_undo_state(&self.log_dir, &self.undo_path, &state)?;
+        Ok(id)
     }
 
     pub(crate) fn read_identities(
@@ -255,17 +545,40 @@ impl RenameLogger {
             history = open_log(&self.history_path, true)?;
         }
         if reset {
+            self.prepare_new_session()?;
             last.set_len(0)?;
+            self.finish_new_session()?;
         } else {
             last.seek(SeekFrom::End(0))?;
         }
         Ok(CheckedSession {
             _operation: operation,
-            last,
-            history,
+            last: Some(last),
+            history: Some(history),
             error,
             error_path: self.error_path.clone(),
-            identity,
+            identity: Some(identity),
+            restore: None,
+        })
+    }
+
+    pub(crate) fn begin_restore_locked_session(
+        &self,
+        operation: File,
+    ) -> io::Result<CheckedSession> {
+        let state = self.read_undo_state()?;
+        Ok(CheckedSession {
+            _operation: operation,
+            last: None,
+            history: None,
+            error: Some(open_log(&self.error_path, true)?),
+            error_path: self.error_path.clone(),
+            identity: None,
+            restore: Some(RestoreLog {
+                state,
+                log_dir: self.log_dir.clone(),
+                undo_path: self.undo_path.clone(),
+            }),
         })
     }
 
@@ -288,22 +601,29 @@ impl RenameLogger {
 
 pub(crate) struct CheckedSession {
     _operation: File,
-    last: File,
-    history: File,
+    last: Option<File>,
+    history: Option<File>,
     error: Option<File>,
     error_path: PathBuf,
-    identity: File,
+    identity: Option<File>,
+    restore: Option<RestoreLog>,
+}
+
+struct RestoreLog {
+    state: UndoState,
+    log_dir: PathBuf,
+    undo_path: PathBuf,
 }
 
 impl CheckedSession {
     #[cfg(test)]
     pub(crate) fn make_last_read_only_for_test(&mut self) {
-        self.last = File::open(self.error_path.with_file_name("last.log")).unwrap();
+        self.last = Some(File::open(self.error_path.with_file_name("last.log")).unwrap());
     }
 
     #[cfg(test)]
     pub(crate) fn make_history_read_only_for_test(&mut self) {
-        self.history = File::open(self.error_path.with_file_name("history.log")).unwrap();
+        self.history = Some(File::open(self.error_path.with_file_name("history.log")).unwrap());
     }
 
     #[cfg(test)]
@@ -322,7 +642,12 @@ impl CheckedSession {
             "new": actual.to_str().expect("validated log path"),
             "identity": identity.components(),
         });
-        write_line(&mut self.identity, &format!("{}\n", record))?;
+        write_line(
+            self.identity
+                .as_mut()
+                .expect("forward identity log is open"),
+            &format!("{}\n", record),
+        )?;
         self.record_paths(old, actual)
     }
 
@@ -330,10 +655,12 @@ impl CheckedSession {
         let line = record_line(old, actual)?;
         let mut errors = Vec::new();
         for (name, file) in [
-            ("last.log", &mut self.last),
-            ("history.log", &mut self.history),
+            ("last.log", self.last.as_mut()),
+            ("history.log", self.history.as_mut()),
         ] {
-            if let Err(error) = write_line(file, &line) {
+            if let Some(file) = file
+                && let Err(error) = write_line(file, &line)
+            {
                 errors.push(format!("{name}: {error}"));
             }
         }
@@ -342,6 +669,35 @@ impl CheckedSession {
         } else {
             Err(io::Error::other(errors.join("; ")))
         }
+    }
+
+    pub(crate) fn is_restore(&self) -> bool {
+        self.restore.is_some()
+    }
+
+    pub(crate) fn record_restore(&mut self, entry: RestoreEntryRef) -> io::Result<()> {
+        let restore = self.restore.as_mut().expect("restore state is present");
+        let position = restore
+            .state
+            .sessions
+            .iter()
+            .position(|session| session.id == entry.session_id)
+            .ok_or_else(|| io::Error::other("撤销状态缺少当前会话"))?;
+        let entries = &mut restore.state.sessions[position].entries;
+        let previous_len = entries.len();
+        entries.retain(|candidate| candidate.id != entry.entry_id);
+        if entries.len() == previous_len {
+            return Err(io::Error::other("恢复记录与撤销状态不匹配"));
+        }
+        if entries.is_empty() {
+            restore.state.sessions.remove(position);
+        }
+        restore.state.cursor = restore
+            .state
+            .sessions
+            .last()
+            .map_or(UndoCursor::Done, |session| UndoCursor::Session(session.id));
+        write_undo_state(&restore.log_dir, &restore.undo_path, &restore.state)
     }
 
     pub fn record_error(&mut self, message: &str) -> io::Result<()> {
@@ -353,6 +709,41 @@ impl CheckedSession {
             &format!("{message}\n"),
         )
     }
+}
+
+fn parse_undo_state(bytes: Option<&[u8]>) -> io::Result<UndoState> {
+    let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty()) else {
+        return Ok(UndoState::default());
+    };
+    let state: UndoState = serde_json::from_slice(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if state.version != UNDO_VERSION
+        || state.next_session_id == 0
+        || state
+            .sessions
+            .iter()
+            .any(|session| session.id >= state.next_session_id)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "撤销状态版本或会话编号无效",
+        ));
+    }
+    Ok(state)
+}
+
+fn write_undo_state(log_dir: &Path, path: &Path, state: &UndoState) -> io::Result<()> {
+    drop(open_log(path, false)?);
+    let mut json = serde_json::to_vec_pretty(state)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    json.push(b'\n');
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".onomedit-undo-")
+        .tempfile_in(log_dir)?;
+    temporary.write_all(&json)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn open_log(path: &Path, append: bool) -> io::Result<File> {
@@ -481,7 +872,13 @@ mod tests {
     fn checked_session_rejects_redirected_log_files_without_touching_referents() {
         use std::os::unix::fs::symlink;
 
-        for redirected_name in ["last.log", "history.log", "error.log", "identity.jsonl"] {
+        for redirected_name in [
+            "last.log",
+            "history.log",
+            "error.log",
+            "identity.jsonl",
+            "undo.json",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let logger = RenameLogger::new(dir.path().join("logs"));
             fs::create_dir_all(&logger.log_dir).unwrap();
@@ -535,7 +932,13 @@ mod tests {
 
     #[test]
     fn unsafe_logs_reject_directories_and_hard_links_before_resetting_last() {
-        for name in ["last.log", "history.log", "error.log", "identity.jsonl"] {
+        for name in [
+            "last.log",
+            "history.log",
+            "error.log",
+            "identity.jsonl",
+            "undo.json",
+        ] {
             for hard_link in [false, true] {
                 let root = tempfile::tempdir().unwrap();
                 let logger = RenameLogger::new(root.path().join("logs"));
@@ -567,11 +970,38 @@ mod tests {
         let target = dir.path().join("target");
         fs::write(&target, "payload").unwrap();
         let mut log = logger.begin_checked_session(true).unwrap();
-        log.identity = File::open(&logger.identity_path).unwrap();
+        log.identity = Some(File::open(&logger.identity_path).unwrap());
         assert!(log.record(Path::new("old"), &target).is_err());
         drop(log);
         assert!(logger.read_last().is_empty());
         assert!(logger.read_history().is_empty());
+    }
+
+    #[test]
+    fn new_session_archive_is_idempotent_across_interruptions() {
+        for clear_before_retry in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let logger = RenameLogger::new(root.path().join("logs"));
+            fs::create_dir_all(&logger.log_dir).unwrap();
+            fs::write(&logger.last_path, "a<-->b\n").unwrap();
+
+            logger.prepare_new_session().unwrap();
+            let state = logger.read_undo_state().unwrap();
+            assert_eq!(state.sessions.len(), 1);
+            assert_eq!(state.cursor, UndoCursor::Session(1));
+
+            if clear_before_retry {
+                fs::write(&logger.last_path, "").unwrap();
+            }
+            logger.prepare_new_session().unwrap();
+            let state = logger.read_undo_state().unwrap();
+            assert_eq!(state.sessions.len(), 1);
+            assert_eq!(state.next_session_id, 2);
+
+            fs::write(&logger.last_path, "").unwrap();
+            logger.finish_new_session().unwrap();
+            assert_eq!(logger.read_undo_state().unwrap().cursor, UndoCursor::Last);
+        }
     }
 
     #[test]
