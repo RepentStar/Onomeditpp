@@ -31,6 +31,8 @@ Onomedit 把待改名称写进临时文件，每行一个。你可以在记事�
 
 ## 五分钟快速上手
 
+> GIF 演示使用 VHS 录制，脚本无法在 nvim 中方便的编辑文字所以均使用替换命令进行编辑，实际使用过程中使用人类的方式编辑即可
+
 ### 第一次使用 CLI
 
 首次启动会自动探测编辑器。运行 `onomedit config` 查看当前设置，也可以手工选择编辑器
@@ -65,6 +67,8 @@ onomedit rename "*.jpg"
 ```
 
 要撤销最近一次重命名，运行 `onomedit restore` 并确认
+
+![快速上手：在编辑器中逐行改名并预览](demos/quickstart.gif)
 
 ### 第一次使用 GUI
 
@@ -109,6 +113,8 @@ onomedit config set exit_after false
 | `full`         | `C:\照片\a.tar.gz` | `C:\归档\archive.gz` | `C:\归档\archive.gz`  |
 
 `stem` 和 `ext` 以最后一个扩展名为界，填写扩展名时通常要带 `.`。用 `full` 改名并移动时，程序会按需创建目标目录
+
+![路径类型：只编辑扩展名](demos/path-types.gif)
 
 用 `--path-type` 临时指定模式
 
@@ -396,9 +402,13 @@ IMG-<d>yyyyMMdd;-<n>1;4;1;
 
 每个批次重置编号。步长或位数小于 1 会按 1 处理。未知或格式不完整的占位符会尽量原样保留
 
+![占位符：在编辑器中写模板，保存后展开](demos/placeholders.gif)
+
 ## 自动规则
 
 一次性改名可以用编辑器的查找替换、多光标或宏。需要反复执行相同操作时，可把规则写入 `auto_rules`，再用 `--no-editor` 直接应用
+
+![自动规则：不打开编辑器直接应用规则](demos/auto-rules.gif)
 
 <details>
 <summary>展开规则字段与配置示例</summary>
@@ -561,6 +571,8 @@ onomedit restore --partial   # 打开最近一次日志，保留想恢复的行
 `--partial` 会打开包含 `旧路径<-->新路径` 的临时文件。删除不想恢复的整行，保留想恢复的行，然后保存退出；不要修改分隔符或新增行。此模式沿用编辑器筛选流程，不再要求额外确认
 
 `--all` 与 `--partial` 同时出现时，当前实现优先执行 `--partial`，只筛选最近一次记录；建议不要组合。恢复目标被占用时会沿用安全冲突处理并可能添加序号
+
+![执行重命名、查看日志并恢复](demos/rename-restore.gif)
 
 ### `history [--all]`
 
