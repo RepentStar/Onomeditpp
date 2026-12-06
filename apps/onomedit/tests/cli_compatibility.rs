@@ -123,6 +123,7 @@ fn partial_restore_only_deletes_rows_and_preserves_normal_editor_line_counts() {
     );
     for (mode, expected_count, success) in [
         ("one", 1, true),
+        ("atomic-one", 1, true),
         ("empty", 0, true),
         ("keep", 2, true),
         ("add", 0, false),
@@ -133,6 +134,8 @@ fn partial_restore_only_deletes_rows_and_preserves_normal_editor_line_counts() {
         ("blank", 0, false),
     ] {
         let root = tempfile::tempdir().unwrap();
+        let edit_dir = root.path().join("edit-temp");
+        fs::create_dir(&edit_dir).unwrap();
         let config_root = root.path().join("config");
         let config_dir = if cfg!(target_os = "macos") {
             config_root.join("Library/Application Support/Onomedit")
@@ -145,6 +148,7 @@ fn partial_restore_only_deletes_rows_and_preserves_normal_editor_line_counts() {
             serde_json::to_vec(&serde_json::json!({
                 "language": "en-US", "editor": format!("\"{}\" {mode}", editor.display()),
                 "multi_tab": false,
+                "temp_dir": edit_dir.to_str().unwrap(),
             }))
             .unwrap(),
         )
@@ -163,6 +167,11 @@ fn partial_restore_only_deletes_rows_and_preserves_normal_editor_line_counts() {
         );
         fs::write(config_dir.join("log/last.log"), &log).unwrap();
         let output = run(&["restore", "--partial", "--all"], &config_root, None);
+        assert_eq!(
+            fs::read_dir(&edit_dir).unwrap().count(),
+            0,
+            "{mode}: temporary files leaked"
+        );
         assert_eq!(
             output.status.success(),
             success,
@@ -784,4 +793,264 @@ fn rust_cli_rename_history_restore_workflow() {
     );
     assert!(source.exists());
     assert!(!renamed.exists());
+}
+
+#[test]
+fn invalid_user_updates_preserve_existing_config_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    assert!(
+        run(
+            &["config", "set", "editor", "configured-editor"],
+            directory.path(),
+            None
+        )
+        .status
+        .success()
+    );
+    let path = if cfg!(target_os = "macos") {
+        directory
+            .path()
+            .join("Library/Application Support/Onomedit/config.json")
+    } else {
+        directory.path().join("Onomedit/config.json")
+    };
+    let before = fs::read(&path).unwrap();
+    for (key, value) in [
+        ("sort_by", "invalid"),
+        ("subdirs_depth", "-1"),
+        ("editor_timeout", "0"),
+        ("editor_timeout", "inf"),
+        ("editor_timeout", "1e300"),
+        ("auto_rules", r#"[{"kind":"unknown"}]"#),
+    ] {
+        let output = run(&["config", "set", key, value], directory.path(), None);
+        assert_eq!(output.status.code(), Some(1), "{key}={value}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn restore_refuses_a_different_log_after_confirmation() {
+    use std::io::Read;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = if cfg!(target_os = "macos") {
+        root.path().join("Library/Application Support/Onomedit")
+    } else {
+        root.path().join("Onomedit")
+    };
+    fs::create_dir_all(cfg.join("log")).unwrap();
+    fs::write(
+        cfg.join("config.json"),
+        r#"{"editor":"configured-editor","language":"en-US"}"#,
+    )
+    .unwrap();
+    let old_a = root.path().join("old-a");
+    let new_a = root.path().join("new-a");
+    let old_b = root.path().join("old-b");
+    let new_b = root.path().join("new-b");
+    fs::write(&new_a, "A").unwrap();
+    fs::write(&new_b, "B").unwrap();
+    let log = cfg.join("log/last.log");
+    fs::write(
+        &log,
+        format!("{}<-->{}\n", old_a.display(), new_a.display()),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_onomedit-cli"))
+        .arg("restore")
+        .env("APPDATA", root.path())
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut prompt = Vec::new();
+    while !prompt.ends_with(b"[y/N] ") {
+        let mut byte = [0];
+        assert_eq!(stdout.read(&mut byte).unwrap(), 1);
+        prompt.push(byte[0]);
+    }
+    fs::write(
+        &log,
+        format!("{}<-->{}\n", old_b.display(), new_b.display()),
+    )
+    .unwrap();
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(fs::read(new_a).unwrap(), b"A");
+    assert_eq!(fs::read(new_b).unwrap(), b"B");
+    assert!(!old_a.exists() && !old_b.exists());
+}
+
+#[test]
+fn unreadable_history_reports_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = if cfg!(target_os = "macos") {
+        root.path().join("Library/Application Support/Onomedit")
+    } else {
+        root.path().join("Onomedit")
+    };
+    fs::create_dir_all(cfg.join("log/last.log")).unwrap();
+    fs::write(cfg.join("config.json"), r#"{"editor":"configured-editor"}"#).unwrap();
+    for args in [vec!["history"], vec!["restore", "--yes"]] {
+        let output = run(&args, root.path(), None);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn invalid_rename_overrides_fail_before_editor_or_file_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("a.txt");
+    fs::write(&source, "A").unwrap();
+    for value in [
+        "--timeout=inf",
+        "--timeout=NaN",
+        "--timeout=1e300",
+        "--timeout=0",
+        "--depth=-1",
+    ] {
+        let output = run(
+            &[
+                "rename",
+                source.to_str().unwrap(),
+                "--no-editor",
+                "--dry-run",
+                value,
+            ],
+            root.path(),
+            None,
+        );
+        assert_eq!(output.status.code(), Some(2), "{value}");
+        assert_eq!(fs::read(&source).unwrap(), b"A");
+    }
+}
+
+#[test]
+fn informational_commands_leave_missing_and_corrupt_config_untouched() {
+    for initial in [None, Some("{broken")] {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = if cfg!(target_os = "macos") {
+            root.path()
+                .join("Library/Application Support/Onomedit/config.json")
+        } else {
+            root.path().join("Onomedit/config.json")
+        };
+        if let Some(raw) = initial {
+            fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+            fs::write(&cfg, raw).unwrap();
+        }
+        for args in [
+            vec!["help"],
+            vec!["version"],
+            vec!["completion", "bash"],
+            vec!["rename", "--help"],
+        ] {
+            assert!(run(&args, root.path(), None).status.success());
+            match initial {
+                Some(raw) => assert_eq!(fs::read(&cfg).unwrap(), raw.as_bytes()),
+                None => assert!(!cfg.exists()),
+            }
+            assert!(!cfg.with_extension("json.bak").exists());
+        }
+    }
+}
+
+#[test]
+fn rejected_update_preserves_config_that_needs_editor_detection() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = if cfg!(target_os = "macos") {
+        root.path()
+            .join("Library/Application Support/Onomedit/config.json")
+    } else {
+        root.path().join("Onomedit/config.json")
+    };
+    fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    let original = br#"{"editor":"","path_type":"legacy-custom"}"#;
+    fs::write(&cfg, original).unwrap();
+    let output = run(&["config", "set", "sort_by", "invalid"], root.path(), None);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(fs::read(&cfg).unwrap(), original);
+}
+
+#[test]
+fn editor_failure_and_timeout_preserve_sources_and_cleanup_edit_files() {
+    let root = tempfile::tempdir().unwrap();
+    let editor = root
+        .path()
+        .join(format!("fake_editor{}", std::env::consts::EXE_SUFFIX));
+    let build = Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&editor)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/onomedit-platform/tests/support/fake_editor.rs"
+        ))
+        .output()
+        .unwrap();
+    assert!(build.status.success());
+    let cfg = if cfg!(target_os = "macos") {
+        root.path().join("Library/Application Support/Onomedit")
+    } else {
+        root.path().join("Onomedit")
+    };
+    fs::create_dir_all(&cfg).unwrap();
+    let edit_dir = root.path().join("edit-temp");
+    fs::create_dir(&edit_dir).unwrap();
+    let source = root.path().join("a.txt");
+    fs::write(&source, "payload").unwrap();
+    for (command, timeout) in [
+        (format!("\"{}\" save-fail", editor.display()), 2.0),
+        (format!("\"{}\" launcher", editor.display()), 0.1),
+        ("\"\"".into(), 0.1),
+    ] {
+        let data = serde_json::json!({ "editor": command, "editor_timeout": timeout,
+            "temp_dir": edit_dir, "auto_rules": [{"scope":"stem", "find":"a", "replace":"rule"}] });
+        fs::write(cfg.join("config.json"), serde_json::to_vec(&data).unwrap()).unwrap();
+        let output = run(&["rename", source.to_str().unwrap()], root.path(), None);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(fs::read(&source).unwrap(), b"payload");
+        assert!(!root.path().join("rule.txt").exists());
+        assert!(!root.path().join("changed.txt").exists());
+        assert_eq!(fs::read_dir(&edit_dir).unwrap().count(), 0);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_completion_works_for_cli_executable_and_config_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let output = run(&["completion", "pwsh"], root.path(), None);
+    assert!(output.status.success());
+    let completion = root.path().join("completion.ps1");
+    fs::write(&completion, output.stdout).unwrap();
+    let probe = root.path().join("probe.ps1");
+    fs::write(&probe, r#"param([string]$CompletionPath)
+. $CompletionPath
+foreach ($line in @('onomedit-cli re', 'onomedit-cli.exe config set excl')) {
+    [System.Management.Automation.CommandCompletion]::CompleteInput($line, $line.Length, $null).CompletionMatches | ForEach-Object CompletionText
+}
+"#).unwrap();
+    let result = Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(&probe)
+        .arg(&completion)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.lines().any(|line| line.trim() == "rename"), "{text}");
+    assert!(
+        text.lines().any(|line| line.trim() == "exclude.hidden"),
+        "{text}"
+    );
 }

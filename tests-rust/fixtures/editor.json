@@ -38,11 +38,12 @@
       "expected_status_contains": ["启动器"]
     },
     {
-      "name": "launcher_poll_timeout_continues",
+      "name": "launcher_poll_timeout_aborts",
       "mode": "launcher",
       "initial": "line1\n",
       "multi_tab": false,
       "timeout_ms": 350,
+      "expected_timeout": true,
       "expected_changed": false,
       "expected_status_contains": ["启动器", "等待保存超时"]
     },
@@ -57,21 +58,23 @@
       "expected_status_contains": ["多标签模式"]
     },
     {
-      "name": "multi_tab_timeout_continues",
+      "name": "multi_tab_timeout_aborts",
       "mode": "launcher",
       "initial": "line1\n",
       "multi_tab": true,
       "timeout_ms": 350,
+      "expected_timeout": true,
       "expected_changed": false,
       "expected_status_contains": ["多标签模式", "等待保存超时"]
     },
     {
-      "name": "long_running_process_timeout_continues",
+      "name": "long_running_process_timeout_aborts",
       "mode": "sleep",
       "args": ["0.8"],
       "initial": "line1\n",
       "multi_tab": false,
       "timeout_ms": 250,
+      "expected_timeout": true,
       "expected_changed": false,
       "expected_status_contains": ["等待编辑器超时"]
     },

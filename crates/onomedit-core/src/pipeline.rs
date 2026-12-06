@@ -3,110 +3,20 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use thiserror::Error;
-
 use crate::absolute_path::{self, Source};
 use crate::absolute_rename::MovePlan;
 use crate::collection::{self, path_key};
 use crate::config::Config;
 use crate::diff::{diff_text, levenshtein};
 use crate::edit_file::{EditFile, EditFileError};
-use crate::journal::{RenameLogger, partial_indexes};
+use crate::journal::{RenameLogger, RestoreSnapshot, partial_indexes};
 use crate::native_move::{Identity, entry_identity, occupied, rename_no_replace};
 use crate::path::{PathItem, PathType};
 use crate::rules;
 use crate::safe_name::{sanitize_name, unique_path};
 use crate::template::{EnvContext, EnvVars};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenamePair {
-    pub old: PathBuf,
-    pub requested_new: PathBuf,
-}
-
-impl RenamePair {
-    pub fn new(old: impl Into<PathBuf>, new: impl Into<PathBuf>) -> Self {
-        Self {
-            old: old.into(),
-            requested_new: new.into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RenameResult {
-    pub success: Vec<(PathBuf, PathBuf)>,
-    pub failed: Vec<(PathBuf, PathBuf, String)>,
-    pub skipped: Vec<PathBuf>,
-    pub log_errors: Vec<String>,
-    pub identity_warnings: Vec<String>,
-}
-
-impl RenameResult {
-    pub fn total(&self) -> usize {
-        self.success.len() + self.failed.len() + self.skipped.len()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DuplicateTargetError {
-    pub conflicts: Vec<(PathBuf, Vec<PathBuf>)>,
-}
-
-impl DuplicateTargetError {
-    pub fn summary(&self) -> String {
-        let involved: usize = self
-            .conflicts
-            .iter()
-            .map(|(_, sources)| sources.len())
-            .sum();
-        format!(
-            "检测到目标重名，已中止（未执行任何重命名）: {} 组目标、涉及 {involved} 个文件",
-            self.conflicts.len()
-        )
-    }
-}
-
-impl std::fmt::Display for DuplicateTargetError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(formatter, "检测到目标重名，已中止（未执行任何重命名）:")?;
-        for (index, (target, sources)) in self.conflicts.iter().enumerate() {
-            writeln!(formatter, "  目标: {}", target.display())?;
-            for (source_index, source) in sources.iter().enumerate() {
-                let final_line =
-                    index + 1 == self.conflicts.len() && source_index + 1 == sources.len();
-                if final_line {
-                    write!(formatter, "    <- {}", source.display())?;
-                } else {
-                    writeln!(formatter, "    <- {}", source.display())?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for DuplicateTargetError {}
-
-#[derive(Debug, Error)]
-pub enum PipelineError {
-    #[error("没有可处理的文件（路径不存在或剪贴板为空）")]
-    NoFiles,
-    #[error("应用排除规则后没有可处理的文件")]
-    NoFilesAfterExclude,
-    #[error("路径包含不能无损表示的非 UTF-8 名称，未执行任何移动")]
-    NonUtf8Path,
-    #[error("--absolute 仅适用于 full 路径类型")]
-    AbsoluteRequiresFull,
-    #[error("{0}")]
-    Absolute(String),
-    #[error(transparent)]
-    EditFile(#[from] EditFileError),
-    #[error(transparent)]
-    DuplicateTarget(#[from] DuplicateTargetError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
+pub use crate::model::{DuplicateTargetError, PipelineError, RenamePair, RenameResult};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewRow {
@@ -456,6 +366,7 @@ impl RenamePipeline {
     ) -> Result<PipelineOutcome, PipelineError> {
         let temp_path = session.edit_path().to_owned();
         let pairs = self.finish_plan(&session)?;
+        check_duplicate_targets(&pairs)?;
         let absolute_plan = session
             .absolute_sources
             .take()
@@ -477,7 +388,6 @@ impl RenamePipeline {
         let result = if let Some(plan) = absolute_plan {
             plan.execute(true)?
         } else {
-            check_duplicate_targets(&pairs)?;
             let checked = logger
                 .as_ref()
                 .map(|log| log.begin_checked_session(true))
@@ -871,20 +781,28 @@ pub fn restore(
     partial_lines: Option<&[String]>,
 ) -> Result<RenameResult, PipelineError> {
     let all_history = all_history && partial_lines.is_none();
-    let original = if all_history {
-        logger.read_history()
-    } else {
-        logger.read_last()
-    };
+    let snapshot = logger.snapshot(all_history)?;
+    restore_snapshot(logger, &snapshot, partial_lines)
+}
+
+pub fn restore_snapshot(
+    logger: &RenameLogger,
+    snapshot: &RestoreSnapshot,
+    partial_lines: Option<&[String]>,
+) -> Result<RenameResult, PipelineError> {
+    let operation = logger.lock_operation()?;
+    snapshot.verify(logger)?;
+    let original = snapshot.entries();
+    let all_history = snapshot.all_history();
     let indexes = if let Some(lines) = partial_lines {
-        partial_indexes(&original, lines)?
+        partial_indexes(original, lines)?
     } else {
         (0..original.len()).collect()
     };
     if indexes.is_empty() {
         return Ok(RenameResult::default());
     }
-    let (original_identities, warnings) = logger.read_identities(&original);
+    let (original_identities, warnings) = logger.read_identities(original);
     let identities: Vec<_> = indexes.iter().map(|&i| original_identities[i]).collect();
     let pairs: Vec<_> = indexes.iter().map(|&i| original[i].clone()).collect();
     let reverse: Vec<(RenamePair, Option<Identity>)> = pairs
@@ -933,7 +851,9 @@ pub fn restore(
                 .zip(&reverse_pairs)
                 .map(|(source, pair)| RenamePair::new(&source.path, &pair.requested_new))
                 .collect();
-            let mut moved = MovePlan::build(sources, &reverse, Some(logger))?.execute(false)?;
+            let plan = MovePlan::build(sources, &reverse, Some(logger))?;
+            let checked = logger.begin_locked_session(false, operation)?;
+            let mut moved = plan.execute_with_log(false, Some(checked))?;
             moved.failed.extend(result.failed);
             moved.identity_warnings.extend(result.identity_warnings);
             return Ok(moved);
@@ -942,7 +862,7 @@ pub fn restore(
     if reverse_pairs.is_empty() {
         return Ok(result);
     }
-    let checked = Some(logger.begin_checked_session(false)?);
+    let checked = Some(logger.begin_locked_session(false, operation)?);
     let mut moved =
         Renamer::with_checked_log_and_restore_identities(checked, expected).run(&reverse_pairs)?;
     moved.failed.extend(result.failed);
@@ -1024,6 +944,34 @@ mod tests {
             "检测到目标重名，已中止（未执行任何重命名）: 1 组目标、涉及 2 个文件"
         );
         assert!(a.exists() && b.exists() && !same.exists());
+    }
+
+    #[test]
+    fn duplicate_targets_abort_dry_run_before_reporting_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            auto_rules: vec![Rule {
+                scope: PathType::Stem,
+                kind: "regex".into(),
+                find: "^[ab]$".into(),
+                replace: "same".into(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        });
+        let result = pipeline.run_direct(
+            &[a.to_str().unwrap().into(), b.to_str().unwrap().into()],
+            true,
+            None,
+        );
+        assert!(matches!(result, Err(PipelineError::DuplicateTarget(_))));
+        assert_eq!(fs::read(a).unwrap(), b"A");
+        assert_eq!(fs::read(b).unwrap(), b"B");
     }
 
     #[test]

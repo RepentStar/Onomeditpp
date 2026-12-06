@@ -14,7 +14,7 @@ _onomedit()
 
     local comps
     if [ "$COMP_CWORD" -eq 1 ]; then
-        comps="completion config gui help history rename restore version"
+        comps="@@COMMANDS@@"
     else
         case "${COMP_WORDS[1]}" in
         rename)
@@ -30,11 +30,11 @@ _onomedit()
             ;;
 
         help)
-            comps="completion config gui help history rename restore version"
+            comps="@@COMMANDS@@"
             ;;
         config)
             case "$prev" in
-                set) comps="--help" ;;
+                set) comps="@@CONFIG_KEYS@@" ;;
                 *)    comps="set set-editor reset" ;;
             esac
             ;;
@@ -45,9 +45,9 @@ _onomedit()
 
     # 值型选项的取值补全
     case "$prev" in
-        --path-type) COMPREPLY=( $(compgen -W "full name stem ext" -- "$cur") ); return 0 ;;
-        --sort-by) COMPREPLY=( $(compgen -W "default name path mtime ctime size" -- "$cur") ); return 0 ;;
-        --exclude) COMPREPLY=( $(compgen -W "f file d dir l link r readonly h hidden s system" -- "$cur") ); return 0 ;;
+        --path-type) COMPREPLY=( $(compgen -W "@@PATH_TYPES@@" -- "$cur") ); return 0 ;;
+        --sort-by) COMPREPLY=( $(compgen -W "@@SORT_KEYS@@" -- "$cur") ); return 0 ;;
+        --exclude) COMPREPLY=( $(compgen -W "@@EXCLUDE_TYPES@@" -- "$cur") ); return 0 ;;
         *) ;;
     esac
 
@@ -57,7 +57,7 @@ _onomedit()
     return 0
 }
 
-complete -o default -F _onomedit onomedit
+complete -o default -F _onomedit onomedit onomedit-cli onomedit-cli.exe
 "#;
 
 const ZSH: &str = r#"#compdef onomedit
@@ -95,9 +95,9 @@ _onomedit() {
                 '(-r --recursive)'{-r,--recursive}'[递归匹配通配符]' \
                 '--timeout=[编辑器等待超时]:秒' \
                 '--depth=[目录搜索深度]:层级' \
-                '--path-type=[路径类型]:类型:(full name stem ext)' \
-                '--sort-by=[重命名顺序]:键:(default name path mtime ctime size)' \
-                '--exclude=[排除类型]:类型:(f file d dir l link r readonly h hidden s system)' \
+                '--path-type=[路径类型]:类型:(@@PATH_TYPES@@)' \
+                '--sort-by=[重命名顺序]:键:(@@SORT_KEYS@@)' \
+                '--exclude=[排除类型]:类型:(@@EXCLUDE_TYPES@@)' \
                 '*:文件:_files'
             ;;
         restore)
@@ -125,14 +125,14 @@ const PWSH: &str = r#"# PowerShell completion for onomedit
 # 生成: onomedit completion pwsh
 # 安装: 把下面内容写入 $PROFILE (或单独文件后在 profile 中 . 或 Import)
 
-Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe -ScriptBlock {
+Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit-cli, onomedit-cli.exe -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
     # 已敲入的参数（不含最后一个补全中的词）
     $tokens = $commandAst.CommandElements | ForEach-Object { $_.Extent.Text }
     # 已知子命令；只有完整命中才视为子命令。否则视为第一级补全——CommandElements
     # 会把正在补全的半截词也算作元素，直接取 $tokens[1] 会让一级子命令补全失效。
-    $cmds = 'completion config gui help history rename restore version'.Split(' ')
+    $cmds = '@@COMMANDS@@'.Split(' ')
     $cmd = if ($tokens.Count -gt 1 -and $cmds -contains $tokens[1]) { $tokens[1] } else { '' }
 
     # 值型选项的取值
@@ -149,6 +149,17 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe -ScriptBl
           $tokens.Count - 1
       }
       $last = if ($prevIdx -ge 0) { $tokens[$prevIdx] } else { '' }
+      for ($i = $prevIdx; $i -gt 1; $i--) {
+          if ($tokens[$i].StartsWith('-')) {
+              if ($tokens[$i] -eq '--exclude') { $last = '--exclude' }
+              break
+          }
+      }
+      if ($cmd -eq 'config' -and $tokens.Count -gt 2 -and $tokens[2] -eq 'set') {
+          '@@CONFIG_KEYS@@'.Split(' ') | Where-Object { $_ -like "$wordToComplete*" } |
+              ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+          return
+      }
       if ($valueMap.ContainsKey($last)) {
           $valueMap[$last] | Where-Object { $_ -like "$wordToComplete*" } |
               ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
@@ -166,7 +177,7 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe -ScriptBl
           'history' { $candidates = '--all' }
           'config'  { $candidates = 'set','set-editor','reset' }
           'completion' { $candidates = 'bash','zsh','pwsh','fish','psc' }
-          'help'    { $candidates = 'completion config gui help history rename restore version'.Split(' ') }
+          'help'    { $candidates = '@@COMMANDS@@'.Split(' ') }
           default   { $candidates = @() }
       }
 @@TWO_SPACES@@
@@ -218,14 +229,14 @@ const PSC: &str = r#"# PSCompletions completion for onomedit
 # 用法: 配合 PSCompletions 模块（候选带 tip 提示）。把本脚本存为独立文件后在
 #       $PROFILE 中 . 加载，或按 PSCompletions 的做法放置为补全文件。
 
-Register-ArgumentCompleter -CommandName onomedit, onomedit.exe -ScriptBlock {
+Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, onomedit-cli.exe -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
     [Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.Utf8Encoding]::new()
 
     # 已敲入的完成参数；不含正在补全的半截词，由 prevIdx 处理。
     $tokens = $commandAst.CommandElements | ForEach-Object { $_.Extent.Text }
-    $cmds = 'completion config gui help history rename restore version'.Split(' ')
+    $cmds = '@@COMMANDS@@'.Split(' ')
     # 仅当 $tokens[1] 完整命中已知子命令才视为子命令；否则视为第一级补全——
     # CommandElements 会把正在补全的半截词也算作元素，直接取 $tokens[1] 会让
     # 一级子命令补全失效。
@@ -336,6 +347,21 @@ pub fn generate(shell: &str) -> Option<String> {
         "psc" => Some(PSC.to_owned()),
         _ => None,
     }?;
+    let script = script
+        .replace("@@COMMANDS@@", &crate::cli::command_names().join(" "))
+        .replace("@@CONFIG_KEYS@@", &onomedit_core::config::keys().join(" "))
+        .replace(
+            "@@PATH_TYPES@@",
+            &onomedit_core::path::PathType::ALL.join(" "),
+        )
+        .replace(
+            "@@SORT_KEYS@@",
+            &onomedit_core::collection::SORT_BY_CHOICES.join(" "),
+        )
+        .replace(
+            "@@EXCLUDE_TYPES@@",
+            &onomedit_core::config::EXCLUDE_CHOICES.join(" "),
+        );
     if current() == Language::ZhCn {
         return Some(script);
     }

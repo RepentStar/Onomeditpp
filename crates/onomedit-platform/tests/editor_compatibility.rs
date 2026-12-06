@@ -43,6 +43,8 @@ struct LaunchCase {
     multi_tab: bool,
     timeout_ms: u64,
     expected_changed: bool,
+    #[serde(default)]
+    expected_timeout: bool,
     expected_content: Option<String>,
     #[serde(default)]
     expected_status_contains: Vec<String>,
@@ -126,6 +128,46 @@ fn shared_editor_split_cases_match_expected_behavior() {
 }
 
 #[test]
+fn editor_errors_abort_empty_commands_nonzero_exits_and_timeouts() {
+    for (mode, multi_tab) in [
+        ("save-fail", false),
+        ("fail", true),
+        ("sleep", false),
+        ("launcher", true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("edit.txt");
+        fs::write(&path, "original\n").unwrap();
+        let signature = onomedit_core::edit_file::signature(&path).unwrap();
+        let command = format!("{} {mode}", command_arg(&test_editor().to_string_lossy()));
+        let result = onomedit_platform::editor::launch_and_wait(
+            &command,
+            &path,
+            signature,
+            multi_tab,
+            Duration::from_millis(100),
+            |_| {},
+        );
+        assert!(result.is_err(), "{mode} must abort");
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("edit.txt");
+    fs::write(&path, "original\n").unwrap();
+    let signature = onomedit_core::edit_file::signature(&path).unwrap();
+    assert!(
+        onomedit_platform::editor::launch_and_wait(
+            "\"\"",
+            &path,
+            signature,
+            false,
+            Duration::from_millis(100),
+            |_| {},
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn shared_editor_launch_cases_match_expected_behavior() {
     #[cfg(windows)]
     let _environment_guard = ENVIRONMENT_LOCK.lock().expect("lock process environment");
@@ -146,15 +188,23 @@ fn shared_editor_launch_cases_match_expected_behavior() {
         let command = parts.join(" ");
         let mut statuses = Vec::new();
 
-        onomedit_platform::editor::launch_and_wait(
+        let result = onomedit_platform::editor::launch_and_wait(
             &command,
             &edit_path,
             before,
             case.multi_tab,
             Duration::from_millis(case.timeout_ms),
             |status| statuses.push(status.to_owned()),
-        )
-        .unwrap_or_else(|error| panic!("case {} failed to launch: {error}", case.name));
+        );
+        if case.expected_timeout {
+            assert!(
+                matches!(result, Err(onomedit_platform::editor::EditorError::Timeout)),
+                "{}: {result:?}",
+                case.name
+            );
+        } else {
+            result.unwrap_or_else(|error| panic!("case {} failed to launch: {error}", case.name));
+        }
 
         let after = onomedit_core::edit_file::signature(&edit_path)
             .expect("read final edit file signature");

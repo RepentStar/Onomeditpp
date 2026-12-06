@@ -9,18 +9,19 @@ use eframe::egui::{self, Color32, RichText};
 use onomedit_core::collection;
 use onomedit_core::config::{self, Config};
 use onomedit_core::diff::{diff_text, levenshtein};
-use onomedit_core::journal::RenameLogger;
+use onomedit_core::journal::{RenameLogger, RestoreSnapshot};
 use onomedit_core::path::{PathItem, PathType};
 use onomedit_core::pipeline::{
     DuplicateTargetError, IdentitySnapshot, RenamePair, RenamePipeline, RenameResult, Renamer,
-    find_duplicate_targets, restore,
+    find_duplicate_targets, restore_snapshot,
 };
 use onomedit_platform::{clipboard, editor};
 
 const WINDOW_TITLE: &str = "Onomedit - 批量重命名";
 
 pub fn run() -> eframe::Result<()> {
-    let language = Language::from_code(&config::load().language);
+    let config = config::try_load().map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    let language = Language::from_code(&config.language);
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/onomedit.png"))
         .expect("the embedded Onomedit window icon must be a valid PNG");
     let options = eframe::NativeOptions {
@@ -32,7 +33,7 @@ pub fn run() -> eframe::Result<()> {
     eframe::run_native(
         language.text(WINDOW_TITLE),
         options,
-        Box::new(|creation| Ok(Box::new(OnomeditApp::new(creation)))),
+        Box::new(move |creation| Ok(Box::new(OnomeditApp::new(creation, config)))),
     )
 }
 
@@ -48,7 +49,7 @@ enum WorkerEvent {
         pairs: Vec<RenamePair>,
         identities: IdentitySnapshot,
         base: PathBuf,
-        config: Config,
+        config: Box<Config>,
         dry_run: bool,
     },
     Completed {
@@ -159,6 +160,31 @@ impl SettingsDraft {
             .trim()
             .parse()
             .map_err(|_| language.text("展开层级必须是整数").to_owned())?;
+        config::validate_user_update(
+            &mut self.config,
+            &[
+                "language",
+                "editor",
+                "editor_alt",
+                "editor_timeout",
+                "subdirs_depth",
+                "path_type",
+                "sort_by",
+                "multi_tab",
+                "open_editor",
+                "apply_rules",
+                "enable_envvars",
+                "enable_auto_rules",
+                "sort_reverse",
+                "expand_subdirs",
+                "skip_confirmation",
+                "exit_after",
+                "exclude",
+                "preview",
+                "safety",
+            ],
+        )
+        .map_err(|error| error.to_string())?;
         Ok(self.config)
     }
 }
@@ -168,6 +194,7 @@ enum View {
     Main,
     Confirm(ConfirmationState),
     Settings(SettingsDraft),
+    RestoreConfirm(RestoreSnapshot),
 }
 
 struct OnomeditApp {
@@ -187,9 +214,8 @@ struct OnomeditApp {
 }
 
 impl OnomeditApp {
-    fn new(creation: &eframe::CreationContext<'_>) -> Self {
+    fn new(creation: &eframe::CreationContext<'_>, config: Config) -> Self {
         install_system_font(&creation.egui_ctx);
-        let config = config::load();
         let language = Language::from_code(&config.language);
         let (sender, receiver) = mpsc::channel();
         Self {
@@ -243,7 +269,7 @@ impl OnomeditApp {
             items
         };
         self.shown_paths = collection::sort_items(
-            collection::dedupe_items(items),
+            collection::apply_excludes(collection::dedupe_items(items), &self.config.exclude),
             &self.config.sort_by,
             self.config.sort_reverse,
         )
@@ -290,6 +316,12 @@ impl OnomeditApp {
         settings.path_type = self.path_type;
         settings.expand_subdirs = false;
         settings.subdirs_depth = self.depth;
+        settings.legacy_values.remove("path_type");
+        settings.legacy_values.remove("subdirs_depth");
+        if let Err(error) = config::validate(&settings) {
+            self.status = error.to_string();
+            return;
+        }
         if no_editor {
             settings.open_editor = false;
         }
@@ -337,7 +369,8 @@ impl OnomeditApp {
                         session.edit_path(),
                         signature,
                         settings.multi_tab,
-                        Duration::from_secs_f64(settings.editor_timeout.max(0.0)),
+                        config::editor_timeout(settings.editor_timeout)
+                            .map_err(|error| error.to_string())?,
                         |message| {
                             send_event(&sender, &repaint, WorkerEvent::Status(message.to_owned()));
                         },
@@ -347,11 +380,9 @@ impl OnomeditApp {
                 let pairs = pipeline
                     .finish_plan(&session)
                     .map_err(|error| error.to_string())?;
-                if !dry_run {
-                    let conflicts = find_duplicate_targets(&pairs);
-                    if !conflicts.is_empty() {
-                        return Err(DuplicateTargetError { conflicts }.to_string());
-                    }
+                let conflicts = find_duplicate_targets(&pairs);
+                if !conflicts.is_empty() {
+                    return Err(DuplicateTargetError { conflicts }.to_string());
                 }
                 if !dry_run && settings.skip_confirmation {
                     let logger = RenameLogger::new(config::log_dir());
@@ -377,7 +408,7 @@ impl OnomeditApp {
                             pairs,
                             identities: session.identity_snapshot(),
                             base,
-                            config: settings,
+                            config: Box::new(settings),
                             dry_run,
                         },
                     );
@@ -427,7 +458,15 @@ impl OnomeditApp {
         });
     }
 
-    fn restore_last(&mut self, context: &egui::Context) {
+    fn restore_last(&mut self) {
+        let logger = RenameLogger::new(config::log_dir());
+        match logger.snapshot(false) {
+            Ok(snapshot) => self.view = View::RestoreConfirm(snapshot),
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn execute_restore(&mut self, context: &egui::Context, snapshot: RestoreSnapshot) {
         if self.busy {
             return;
         }
@@ -440,7 +479,7 @@ impl OnomeditApp {
         let repaint = context.clone();
         std::thread::spawn(move || {
             let logger = RenameLogger::new(config::log_dir());
-            match restore(&logger, false, None) {
+            match restore_snapshot(&logger, &snapshot, None) {
                 Ok(result) => send_event(
                     &sender,
                     &repaint,
@@ -479,7 +518,7 @@ impl OnomeditApp {
                         }
                     };
                     self.view = View::Confirm(ConfirmationState::new(
-                        pairs, &base, config, dry_run, identities,
+                        pairs, &base, *config, dry_run, identities,
                     ));
                 }
                 WorkerEvent::Completed { result, operation } => {
@@ -551,10 +590,10 @@ impl OnomeditApp {
             }
             ui.separator();
             if ui.button(language.text("恢复上次")).clicked() {
-                self.restore_last(context);
+                self.restore_last();
             }
             if ui.button(language.text("设置…")).clicked() {
-                self.view = View::Settings(SettingsDraft::new(&self.config));
+                self.open_settings(&config::config_path());
             }
         });
 
@@ -911,9 +950,11 @@ impl OnomeditApp {
                     });
             });
         if reset_requested {
-            // Python 基线的“重置默认”只关闭窗口，不写配置；兼容迁移阶段保留该语义。
-            self.view = View::Main;
-            self.status = language.text("已取消设置（重置默认未保存）").to_owned();
+            let defaults = Config {
+                loaded_bytes: draft.config.loaded_bytes.clone(),
+                ..Config::default()
+            };
+            self.view = View::Settings(SettingsDraft::new(&defaults));
         } else if cancel_requested {
             self.view = View::Main;
             self.status = language.text("设置未更改").to_owned();
@@ -922,8 +963,8 @@ impl OnomeditApp {
                 return;
             };
             match draft.finish() {
-                Ok(config) => match config::save(&config) {
-                    Ok(()) => {
+                Ok(config) => match config::commit_candidate_at(config, &config::config_path()) {
+                    Ok(config) => {
                         self.config = config;
                         self.path_type = self.config.path_type;
                         self.expand_subdirs = self.config.expand_subdirs;
@@ -946,6 +987,13 @@ impl OnomeditApp {
                     }
                 }
             }
+        }
+    }
+
+    fn open_settings(&mut self, path: &Path) {
+        match config::try_load_from(path) {
+            Ok(current) => self.view = View::Settings(SettingsDraft::new(&current)),
+            Err(error) => self.status = error.to_string(),
         }
     }
 }
@@ -1002,6 +1050,22 @@ impl eframe::App for OnomeditApp {
                 View::Main => self.show_main(context, ui),
                 View::Confirm(_) => self.show_confirmation(context, ui),
                 View::Settings(_) => self.show_settings(ui),
+                View::RestoreConfirm(ref snapshot) => {
+                    let snapshot = snapshot.clone();
+                    ui.heading(self.language().text("恢复上次"));
+                    ui.label(match self.language() {
+                        Language::ZhCn => format!("本次将恢复 {} 条记录", snapshot.entries().len()),
+                        Language::EnUs => {
+                            format!("Entries to restore: {}", snapshot.entries().len())
+                        }
+                    });
+                    if ui.button(self.language().text("确认恢复")).clicked() {
+                        self.execute_restore(context, snapshot);
+                    }
+                    if ui.button(self.language().text("取消")).clicked() {
+                        self.view = View::Main;
+                    }
+                }
             });
         });
         if let Some(message) = self.alert.clone() {
@@ -1174,6 +1238,84 @@ mod tests {
         draft.editor_timeout = "invalid".to_owned();
         assert_eq!(draft.finish().unwrap_err(), "等待超时必须是数字");
         assert_eq!(source.editor_timeout, Config::default().editor_timeout);
+    }
+
+    #[test]
+    fn settings_rejects_out_of_range_numbers_without_mutating_source() {
+        let source = Config::default();
+        for raw in ["0", "-1", "NaN", "inf", "1e300"] {
+            let mut draft = SettingsDraft::new(&source);
+            draft.editor_timeout = raw.into();
+            assert!(draft.finish().is_err(), "timeout={raw}");
+        }
+        let mut draft = SettingsDraft::new(&source);
+        draft.subdirs_depth = "-1".into();
+        assert!(draft.finish().is_err());
+        assert_eq!(source.subdirs_depth, 0);
+        assert_eq!(source.editor_timeout, 120.0);
+    }
+
+    #[test]
+    fn settings_form_replaces_known_legacy_values_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"editor":123,"exclude":{"hidden":"legacy","files":true,"future":42}}"#,
+        )
+        .unwrap();
+        let source = config::try_load_from(&path).unwrap();
+        let mut draft = SettingsDraft::new(&source);
+        draft.config.editor = "corrected-editor".into();
+        draft.config.exclude.files = false;
+        let saved = config::commit_candidate_at(draft.finish().unwrap(), &path).unwrap();
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk["editor"], saved.editor);
+        assert_eq!(disk["exclude"]["files"], false);
+        assert_eq!(disk["exclude"]["hidden"], saved.exclude.hidden);
+        assert_eq!(disk["exclude"]["future"], 42);
+    }
+
+    #[test]
+    fn reopening_settings_after_conflict_loads_latest_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        config::save_to(
+            &Config {
+                editor: "configured".into(),
+                ..Config::default()
+            },
+            &path,
+        )
+        .unwrap();
+        let stale = config::try_load_from(&path).unwrap();
+        config::update_at(&path, "sort_by", "size").unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let mut app = OnomeditApp {
+            config: stale,
+            raw_paths: Vec::new(),
+            shown_paths: Vec::new(),
+            path_type: PathType::Stem,
+            expand_subdirs: true,
+            depth: 0,
+            status: String::new(),
+            busy: false,
+            view: View::Main,
+            sender,
+            receiver,
+            close_at: None,
+            alert: None,
+        };
+        app.open_settings(&path);
+        let View::Settings(mut draft) = app.view else {
+            panic!()
+        };
+        assert_eq!(draft.config.sort_by, "size");
+        draft.config.preview.diff = true;
+        config::commit_candidate_at(draft.finish().unwrap(), &path).unwrap();
+        let loaded = config::try_load_from(&path).unwrap();
+        assert_eq!(loaded.sort_by, "size");
+        assert!(loaded.preview.diff);
     }
 
     #[test]

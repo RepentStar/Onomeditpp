@@ -1,14 +1,13 @@
 use std::ffi::OsString;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use onomedit_core::collection;
 use onomedit_core::config::{self, Config};
-use onomedit_core::journal::{RenameLogger, SEPARATOR, partial_indexes};
+use onomedit_core::journal::{RenameLogger, RestoreSnapshot, SEPARATOR, partial_indexes};
 use onomedit_core::path::PathType;
-use onomedit_core::pipeline::{PipelineOutcome, RenamePipeline, restore};
+use onomedit_core::pipeline::{PipelineOutcome, RenamePipeline, RenameResult, restore_snapshot};
 use onomedit_platform::{clipboard, editor};
 
 use crate::completion;
@@ -42,6 +41,7 @@ macro_rules! error_line {
     name = "onomedit",
     version,
     disable_version_flag = true,
+    args_override_self = true,
     about = "结合外部编辑器进行批量文件重命名的工具",
     disable_help_subcommand = true,
     disable_help_flag = true
@@ -99,7 +99,11 @@ enum Command {
 enum ConfigAction {
     /// 按 KEY 设置配置项
     #[command(disable_help_flag = true)]
-    Set { key: String, value: String },
+    Set {
+        key: String,
+        #[arg(allow_negative_numbers = true)]
+        value: String,
+    },
     /// 设置编辑器命令
     #[command(disable_help_flag = true)]
     SetEditor {
@@ -121,13 +125,13 @@ struct RenameArgs {
     dry_run: bool,
     #[arg(long, help = "跳过编辑器（直接应用规则）")]
     no_editor: bool,
-    #[arg(long, value_parser = ["full", "name", "stem", "ext"], help = "覆盖路径类型")]
+    #[arg(long, value_parser = PathType::ALL, help = "覆盖路径类型")]
     path_type: Option<String>,
     #[arg(long, help = "本次使用绝对路径编辑（仅适用于 full）")]
     absolute: bool,
     #[arg(long, help = "多标签编辑器：直接轮询等保存")]
     multi_tab: bool,
-    #[arg(long, help = "编辑器等待超时（秒）")]
+    #[arg(long, allow_negative_numbers = true, help = "编辑器等待超时（秒）")]
     timeout: Option<f64>,
     #[arg(long, value_parser = collection::SORT_BY_CHOICES, help = "临时重命名顺序")]
     sort_by: Option<String>,
@@ -141,6 +145,7 @@ struct RenameArgs {
     recursive: bool,
     #[arg(
         long,
+        allow_negative_numbers = true,
         help = "指定匹配后的目录展开深度并开启展开（内建默认 0，保留目录本身）"
     )]
     depth: Option<i32>,
@@ -148,14 +153,23 @@ struct RenameArgs {
         long,
         num_args = 1..,
         action = clap::ArgAction::Append,
-        value_parser = ["f", "file", "d", "dir", "l", "link", "r", "readonly", "h", "hidden", "s", "system"],
+        value_parser = config::EXCLUDE_CHOICES,
         help = "临时追加排除路径类型（可多次/多值）"
     )]
     exclude: Vec<String>,
 }
 
+pub(crate) fn command_names() -> Vec<String> {
+    let mut names: Vec<_> = Cli::command()
+        .get_subcommands()
+        .map(|command| command.get_name().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool) -> i32 {
-    set_current(Language::from_code(&config::load().language));
+    set_current(Language::from_code(&config::read_language()));
     let arguments: Vec<OsString> = arguments.into_iter().collect();
     if arguments.is_empty() {
         if gui_available {
@@ -199,12 +213,29 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
             return code;
         }
     };
+    let informational = match &cli.command {
+        Command::Help { .. } | Command::Version | Command::Completion { .. } | Command::Gui => true,
+        Command::Config { action: Some(_) } => true,
+        Command::Rename(args) => args.help,
+        _ => false,
+    };
+    let settings = if informational {
+        Config::default()
+    } else {
+        match config::try_load() {
+            Ok(settings) => settings,
+            Err(error) => {
+                localized_error(&error);
+                return 1;
+            }
+        }
+    };
     match cli.command {
         Command::Help { topic } => command_help(topic.as_deref()),
-        Command::Config { action } => command_config(action),
+        Command::Config { action } => command_config(action, settings),
         Command::Rename(args) if args.help => command_help(Some("rename")),
-        Command::Rename(args) => command_rename(args),
-        Command::Restore { all, partial, yes } => command_restore(all, partial, yes),
+        Command::Rename(args) => command_rename(args, settings),
+        Command::Restore { all, partial, yes } => command_restore(all, partial, yes, &settings),
         Command::History { all } => command_history(all),
         Command::Gui => {
             if gui_available {
@@ -244,17 +275,7 @@ fn compatible_parse_error(arguments: &[OsString]) -> Option<String> {
         .map(|value| value.to_string_lossy().into_owned())
         .collect();
     let command = args.first()?.as_str();
-    let commands = [
-        "help",
-        "config",
-        "rename",
-        "restore",
-        "history",
-        "gui",
-        "version",
-        "completion",
-    ];
-    if !commands.contains(&command) {
+    if !command_names().iter().any(|known| known == command) {
         return Some(format!(
             "{ROOT_USAGE}\nonomedit: error: argument <子命令>: invalid choice: {} (choose from 'help', 'config', 'rename', 'restore', 'history', 'gui', 'version', 'completion')",
             python_quote(command)
@@ -339,11 +360,9 @@ fn root_unrecognized(args: &[String], allowed: usize) -> Option<String> {
 }
 
 fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
-    const PATH_TYPES: [&str; 4] = ["full", "name", "stem", "ext"];
-    const SORT_KEYS: [&str; 6] = ["default", "name", "path", "mtime", "ctime", "size"];
-    const EXCLUDE_TYPES: [&str; 12] = [
-        "f", "file", "d", "dir", "l", "link", "r", "readonly", "h", "hidden", "s", "system",
-    ];
+    const PATH_TYPES: [&str; 4] = PathType::ALL;
+    const SORT_KEYS: [&str; 6] = collection::SORT_BY_CHOICES;
+    const EXCLUDE_TYPES: [&str; 12] = config::EXCLUDE_CHOICES;
     let mut index = 1;
     while index < args.len() {
         let option = args[index].as_str();
@@ -533,7 +552,7 @@ positional arguments:
         Some("gui") => {
             r#"usage: onomedit gui
 
-启动图形界面（依赖 ttkbootstrap；未安装时给出提示）。
+启动 Rust 图形界面（需要包含 GUI 的构建）。
 
 示例:
   onomedit gui"#
@@ -724,10 +743,10 @@ options:
     })
 }
 
-fn command_config(action: Option<ConfigAction>) -> i32 {
+fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
     match action {
         None => {
-            let config = config::load();
+            let config = settings;
             match serde_json::to_string_pretty(&config) {
                 Ok(json) => {
                     match current() {
@@ -748,12 +767,8 @@ fn command_config(action: Option<ConfigAction>) -> i32 {
             }
         }
         Some(ConfigAction::Set { key, value }) => {
-            let mut settings = config::load();
-            match config::set_value(&mut settings, &key, &value).and_then(|description| {
-                config::save(&settings)?;
-                Ok(description)
-            }) {
-                Ok(description) => {
+            match config::update_at(&config::config_path(), &key, &value) {
+                Ok((settings, description)) => {
                     if key == "language" {
                         set_current(Language::from_code(&settings.language));
                     }
@@ -771,10 +786,8 @@ fn command_config(action: Option<ConfigAction>) -> i32 {
             }
         }
         Some(ConfigAction::SetEditor { command }) => {
-            let mut settings = config::load();
-            settings.editor = command.join(" ");
-            match config::save(&settings) {
-                Ok(()) => {
+            match config::update_at(&config::config_path(), "editor", &command.join(" ")) {
+                Ok((settings, _)) => {
                     match current() {
                         Language::ZhCn => output_line!("编辑器已设置为: {}", settings.editor),
                         Language::EnUs => output_line!("Editor set to: {}", settings.editor),
@@ -857,10 +870,10 @@ fn json_end_position(raw: &str) -> (usize, usize, usize) {
     (line, column, raw.chars().count())
 }
 
-fn command_rename(args: RenameArgs) -> i32 {
-    let mut settings = config::load();
+fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
     if let Some(path_type) = args.path_type {
         settings.path_type = path_type.parse::<PathType>().expect("validated path type");
+        settings.legacy_values.remove("path_type");
     }
     if args.absolute && settings.path_type != PathType::Full {
         localized_error(&match current() {
@@ -874,12 +887,14 @@ fn command_rename(args: RenameArgs) -> i32 {
     }
     if let Some(timeout) = args.timeout {
         settings.editor_timeout = timeout;
+        settings.legacy_values.remove("editor_timeout");
     }
     if args.no_editor {
         settings.open_editor = false;
     }
     if let Some(sort_by) = args.sort_by {
         settings.sort_by = sort_by;
+        settings.legacy_values.remove("sort_by");
     }
     if args.reverse {
         settings.sort_reverse = true;
@@ -887,9 +902,15 @@ fn command_rename(args: RenameArgs) -> i32 {
     if let Some(depth) = args.depth {
         settings.subdirs_depth = depth;
         settings.expand_subdirs = true;
+        settings.legacy_values.remove("subdirs_depth");
     }
     if !args.exclude.is_empty() {
         settings.exclude = config::merge_exclude_tags(&settings.exclude, &args.exclude);
+    }
+
+    if let Err(error) = config::validate(&settings) {
+        localized_error(&error);
+        return 2;
     }
 
     let mut paths = args.paths;
@@ -950,7 +971,8 @@ fn command_rename(args: RenameArgs) -> i32 {
                 session.edit_path(),
                 signature,
                 settings.multi_tab,
-                Duration::from_secs_f64(settings.editor_timeout.max(0.0)),
+                config::editor_timeout(settings.editor_timeout)
+                    .map_err(|error| error.to_string())?,
                 |message| output_line!("{message}"),
             )
             .map_err(|error| error.to_string())?;
@@ -1015,23 +1037,33 @@ fn print_outcome(outcome: PipelineOutcome) -> i32 {
         }
         return 0;
     }
+    print_result(&outcome.result, false)
+}
+
+fn print_result(result: &RenameResult, restoring: bool) -> i32 {
+    let label = match (current(), restoring) {
+        (Language::ZhCn, false) => "重命名完成",
+        (Language::ZhCn, true) => "恢复完成",
+        (Language::EnUs, false) => "Rename complete",
+        (Language::EnUs, true) => "Restore complete",
+    };
     match current() {
         Language::ZhCn => output_line!(
-            "重命名完成: 成功 {} / 失败 {} / 无变化 {} / 总计 {}",
-            outcome.result.success.len(),
-            outcome.result.failed.len(),
-            outcome.result.skipped.len(),
-            outcome.result.total()
+            "{label}: 成功 {} / 失败 {} / 无变化 {} / 总计 {}",
+            result.success.len(),
+            result.failed.len(),
+            result.skipped.len(),
+            result.total()
         ),
         Language::EnUs => output_line!(
-            "Rename complete: {} succeeded / {} failed / {} unchanged / {} total",
-            outcome.result.success.len(),
-            outcome.result.failed.len(),
-            outcome.result.skipped.len(),
-            outcome.result.total()
+            "{label}: {} succeeded / {} failed / {} unchanged / {} total",
+            result.success.len(),
+            result.failed.len(),
+            result.skipped.len(),
+            result.total()
         ),
     }
-    for (old, new, error) in &outcome.result.failed {
+    for (old, new, error) in &result.failed {
         match current() {
             Language::ZhCn => error_line!("失败: {} -> {}: {error}", old.display(), new.display()),
             Language::EnUs => {
@@ -1039,25 +1071,32 @@ fn print_outcome(outcome: PipelineOutcome) -> i32 {
             }
         }
     }
-    for error in &outcome.result.log_errors {
+    for error in &result.log_errors {
         match current() {
             Language::ZhCn => error_line!("日志写入失败，文件已移动: {error}"),
             Language::EnUs => error_line!("Log write failed; file was moved: {error}"),
         }
     }
-    for warning in &outcome.result.identity_warnings {
+    for warning in &result.identity_warnings {
         match current() {
             Language::ZhCn => error_line!("提示: {warning}"),
             Language::EnUs => error_line!("Warning: {warning}"),
         }
     }
-    i32::from(!outcome.result.failed.is_empty() || !outcome.result.log_errors.is_empty())
+    i32::from(!result.failed.is_empty() || !result.log_errors.is_empty())
 }
 
-fn command_restore(all: bool, partial: bool, yes: bool) -> i32 {
+fn command_restore(all: bool, partial: bool, yes: bool, settings: &Config) -> i32 {
     let logger = RenameLogger::new(config::log_dir());
+    let snapshot = match logger.snapshot(all && !partial) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            localized_error(&error);
+            return 1;
+        }
+    };
     let selected_lines = if partial {
-        match edit_restore_lines(&logger) {
+        match edit_restore_lines(&snapshot, settings) {
             Ok(lines) => Some(lines),
             Err(error) => {
                 error_line!("{error}");
@@ -1068,12 +1107,7 @@ fn command_restore(all: bool, partial: bool, yes: bool) -> i32 {
         None
     };
     if !partial && !yes {
-        let count = if all {
-            logger.read_history()
-        } else {
-            logger.read_last()
-        }
-        .len();
+        let count = snapshot.entries().len();
         match current() {
             Language::ZhCn => output_line!("本次将恢复 {count} 条记录"),
             Language::EnUs => output_line!("Entries to restore: {count}"),
@@ -1099,48 +1133,8 @@ fn command_restore(all: bool, partial: bool, yes: bool) -> i32 {
             return 0;
         }
     }
-    match restore(&logger, all, selected_lines.as_deref()) {
-        Ok(result) => {
-            match current() {
-                Language::ZhCn => output_line!(
-                    "恢复完成: 成功 {} / 失败 {} / 无变化 {} / 总计 {}",
-                    result.success.len(),
-                    result.failed.len(),
-                    result.skipped.len(),
-                    result.total()
-                ),
-                Language::EnUs => output_line!(
-                    "Restore complete: {} succeeded / {} failed / {} unchanged / {} total",
-                    result.success.len(),
-                    result.failed.len(),
-                    result.skipped.len(),
-                    result.total()
-                ),
-            }
-            for (old, new, error) in &result.failed {
-                match current() {
-                    Language::ZhCn => {
-                        error_line!("失败: {} -> {}: {error}", old.display(), new.display())
-                    }
-                    Language::EnUs => {
-                        error_line!("Failed: {} -> {}: {error}", old.display(), new.display())
-                    }
-                }
-            }
-            for error in &result.log_errors {
-                match current() {
-                    Language::ZhCn => error_line!("日志写入失败，文件已移动: {error}"),
-                    Language::EnUs => error_line!("Log write failed; file was moved: {error}"),
-                }
-            }
-            for warning in &result.identity_warnings {
-                match current() {
-                    Language::ZhCn => error_line!("提示: {warning}"),
-                    Language::EnUs => error_line!("Warning: {warning}"),
-                }
-            }
-            i32::from(!result.failed.is_empty() || !result.log_errors.is_empty())
-        }
+    match restore_snapshot(&logger, &snapshot, selected_lines.as_deref()) {
+        Ok(result) => print_result(&result, true),
         Err(error) => {
             localized_error(&error);
             1
@@ -1148,8 +1142,11 @@ fn command_restore(all: bool, partial: bool, yes: bool) -> i32 {
     }
 }
 
-fn edit_restore_lines(logger: &RenameLogger) -> Result<Vec<String>, String> {
-    let pairs = logger.read_last();
+fn edit_restore_lines(
+    snapshot: &RestoreSnapshot,
+    settings: &Config,
+) -> Result<Vec<String>, String> {
+    let pairs = snapshot.entries();
     if pairs.is_empty() {
         return Err(match current() {
             Language::ZhCn => "没有可恢复的记录（最近一次日志为空）",
@@ -1157,7 +1154,6 @@ fn edit_restore_lines(logger: &RenameLogger) -> Result<Vec<String>, String> {
         }
         .into());
     }
-    let settings = config::load();
     if settings.editor.trim().is_empty() {
         return Err(match current() {
             Language::ZhCn => "未配置编辑器，无法进行部分恢复（先 config set-editor）",
@@ -1176,38 +1172,36 @@ fn edit_restore_lines(logger: &RenameLogger) -> Result<Vec<String>, String> {
             PathBuf::from(&settings.temp_dir)
         })
         .map_err(|error| error.to_string())?;
-    for (old, new) in &pairs {
+    for (old, new) in pairs {
         writeln!(file, "{}{SEPARATOR}{}", old.display(), new.display())
             .map_err(|error| error.to_string())?;
     }
     file.flush().map_err(|error| error.to_string())?;
+    let path = file.into_temp_path();
     let signature =
-        onomedit_core::edit_file::signature(file.path()).map_err(|error| error.to_string())?;
+        onomedit_core::edit_file::signature(&path).map_err(|error| error.to_string())?;
     match current() {
         Language::ZhCn => output_line!(
             "请在编辑器中删去不想恢复的行，保存后退出…（{}）",
-            file.path().display()
+            path.display()
         ),
         Language::EnUs => output_line!(
             "Delete entries you do not want to restore, then save and close the editor… ({})",
-            file.path().display()
+            path.display()
         ),
     }
     editor::launch_and_wait(
         &settings.editor,
-        file.path(),
+        &path,
         signature,
         settings.multi_tab,
-        Duration::from_secs_f64(settings.editor_timeout.max(0.0)),
+        config::editor_timeout(settings.editor_timeout).map_err(|error| error.to_string())?,
         |message| output_line!("{message}"),
     )
     .map_err(|error| error.to_string())?;
-    let mut contents = String::new();
-    file.reopen()
-        .and_then(|mut reader| reader.read_to_string(&mut contents))
-        .map_err(|error| error.to_string())?;
+    let contents = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let lines: Vec<String> = contents.lines().map(str::to_owned).collect();
-    validate_partial_restore_lines(&pairs, &lines)
+    validate_partial_restore_lines(pairs, &lines)
 }
 
 fn validate_partial_restore_lines(
@@ -1234,10 +1228,12 @@ fn validate_partial_restore_lines(
 
 fn command_history(all: bool) -> i32 {
     let logger = RenameLogger::new(config::log_dir());
-    let pairs = if all {
-        logger.read_history()
-    } else {
-        logger.read_last()
+    let pairs = match logger.read_checked(all) {
+        Ok(pairs) => pairs,
+        Err(error) => {
+            localized_error(&error);
+            return 1;
+        }
     };
     if pairs.is_empty() {
         output_line!(
@@ -1340,6 +1336,35 @@ mod tests {
         assert!(Cli::try_parse_from(["onomedit", "rename", "a", "--path-type", "bad"]).is_err());
         assert!(Cli::try_parse_from(["onomedit", "completion", "bad"]).is_err());
         assert!(Cli::try_parse_from(["onomedit", "--help"]).is_err());
+    }
+
+    #[test]
+    fn repeated_options_and_negative_numeric_values_follow_python_parsing() {
+        let Command::Rename(args) = Cli::try_parse_from([
+            "onomedit",
+            "rename",
+            "a.txt",
+            "--dry-run",
+            "--dry-run",
+            "--depth",
+            "-1",
+            "--path-type",
+            "name",
+            "--path-type",
+            "stem",
+            "--timeout",
+            "-0.5",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        assert!(args.dry_run);
+        assert_eq!(args.depth, Some(-1));
+        assert_eq!(args.timeout, Some(-0.5));
+        assert_eq!(args.path_type.as_deref(), Some("stem"));
+        assert!(Cli::try_parse_from(["onomedit", "config", "set", "subdirs_depth", "-1"]).is_ok());
     }
 
     #[test]

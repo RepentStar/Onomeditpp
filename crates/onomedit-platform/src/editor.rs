@@ -6,7 +6,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,10 @@ pub enum EditorError {
     },
     #[error("无法检查临时文件: {0}")]
     Signature(#[from] std::io::Error),
+    #[error("Editor exited unsuccessfully: {0}")]
+    Exit(ExitStatus),
+    #[error("Editor wait timed out; operation cancelled")]
+    Timeout,
 }
 
 pub fn split_command(command: &str) -> Result<Vec<String>, EditorError> {
@@ -87,6 +91,9 @@ pub fn split_command(command: &str) -> Result<Vec<String>, EditorError> {
     if !current.is_empty() {
         args.push(current);
     }
+    if args.first().is_none_or(|arg| arg.trim().is_empty()) {
+        return Err(EditorError::EmptyCommand);
+    }
     Ok(args)
 }
 
@@ -113,30 +120,41 @@ pub fn launch_and_wait(
         } else {
             on_status("检测到单实例/标签式编辑器，等待文件保存…");
         }
-        poll_save(edit_path, original_signature, timeout, &mut on_status)?;
+        poll_save(
+            edit_path,
+            original_signature,
+            timeout,
+            &mut process,
+            &mut on_status,
+        )?;
         return Ok(());
     }
     loop {
-        if process
-            .try_wait()
-            .map_err(|source| EditorError::Launch {
-                command: editor_command.into(),
-                source,
-            })?
-            .is_some()
-        {
+        if let Some(status) = process.try_wait().map_err(|source| EditorError::Launch {
+            command: editor_command.into(),
+            source,
+        })? {
+            if !status.success() {
+                return Err(EditorError::Exit(status));
+            }
             if started.elapsed() < QUICK_EXIT && signature(edit_path)? == original_signature {
                 on_status("检测到启动器型编辑器，等待文件保存（超时后放弃）…");
-                poll_save(edit_path, original_signature, timeout, &mut on_status)?;
+                poll_save(
+                    edit_path,
+                    original_signature,
+                    timeout,
+                    &mut process,
+                    &mut on_status,
+                )?;
             }
             return Ok(());
         }
         if started.elapsed() > timeout {
             on_status(&format!(
-                "等待编辑器超时（{:.0}s），按当前内容继续",
+                "等待编辑器超时（{:.0}s），已中止",
                 timeout.as_secs_f64()
             ));
-            return Ok(());
+            return Err(EditorError::Timeout);
         }
         thread::sleep(PROCESS_POLL_INTERVAL);
     }
@@ -155,17 +173,23 @@ fn poll_save(
     path: &Path,
     original: Signature,
     timeout: Duration,
+    process: &mut Child,
     on_status: &mut impl FnMut(&str),
 ) -> Result<(), EditorError> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    let started = Instant::now();
+    while started.elapsed() < timeout {
+        if let Some(status) = process.try_wait()? {
+            if !status.success() {
+                return Err(EditorError::Exit(status));
+            }
+        }
         if signature(path)? != original {
             return Ok(());
         }
         thread::sleep(POLL_INTERVAL);
     }
-    on_status("等待保存超时，继续处理");
-    Ok(())
+    on_status("等待保存超时，已中止");
+    Err(EditorError::Timeout)
 }
 
 fn spawn(executable: &Path, arguments: &[String], edit_path: &Path) -> std::io::Result<Child> {

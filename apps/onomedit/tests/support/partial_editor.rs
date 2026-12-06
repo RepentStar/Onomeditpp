@@ -7,6 +7,13 @@ fn main() {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     match args[1].as_str() {
         "one" => lines.truncate(1),
+        "atomic-one" => {
+            lines.truncate(1);
+            let replacement = format!("{path}.replacement");
+            fs::write(&replacement, lines.join("\n")).unwrap();
+            fs::rename(replacement, path).unwrap();
+            return;
+        }
         "empty" => lines.clear(),
         "blank" => lines[0].clear(),
         "keep" => {}

@@ -5,6 +5,7 @@ pub mod config;
 pub mod diff;
 pub mod edit_file;
 pub mod journal;
+pub mod model;
 mod native_move;
 pub mod path;
 pub mod pipeline;

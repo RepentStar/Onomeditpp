@@ -627,7 +627,7 @@ onomedit completion pwsh > "$HOME\Documents\PowerShell\onomedit.ps1"
 - macOS：`~/Library/Application Support/Onomedit/config.json`
 - Linux/其他：`${XDG_CONFIG_HOME:-~/.config}/Onomedit/config.json`
 
-日志位于同目录的 `log` 文件夹。配置缺失时会创建默认文件；JSON 损坏时，原文件会尽量改名为 `config.json.bak`，然后恢复默认
+日志位于同目录的 `log` 文件夹。配置缺失时会创建默认文件；JSON 损坏时，原文件会先备份为 `config.json.bak`，然后恢复默认
 
 | 键                  | 默认值    | 说明                                            |
 | ------------------- | --------- | ----------------------------------------------- |
@@ -718,6 +718,7 @@ onomedit config set safety.sanitize false
 - `history.log`：累计记录，过大时轮转为 `history.1.log` 等
 - `error.log`：失败信息
 - `identity.jsonl`：操作记录对应的目录项身份
+- `operation.lock`：Rust 进程之间的执行锁
 
 恢复会核验新记录对应的设备/卷、文件 ID/inode 和目录项类型；身份不匹配时跳过该记录，避免将同路径替代项移走
 

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::absolute_path::{self, DirectoryIdentity, Parent, Source, key};
 use crate::journal::{CheckedSession, RenameLogger};
+use crate::model::{PipelineError, RenamePair, RenameResult};
 use crate::native_move::{self, Identity, entry_identity, occupied, rename_no_replace};
-use crate::pipeline::{PipelineError, RenamePair, RenameResult};
 use crate::safe_name::numbered_path;
 
 struct Move {
@@ -65,6 +65,7 @@ impl MovePlan {
                     &logger.history_path,
                     &logger.error_path,
                     &logger.identity_path,
+                    &logger.log_dir.join("operation.lock"),
                 ] {
                     if let Some(entry) = entry_identity(path)? {
                         log_entries.push(entry);
@@ -186,6 +187,14 @@ impl MovePlan {
     }
 
     pub fn execute(self, reset_log: bool) -> Result<RenameResult, PipelineError> {
+        self.execute_with_log(reset_log, None)
+    }
+
+    pub(crate) fn execute_with_log(
+        self,
+        reset_log: bool,
+        checked: Option<CheckedSession>,
+    ) -> Result<RenameResult, PipelineError> {
         let Self {
             moves,
             reserved,
@@ -198,12 +207,15 @@ impl MovePlan {
             reserved,
             created: HashMap::new(),
         };
-        let mut log = logs
-            .map(|(path, parent)| {
+        let mut log = if checked.is_some() {
+            checked
+        } else {
+            logs.map(|(path, parent)| {
                 runner.check_parent(&path, &parent, true)?;
                 RenameLogger::new(parent.resolved).begin_checked_session(reset_log)
             })
-            .transpose()?;
+            .transpose()?
+        };
         Ok(runner.run(moves, log.as_mut()))
     }
 }

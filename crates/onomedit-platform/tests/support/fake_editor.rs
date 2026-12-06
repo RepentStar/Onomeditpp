@@ -42,6 +42,11 @@ fn main() {
 
     match mode.as_str() {
         "save" => append_saved(path),
+        "save-fail" => {
+            fs::write(path, "changed\n").unwrap();
+            std::process::exit(7);
+        }
+        "fail" => std::process::exit(7),
         "set" => {
             let line_number = extra
                 .first()

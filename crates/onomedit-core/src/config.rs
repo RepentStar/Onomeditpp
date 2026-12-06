@@ -1,7 +1,9 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,6 +15,23 @@ use crate::rules::Rule;
 pub const CONFIG_VERSION: u32 = 1;
 pub const DEFAULT_LANGUAGE: &str = "zh-CN";
 pub const SUPPORTED_LANGUAGES: [&str; 2] = ["zh-CN", "en-US"];
+pub const EXCLUDE_CHOICES: [&str; 12] = [
+    "f", "file", "d", "dir", "l", "link", "r", "readonly", "h", "hidden", "s", "system",
+];
+
+pub fn keys() -> Vec<String> {
+    let value =
+        serde_json::to_value(Config::default()).expect("default configuration is serializable");
+    let mut keys = Vec::new();
+    for (key, value) in value.as_object().expect("configuration object") {
+        if let Some(fields) = value.as_object() {
+            keys.extend(fields.keys().map(|field| format!("{key}.{field}")));
+        } else {
+            keys.push(key.clone());
+        }
+    }
+    keys
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,6 +102,11 @@ pub struct Config {
     pub shell_props: Vec<Value>,
     pub auto_rules: Vec<Rule>,
     pub temp_dir: String,
+    /// Values retained for compatibility when loading older documents.
+    #[serde(skip)]
+    pub legacy_values: serde_json::Map<String, Value>,
+    #[serde(skip)]
+    pub loaded_bytes: Option<Vec<u8>>,
 }
 
 impl Default for Config {
@@ -111,6 +135,8 @@ impl Default for Config {
             shell_props: Vec::new(),
             auto_rules: Vec::new(),
             temp_dir: String::new(),
+            legacy_values: serde_json::Map::new(),
+            loaded_bytes: None,
         }
     }
 }
@@ -161,12 +187,54 @@ pub fn log_dir() -> PathBuf {
 }
 
 pub fn from_value(value: Value) -> Result<Config, ConfigError> {
-    if !value.is_object() {
-        return Err(ConfigError::InvalidValue(
-            "config root is not an object".into(),
-        ));
+    let fields = value
+        .as_object()
+        .ok_or_else(|| ConfigError::InvalidValue("config root is not an object".into()))?;
+    let mut accepted = serde_json::to_value(Config::default())?;
+    let mut legacy = serde_json::Map::new();
+    for (key, value) in fields {
+        if accepted.get(key).is_none() {
+            legacy.insert(key.clone(), value.clone());
+            continue;
+        }
+        let mut candidate = accepted.clone();
+        candidate[key] = value.clone();
+        if key == "auto_rules" && value.is_array() {
+            let rules: Vec<Rule> = value
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|raw| serde_json::from_value::<Rule>(raw.clone()).ok())
+                .filter(|rule| rule.validate().is_ok())
+                .collect();
+            let serialized = serde_json::to_value(&rules)?;
+            if rules.len() != value.as_array().unwrap().len()
+                || value
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(serialized.as_array().unwrap())
+                    .any(|(raw, modeled)| unknown_fields(raw, modeled).is_some())
+            {
+                legacy.insert(key.clone(), value.clone());
+            }
+            candidate[key] = serialized;
+        }
+        if serde_json::from_value::<Config>(candidate.clone()).is_ok() {
+            if !legacy.contains_key(key) {
+                let modeled =
+                    serde_json::to_value(serde_json::from_value::<Config>(candidate.clone())?)?;
+                if let Some(extra) = unknown_fields(value, &modeled[key]) {
+                    legacy.insert(key.clone(), extra);
+                }
+            }
+            accepted = candidate;
+        } else {
+            legacy.insert(key.clone(), value.clone());
+        }
     }
-    let mut config: Config = serde_json::from_value(value)?;
+    let mut config: Config = serde_json::from_value(accepted)?;
+    config.legacy_values = legacy;
     config.language = normalize_language(&config.language).into();
     Ok(config)
 }
@@ -175,36 +243,72 @@ pub fn load() -> Config {
     load_from(&config_path())
 }
 
+/// Read language for help and parse errors without creating or repairing files.
+pub fn read_language() -> String {
+    fs::read(config_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| {
+            value
+                .get("language")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .map_or_else(
+            || DEFAULT_LANGUAGE.into(),
+            |language| normalize_language(&language).into(),
+        )
+}
+
 pub fn load_from(path: &Path) -> Config {
-    if !path.exists() {
-        let mut config = Config::default();
-        ensure_default_editor(&mut config);
-        let _ = save_to(&config, path);
-        return config;
-    }
-    match fs::read_to_string(path)
+    try_load_from(path).unwrap_or_default()
+}
+
+pub fn try_load() -> Result<Config, ConfigError> {
+    try_load_from(&config_path())
+}
+
+pub fn try_load_from(path: &Path) -> Result<Config, ConfigError> {
+    let _lock = lock_config(path)?;
+    load_unlocked(path)
+}
+
+fn load_unlocked(path: &Path) -> Result<Config, ConfigError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut config = Config::default();
+            ensure_default_editor(&mut config);
+            save_unlocked(&config, path)?;
+            config.loaded_bytes = Some(fs::read(path)?);
+            return Ok(config);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    match serde_json::from_str::<Value>(&raw)
         .map_err(ConfigError::from)
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(ConfigError::from))
         .and_then(from_value)
     {
         Ok(mut config) => {
             if config.version < CONFIG_VERSION {
                 config.version = CONFIG_VERSION;
-                let _ = save_to(&config, path);
+                save_unlocked(&config, path)?;
             }
             if config.editor.trim().is_empty() {
                 ensure_default_editor(&mut config);
-                let _ = save_to(&config, path);
+                save_unlocked(&config, path)?;
             }
-            config
+            config.loaded_bytes = Some(fs::read(path)?);
+            Ok(config)
         }
         Err(_) => {
             let backup = path.with_extension("json.bak");
-            let _ = fs::rename(path, backup);
+            fs::rename(path, backup)?;
             let mut config = Config::default();
             ensure_default_editor(&mut config);
-            let _ = save_to(&config, path);
-            config
+            save_unlocked(&config, path)?;
+            config.loaded_bytes = Some(fs::read(path)?);
+            Ok(config)
         }
     }
 }
@@ -214,14 +318,197 @@ pub fn save(config: &Config) -> Result<(), ConfigError> {
 }
 
 pub fn save_to(config: &Config, path: &Path) -> Result<(), ConfigError> {
+    let _lock = lock_config(path)?;
+    save_unlocked(config, path)
+}
+
+fn lock_config(path: &Path) -> Result<File, ConfigError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let lock_path = path.with_extension("json.lock");
+    let started = Instant::now();
+    loop {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        crate::native_move::log_options(&mut options);
+        let attempt = options.open(&lock_path).and_then(|file| {
+            crate::native_move::check_log_file(&file)?;
+            crate::native_move::lock_log(&file)?;
+            Ok(file)
+        });
+        match attempt {
+            Ok(file) => return Ok(file),
+            Err(error)
+                if started.elapsed() < Duration::from_secs(2)
+                    && (error.kind() == std::io::ErrorKind::WouldBlock
+                        || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn document_value(config: &Config) -> Result<Value, ConfigError> {
+    let mut value = serde_json::to_value(config)?;
+    for (key, legacy) in &config.legacy_values {
+        overlay(&mut value[key], legacy);
+    }
+    Ok(value)
+}
+
+fn overlay(target: &mut Value, retained: &Value) {
+    if let (Some(target), Some(retained)) = (target.as_object_mut(), retained.as_object()) {
+        for (key, value) in retained {
+            overlay(target.entry(key.clone()).or_insert(Value::Null), value);
+        }
+    } else {
+        *target = retained.clone();
+    }
+}
+
+fn unknown_fields(raw: &Value, modeled: &Value) -> Option<Value> {
+    let (raw, modeled) = (raw.as_object()?, modeled.as_object()?);
+    let extra: serde_json::Map<String, Value> = raw
+        .iter()
+        .filter_map(|(key, value)| {
+            if let Some(known) = modeled.get(key) {
+                unknown_fields(value, known).map(|extra| (key.clone(), extra))
+            } else {
+                Some((key.clone(), value.clone()))
+            }
+        })
+        .collect();
+    (!extra.is_empty()).then_some(Value::Object(extra))
+}
+
+fn save_unlocked(config: &Config, path: &Path) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("json.tmp");
-    let mut json = serde_json::to_string_pretty(config)?;
+    let mut json = serde_json::to_string_pretty(&document_value(config)?)?;
     json.push('\n');
-    fs::write(&temporary, json)?;
-    fs::rename(temporary, path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".onomedit-config-")
+        .tempfile_in(parent)?;
+    temporary.write_all(json.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Hold the lock across reading, validation and atomic replacement.
+pub fn update_at(path: &Path, key: &str, raw: &str) -> Result<(Config, String), ConfigError> {
+    let _lock = lock_config(path)?;
+    let mut config = match fs::read(path) {
+        Ok(bytes) => from_value(serde_json::from_slice(&bytes)?)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(error) => return Err(error.into()),
+    };
+    let description = set_value(&mut config, key, raw)?;
+    if key != "editor" {
+        ensure_default_editor(&mut config);
+    }
+    save_unlocked(&config, path)?;
+    config.loaded_bytes = Some(fs::read(path)?);
+    Ok((config, description))
+}
+
+/// Commit a settings draft only if the document it was based on is still current.
+pub fn commit_candidate_at(mut config: Config, path: &Path) -> Result<Config, ConfigError> {
+    let _lock = lock_config(path)?;
+    if let Some(expected) = &config.loaded_bytes {
+        if fs::read(path)? != *expected {
+            return Err(ConfigError::InvalidValue(
+                "Configuration changed externally; reopen Settings before saving".into(),
+            ));
+        }
+    }
+    validate(&config)?;
+    save_unlocked(&config, path)?;
+    config.loaded_bytes = Some(fs::read(path)?);
+    Ok(config)
+}
+
+pub fn editor_timeout(seconds: f64) -> Result<Duration, ConfigError> {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(ConfigError::InvalidValue(
+            "editor_timeout must be a finite number greater than 0".into(),
+        ));
+    }
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|_| ConfigError::InvalidValue("editor_timeout is out of range".into()))
+}
+
+pub fn validate(config: &Config) -> Result<(), ConfigError> {
+    for key in ["path_type", "sort_by", "subdirs_depth", "editor_timeout"] {
+        if config.legacy_values.contains_key(key) {
+            return Err(ConfigError::InvalidValue(format!(
+                "{key} contains an unsupported legacy value; update it with config set"
+            )));
+        }
+    }
+    validate_field("sort_by", &Value::String(config.sort_by.clone()))?;
+    validate_field("subdirs_depth", &Value::from(config.subdirs_depth))?;
+    editor_timeout(config.editor_timeout)?;
+    for rule in &config.auto_rules {
+        rule.validate()
+            .map_err(|error| ConfigError::InvalidValue(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Form submission replaces known values while retaining extension fields.
+pub fn validate_user_update(config: &mut Config, fields: &[&str]) -> Result<(), ConfigError> {
+    let mut candidate = config.clone();
+    let modeled = serde_json::to_value(&candidate)?;
+    for field in fields {
+        if let Some(retained) = candidate.legacy_values.remove(*field) {
+            if let Some(extras) = unknown_fields(&retained, &modeled[*field]) {
+                candidate.legacy_values.insert((*field).into(), extras);
+            }
+        }
+    }
+    validate(&candidate)?;
+    *config = candidate;
+    Ok(())
+}
+
+fn validate_field(key: &str, value: &Value) -> Result<(), ConfigError> {
+    let invalid = |message: &str| ConfigError::InvalidValue(format!("{key} {message}"));
+    match key {
+        "sort_by"
+            if !value
+                .as_str()
+                .is_some_and(|key| crate::collection::SORT_BY_CHOICES.contains(&key)) =>
+        {
+            return Err(invalid(
+                "must be one of default, name, path, mtime, ctime, size",
+            ));
+        }
+        "subdirs_depth" if !value.as_i64().is_some_and(|depth| depth >= 0) => {
+            return Err(invalid("must be an integer >= 0"));
+        }
+        "editor_timeout" => {
+            editor_timeout(value.as_f64().ok_or_else(|| invalid("must be a number"))?)?;
+        }
+        "auto_rules" => {
+            let rules: Vec<Rule> = serde_json::from_value(value.clone())?;
+            for rule in rules {
+                rule.validate()
+                    .map_err(|error| invalid(&error.to_string()))?;
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -321,7 +608,22 @@ pub fn set_value(config: &mut Config, dotted: &str, raw: &str) -> Result<String,
         value = Value::String(normalized.into());
     }
     current[*key] = value.clone();
-    *config = serde_json::from_value(root)?;
+    validate_field(dotted, &value)?;
+    let mut candidate: Config = serde_json::from_value(root)?;
+    candidate.legacy_values = config.legacy_values.clone();
+    candidate.loaded_bytes = config.loaded_bytes.clone();
+    let mut parts = dotted.splitn(2, '.');
+    let field = parts.next().unwrap_or(dotted);
+    if let Some(child) = parts.next() {
+        if let Some(Value::Object(retained)) = candidate.legacy_values.get_mut(field) {
+            retained.remove(child);
+        } else {
+            candidate.legacy_values.remove(field);
+        }
+    } else {
+        candidate.legacy_values.remove(field);
+    }
+    *config = candidate;
     Ok(format!("{dotted} = {}", serde_json::to_string(&value)?))
 }
 
@@ -408,5 +710,137 @@ mod tests {
         let config = load_from(&path);
         assert_eq!(config.path_type, PathType::Stem);
         assert!(dir.path().join("config.json.bak").exists());
+    }
+
+    #[test]
+    fn user_updates_reject_invalid_semantics_without_mutation() {
+        for (key, raw) in [
+            ("sort_by", "invalid"),
+            ("subdirs_depth", "-1"),
+            ("editor_timeout", "0"),
+            ("editor_timeout", "-0.5"),
+            ("editor_timeout", "NaN"),
+            ("editor_timeout", "inf"),
+            ("editor_timeout", "1e300"),
+            ("auto_rules", r#"[{"kind":"unknown"}]"#),
+            ("auto_rules", r#"[{"insert_at":"middle"}]"#),
+        ] {
+            let mut config = Config::default();
+            let before = serde_json::to_value(&config).unwrap();
+            assert!(set_value(&mut config, key, raw).is_err(), "{key}={raw}");
+            assert_eq!(serde_json::to_value(&config).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn legacy_fields_and_valid_rules_survive_unrelated_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = br#"{"editor":"configured","path_type":"legacy-custom","sort_by":"mtime","unknown":42,"auto_rules":[{"scope":"legacy"},{"scope":"stem","find":"a","replace":"b"}]}"#;
+        fs::write(&path, original).unwrap();
+        let mut config = load_from(&path);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(config.sort_by, "mtime");
+        assert_eq!(config.auto_rules.len(), 1);
+        set_value(&mut config, "preview.diff", "true").unwrap();
+        save_to(&config, &path).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["path_type"], "legacy-custom");
+        assert_eq!(saved["unknown"], 42);
+        assert_eq!(saved["auto_rules"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["preview"]["diff"], true);
+    }
+
+    #[test]
+    fn failed_save_cleans_unique_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.json");
+        fs::create_dir(&target).unwrap();
+        assert!(save_to(&Config::default(), &target).is_err());
+        assert!(fs::read_dir(dir.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".onomedit-config-")
+        }));
+    }
+
+    #[test]
+    fn nested_unknown_fields_survive_known_field_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"editor":"configured","exclude":{"future":42,"hidden":true}}"#,
+        )
+        .unwrap();
+        let (config, _) = update_at(&path, "exclude.hidden", "false").unwrap();
+        assert!(!config.exclude.hidden);
+        let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["exclude"]["future"], 42);
+        assert_eq!(saved["exclude"]["hidden"], false);
+    }
+
+    #[test]
+    fn unknown_rule_fields_survive_unrelated_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"editor":"configured","auto_rules":[{"scope":"stem","find":"a","future":{"preserve":42}}]}"#).unwrap();
+        update_at(&path, "preview.diff", "true").unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["auto_rules"][0]["future"]["preserve"], 42);
+    }
+
+    #[test]
+    fn concurrent_updates_keep_both_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        save_to(
+            &Config {
+                editor: "configured".into(),
+                ..Config::default()
+            },
+            &path,
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            for (key, raw) in [("preview.diff", "true"), ("sort_by", "size")] {
+                let barrier = barrier.clone();
+                let path = &path;
+                scope.spawn(move || {
+                    barrier.wait();
+                    update_at(path, key, raw).unwrap();
+                });
+            }
+        });
+        let result = try_load_from(&path).unwrap();
+        assert!(result.preview.diff);
+        assert_eq!(result.sort_by, "size");
+    }
+
+    #[test]
+    fn draft_commit_rejects_external_updates_and_preserves_file_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        save_to(
+            &Config {
+                editor: "configured".into(),
+                ..Config::default()
+            },
+            &path,
+        )
+        .unwrap();
+        let mut draft = try_load_from(&path).unwrap();
+        draft.preview.diff = true;
+        update_at(&path, "sort_by", "size").unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(commit_candidate_at(draft, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let mut draft = try_load_from(&path).unwrap();
+        draft.editor_timeout = 0.0;
+        assert!(commit_candidate_at(draft, &path).is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
     }
 }

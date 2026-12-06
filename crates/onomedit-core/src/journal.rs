@@ -40,6 +40,40 @@ pub struct RenameLogger {
     pub identity_path: PathBuf,
 }
 
+/// Immutable input shared by confirmation, editor filtering and execution.
+#[derive(Debug, Clone)]
+pub struct RestoreSnapshot {
+    entries: Vec<(PathBuf, PathBuf)>,
+    all_history: bool,
+    journal_bytes: Option<Vec<u8>>,
+    identity_bytes: Option<Vec<u8>>,
+}
+
+impl RestoreSnapshot {
+    pub fn entries(&self) -> &[(PathBuf, PathBuf)] {
+        &self.entries
+    }
+    pub fn all_history(&self) -> bool {
+        self.all_history
+    }
+
+    pub(crate) fn verify(&self, logger: &RenameLogger) -> io::Result<()> {
+        let path = if self.all_history {
+            &logger.history_path
+        } else {
+            &logger.last_path
+        };
+        if read_optional(path)? != self.journal_bytes
+            || read_optional(&logger.identity_path)? != self.identity_bytes
+        {
+            return Err(io::Error::other(
+                "Restore log changed; review the entries and confirm again",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl RenameLogger {
     pub fn new(log_dir: impl Into<PathBuf>) -> Self {
         let log_dir = log_dir.into();
@@ -77,6 +111,44 @@ impl RenameLogger {
 
     pub fn read_history(&self) -> Vec<(PathBuf, PathBuf)> {
         read_pairs(&self.history_path)
+    }
+
+    pub fn read_checked(&self, all: bool) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+        read_pairs_checked(if all {
+            &self.history_path
+        } else {
+            &self.last_path
+        })
+    }
+
+    pub fn snapshot(&self, all_history: bool) -> io::Result<RestoreSnapshot> {
+        let _lock = self.lock_operation()?;
+        let journal_bytes = read_optional(if all_history {
+            &self.history_path
+        } else {
+            &self.last_path
+        })?;
+        let entries = parse_pairs_checked(journal_bytes.as_deref().unwrap_or_default())?;
+        Ok(RestoreSnapshot {
+            entries,
+            all_history,
+            journal_bytes,
+            identity_bytes: read_optional(&self.identity_path)?,
+        })
+    }
+
+    pub(crate) fn lock_operation(&self) -> io::Result<File> {
+        if let Ok(metadata) = fs::symlink_metadata(&self.log_dir) {
+            if !metadata.is_dir() || crate::native_move::is_redirect(&metadata) {
+                return Err(io::Error::other(
+                    "Log directory must be an ordinary directory",
+                ));
+            }
+        }
+        fs::create_dir_all(&self.log_dir)?;
+        let lock = open_log(&self.log_dir.join("operation.lock"), false)?;
+        lock_log(&lock)?;
+        Ok(lock)
     }
 
     pub(crate) fn read_identities(
@@ -152,6 +224,14 @@ impl RenameLogger {
     }
 
     pub(crate) fn begin_checked_session(&self, reset: bool) -> io::Result<CheckedSession> {
+        self.begin_locked_session(reset, self.lock_operation()?)
+    }
+
+    pub(crate) fn begin_locked_session(
+        &self,
+        reset: bool,
+        operation: File,
+    ) -> io::Result<CheckedSession> {
         match fs::symlink_metadata(&self.log_dir) {
             Ok(directory) if !directory.is_dir() || crate::native_move::is_redirect(&directory) => {
                 return Err(io::Error::other(
@@ -180,6 +260,7 @@ impl RenameLogger {
             last.seek(SeekFrom::End(0))?;
         }
         Ok(CheckedSession {
+            _operation: operation,
             last,
             history,
             error,
@@ -206,6 +287,7 @@ impl RenameLogger {
 }
 
 pub(crate) struct CheckedSession {
+    _operation: File,
     last: File,
     history: File,
     error: Option<File>,
@@ -326,6 +408,29 @@ fn read_pairs(path: &Path) -> Vec<(PathBuf, PathBuf)> {
         .split('\n')
         .filter(|line| !line.is_empty())
         .filter_map(|line| parse_line(line).ok())
+        .collect()
+}
+
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_pairs_checked(path: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    parse_pairs_checked(read_optional(path)?.as_deref().unwrap_or_default())
+}
+
+fn parse_pairs_checked(bytes: &[u8]) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(parse_line)
         .collect()
 }
 
