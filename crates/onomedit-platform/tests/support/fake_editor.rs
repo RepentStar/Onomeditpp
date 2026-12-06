@@ -47,7 +47,7 @@ fn main() {
             std::process::exit(7);
         }
         "fail" => std::process::exit(7),
-        "set" => {
+        "set" | "set-bom" => {
             let line_number = extra
                 .first()
                 .and_then(|value| value.parse::<usize>().ok())
@@ -63,7 +63,14 @@ fn main() {
             } else {
                 lines.push(content.to_owned());
             }
-            fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
+            let contents = format!("{}\n", lines.join("\n"));
+            if mode == "set-bom" {
+                let mut bytes = b"\xef\xbb\xbf".to_vec();
+                bytes.extend_from_slice(contents.as_bytes());
+                fs::write(path, bytes).unwrap();
+            } else {
+                fs::write(path, contents).unwrap();
+            }
         }
         "delay" => {
             thread::sleep(delay_seconds(extra.first(), 0.5));

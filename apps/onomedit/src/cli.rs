@@ -1206,7 +1206,8 @@ fn edit_restore_lines(
         |message| output_line!("{message}"),
     )
     .map_err(|error| error.to_string())?;
-    let contents = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let contents =
+        onomedit_core::edit_file::read_utf8_text(&path).map_err(|error| error.to_string())?;
     let lines: Vec<String> = contents.lines().map(str::to_owned).collect();
     validate_partial_restore_lines(pairs, &lines)
 }

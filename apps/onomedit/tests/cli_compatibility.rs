@@ -124,6 +124,7 @@ fn partial_restore_only_deletes_rows_and_preserves_normal_editor_line_counts() {
     for (mode, expected_count, success) in [
         ("one", 1, true),
         ("atomic-one", 1, true),
+        ("bom-one", 1, true),
         ("empty", 0, true),
         ("keep", 2, true),
         ("add", 0, false),
@@ -1061,6 +1062,61 @@ fn rejected_update_preserves_config_that_needs_editor_detection() {
     let output = run(&["config", "set", "sort_by", "invalid"], root.path(), None);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(fs::read(&cfg).unwrap(), original);
+}
+
+#[test]
+fn editor_utf8_with_and_without_bom_produces_exact_unicode_names() {
+    let tools = tempfile::tempdir().unwrap();
+    let editor = tools
+        .path()
+        .join(format!("fake_editor{}", std::env::consts::EXE_SUFFIX));
+    let build = Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&editor)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/onomedit-platform/tests/support/fake_editor.rs"
+        ))
+        .output()
+        .unwrap();
+    assert!(build.status.success());
+
+    for (mode, path_type, source_name, edited, target_name) in [
+        ("set", "stem", "photo-a.jpg", "旅行-001", "旅行-001.jpg"),
+        ("set-bom", "stem", "photo-b.jpg", "旅行-002", "旅行-002.jpg"),
+        ("set-bom", "ext", "report.zip", ".rar", "report.rar"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config_root = root.path().join("config");
+        let config_dir = if cfg!(target_os = "macos") {
+            config_root.join("Library/Application Support/Onomedit")
+        } else {
+            config_root.join("Onomedit")
+        };
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(
+            config_dir.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "editor": format!("\"{}\" {mode} 1 \"{edited}\"", editor.display()),
+                "path_type": path_type,
+                "expand_subdirs": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let source = root.path().join(source_name);
+        let target = root.path().join(target_name);
+        fs::write(&source, "payload").unwrap();
+
+        let output = run(&["rename", source.to_str().unwrap()], &config_root, None);
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+    }
 }
 
 #[test]

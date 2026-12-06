@@ -6,7 +6,7 @@ fn main() {
     let text = fs::read_to_string(path).unwrap();
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     match args[1].as_str() {
-        "one" => lines.truncate(1),
+        "one" | "bom-one" => lines.truncate(1),
         "atomic-one" => {
             lines.truncate(1);
             let replacement = format!("{path}.replacement");
@@ -24,5 +24,12 @@ fn main() {
         "invalid" => { fs::write(path, [0xff]).unwrap(); return; }
         _ => panic!("unknown mode"),
     }
-    fs::write(path, lines.join("\n")).unwrap();
+    let contents = lines.join("\n");
+    if args[1] == "bom-one" {
+        let mut bytes = b"\xef\xbb\xbf".to_vec();
+        bytes.extend_from_slice(contents.as_bytes());
+        fs::write(path, bytes).unwrap();
+    } else {
+        fs::write(path, contents).unwrap();
+    }
 }

@@ -58,7 +58,7 @@ impl EditFile {
     }
 
     pub fn read_lines(&self, expected: usize) -> Result<Vec<String>, EditFileError> {
-        let contents = fs::read_to_string(self.path())?;
+        let contents = read_utf8_text(self.path())?;
         let lines: Vec<String> = contents.lines().map(str::to_owned).collect();
         if lines.len() != expected {
             return Err(EditFileError::LineCount {
@@ -74,6 +74,14 @@ impl EditFile {
             .keep()
             .unwrap_or_else(|error| error.path.to_owned())
     }
+}
+
+pub fn read_utf8_text(path: &Path) -> io::Result<String> {
+    let mut contents = fs::read_to_string(path)?;
+    if contents.starts_with('\u{feff}') {
+        contents.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(contents)
 }
 
 pub fn signature(path: &Path) -> io::Result<Signature> {
@@ -105,5 +113,48 @@ mod tests {
         assert_eq!(session.read_lines(1).unwrap(), ["renamed"]);
         drop(session);
         assert!(!edit_path.exists());
+    }
+
+    #[test]
+    fn read_lines_accepts_utf8_and_removes_only_the_file_header_bom() {
+        let directory = tempfile::tempdir().unwrap();
+        let item_path = directory.path().join("source.txt");
+        fs::write(&item_path, "source").unwrap();
+        let session = EditFile::create(
+            &[PathItem::new(&item_path), PathItem::new(&item_path)],
+            PathType::Stem,
+            None,
+        )
+        .unwrap();
+
+        fs::write(
+            session.path(),
+            b"\xef\xbb\xbf\xe6\x97\x85\xe8\xa1\x8c-001\nsecond\n",
+        )
+        .unwrap();
+        assert_eq!(session.read_lines(2).unwrap(), ["旅行-001", "second"]);
+
+        fs::write(session.path(), "旅行-001\n\u{feff}second\n").unwrap();
+        assert_eq!(
+            session.read_lines(2).unwrap(),
+            ["旅行-001", "\u{feff}second"]
+        );
+
+        fs::write(session.path(), "\u{feff}\u{feff}first\nsecond\n").unwrap();
+        assert_eq!(session.read_lines(2).unwrap(), ["\u{feff}first", "second"]);
+    }
+
+    #[test]
+    fn read_lines_rejects_invalid_utf8() {
+        let directory = tempfile::tempdir().unwrap();
+        let item_path = directory.path().join("source.txt");
+        fs::write(&item_path, "source").unwrap();
+        let session = EditFile::create(&[PathItem::new(item_path)], PathType::Stem, None).unwrap();
+        fs::write(session.path(), [0xff, b'\n']).unwrap();
+
+        assert!(matches!(
+            session.read_lines(1),
+            Err(EditFileError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
     }
 }
