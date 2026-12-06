@@ -42,7 +42,7 @@ jobs:
 
       - name: Test packaged executables
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/e2e_release.ps1 -FullExecutable dist/onomedit.exe -CliExecutable dist/onomedit-cli.exe
+        run: pwsh -NoProfile -File scripts/e2e_release.ps1 -FullExecutable dist/onomedit.exe -CliExecutable dist/onomedit-cli.exe -GuiExecutable dist/onomedit-gui.exe
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4

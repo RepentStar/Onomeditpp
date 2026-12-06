@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [string]$FullExecutable = (Join-Path $PSScriptRoot "..\target\release\onomedit.exe"),
-    [string]$CliExecutable = (Join-Path $PSScriptRoot "..\target\release\onomedit-cli.exe")
+    [string]$CliExecutable = (Join-Path $PSScriptRoot "..\target\release\onomedit-cli.exe"),
+    [string]$GuiExecutable = (Join-Path $PSScriptRoot "..\target\release\onomedit-gui.exe")
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,10 +23,32 @@ function Invoke-Checked([string]$Executable, [string[]]$Arguments) {
     return $output
 }
 
+function Invoke-GuiSmoke([string]$Executable) {
+    $bytes = [IO.File]::ReadAllBytes($Executable)
+    $peOffset = [BitConverter]::ToInt32($bytes, 0x3c)
+    $subsystem = [BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
+    if ($subsystem -ne 2) {
+        throw "GUI-only 发布物必须使用 Windows GUI subsystem: $Executable"
+    }
+    $process = Start-Process -FilePath $Executable -PassThru
+    try {
+        if (-not $process.WaitForExit(15000)) {
+            $process.Kill()
+            throw "GUI-only 资源检查超时: $Executable"
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "GUI-only 资源检查失败 ($($process.ExitCode)): $Executable"
+        }
+    }
+    finally { $process.Dispose() }
+}
+
 $full = Resolve-Executable $FullExecutable
 $cli = Resolve-Executable $CliExecutable
+$gui = Resolve-Executable $GuiExecutable
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("onomedit_release_e2e_" + [guid]::NewGuid().ToString("N"))
 $previousAppData = $env:APPDATA
+$previousGuiSmoke = $env:ONOMEDIT_GUI_SMOKE
 
 New-Item -ItemType Directory -Path $tempRoot | Out-Null
 $env:APPDATA = Join-Path $tempRoot "appdata"
@@ -36,6 +59,16 @@ try {
     Invoke-Checked $full @("help", "rename") | Out-Null
     Invoke-Checked $cli @("version") | Out-Host
     Invoke-Checked $cli @("help", "rename") | Out-Null
+    $env:ONOMEDIT_GUI_SMOKE = "1"
+    try {
+        Invoke-GuiSmoke $gui
+    }
+    finally {
+        if ($null -eq $previousGuiSmoke) {
+            Remove-Item Env:ONOMEDIT_GUI_SMOKE -ErrorAction SilentlyContinue
+        }
+        else { $env:ONOMEDIT_GUI_SMOKE = $previousGuiSmoke }
+    }
 
     $source = Join-Path $tempRoot "a.txt"
     $renamed = Join-Path $tempRoot "renamed.txt"

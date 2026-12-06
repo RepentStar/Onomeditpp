@@ -717,12 +717,15 @@ onomedit config set safety.sanitize false
 - `last.log`：最近一次会话成功记录；新会话开始时清空
 - `history.log`：累计记录，过大时轮转为 `history.1.log` 等
 - `error.log`：失败信息
+- `identity.jsonl`：操作记录对应的目录项身份
 
-恢复依赖日志和当前文件状态，不是文件内容备份。它只能撤销路径变化，不能恢复被其他程序删除或覆盖的内容
+恢复会核验新记录对应的设备/卷、文件 ID/inode 和目录项类型；身份不匹配时跳过该记录，避免将同路径替代项移走
+
+恢复只撤销路径变化，日志不是内容备份，无法找回其他程序删除或覆盖的内容！！！
 
 ### 从旧版升级与回滚
 
-Rust 版继续使用 v1 `config.json` 和同一套 `last.log`、`history.log`、`error.log` 格式，不需要转换配置或日志。升级前如需保守备份，可复制整个 `%APPDATA%\Onomedit` 目录
+Rust 版继续使用 v1 `config.json` 和同一套 `last.log`、`history.log`、`error.log`、`identity.jsonl` 格式；不需要转换旧配置或日志。升级前如需保守备份，可复制整个 `%APPDATA%\Onomedit` 目录
 
 需要回滚时，先退出 Onomedit，再用上一份 Python 构建的发布程序替换可执行文件；不要删除配置和日志目录。两代程序可以读取相同格式，但回滚前仍建议保留该目录副本，以免后续重命名会话覆盖 `last.log`
 

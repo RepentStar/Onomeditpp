@@ -7,6 +7,30 @@ pub(crate) struct Identity {
     pub device: u64,
     inode: u64,
     kind: u32,
+    reparse_tag: u32,
+}
+
+impl Identity {
+    pub(crate) fn components(self) -> [u64; 4] {
+        [
+            self.device,
+            self.inode,
+            u64::from(self.kind),
+            u64::from(self.reparse_tag),
+        ]
+    }
+
+    pub(crate) fn from_components(values: &[u64]) -> Option<Self> {
+        let [device, inode, kind, reparse_tag] = values else {
+            return None;
+        };
+        Some(Self {
+            device: *device,
+            inode: *inode,
+            kind: u32::try_from(*kind).ok()?,
+            reparse_tag: u32::try_from(*reparse_tag).ok()?,
+        })
+    }
 }
 
 pub(crate) fn is_redirect(metadata: &Metadata) -> bool {
@@ -39,6 +63,7 @@ pub(crate) fn identity(path: &Path, follow: bool) -> io::Result<Identity> {
         device: metadata.dev(),
         inode: metadata.ino(),
         kind: metadata.mode() & 0o170000,
+        reparse_tag: 0,
     })
 }
 
@@ -48,14 +73,24 @@ pub(crate) fn identity(path: &Path, follow: bool) -> io::Result<Identity> {
     windows::flags(&mut options, follow);
     use std::os::windows::fs::OpenOptionsExt;
     options.access_mode(0);
-    let info = windows::file_info(&options.open(path)?)?;
+    let file = options.open(path)?;
+    let info = windows::file_info(&file)?;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let tag = windows::file_tag(&file)?;
+    let kind = if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag == 0xA000_000C {
+        0o120000
+    } else if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        0o040000
+    } else {
+        0o100000
     };
     Ok(Identity {
         device: info.dwVolumeSerialNumber.into(),
         inode: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        kind: info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT),
+        kind,
+        reparse_tag: tag,
     })
 }
 
@@ -66,6 +101,7 @@ pub(crate) fn identity(path: &Path, follow: bool) -> io::Result<Identity> {
         device: 0,
         inode: metadata.len(),
         kind: u32::from(metadata.is_dir()),
+        reparse_tag: 0,
     })
 }
 
@@ -201,8 +237,9 @@ mod windows {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FileAttributeTagInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
     };
 
     pub(super) fn flags(options: &mut OpenOptions, follow: bool) {
@@ -224,11 +261,32 @@ mod windows {
         Ok(info)
     }
 
+    pub(super) fn file_tag(file: &File) -> io::Result<u32> {
+        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: info is valid writable storage and file owns a live handle.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.ReparseTag)
+    }
+
     pub(super) fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+        let path = std::path::absolute(path)?;
         let path = path
             .to_str()
             .ok_or_else(|| io::Error::other("路径无法编码为 UTF-8"))?;
-        let path = if let Some(unc) = path.strip_prefix(r"\\") {
+        let path = path.replace('/', "\\");
+        let path = if path.starts_with(r"\\?\") {
+            path
+        } else if let Some(unc) = path.strip_prefix(r"\\") {
             format!(r"\\?\UNC\{unc}")
         } else {
             format!(r"\\?\{path}")

@@ -78,6 +78,7 @@ fn run(args: &[impl AsRef<std::ffi::OsStr>], config_root: &Path, stdin: Option<&
     let mut command = Command::new(env!("CARGO_BIN_EXE_onomedit-cli"));
     command
         .env("APPDATA", config_root)
+        .env("HOME", config_root)
         .env("XDG_CONFIG_HOME", config_root);
     run_command(command.args(args), stdin)
 }
@@ -98,6 +99,128 @@ fn run_command(command: &mut Command, stdin: Option<&str>) -> Output {
     }
     drop(child.stdin.take());
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn partial_restore_only_deletes_rows_and_preserves_normal_editor_line_counts() {
+    let tools = tempfile::tempdir().unwrap();
+    let editor = tools
+        .path()
+        .join(format!("partial_editor{}", std::env::consts::EXE_SUFFIX));
+    let build = Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&editor)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/partial_editor.rs"
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    for (mode, expected_count, success) in [
+        ("one", 1, true),
+        ("empty", 0, true),
+        ("keep", 2, true),
+        ("add", 0, false),
+        ("duplicate", 0, false),
+        ("alter", 0, false),
+        ("separator", 0, false),
+        ("invalid", 0, false),
+        ("blank", 0, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config_root = root.path().join("config");
+        let config_dir = if cfg!(target_os = "macos") {
+            config_root.join("Library/Application Support/Onomedit")
+        } else {
+            config_root.join("Onomedit")
+        };
+        fs::create_dir_all(config_dir.join("log")).unwrap();
+        fs::write(
+            config_dir.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "language": "en-US", "editor": format!("\"{}\" {mode}", editor.display()),
+                "multi_tab": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let old = [root.path().join("old-a"), root.path().join("old-b")];
+        let new = [root.path().join("new-a"), root.path().join("new-b")];
+        for path in &new {
+            fs::write(path, "payload").unwrap();
+        }
+        let log = format!(
+            "{}<-->{}\n{}<-->{}\n",
+            old[0].display(),
+            new[0].display(),
+            old[1].display(),
+            new[1].display()
+        );
+        fs::write(config_dir.join("log/last.log"), &log).unwrap();
+        let output = run(&["restore", "--partial", "--all"], &config_root, None);
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("Proceed with restore?"),
+            "{mode}: {stdout}"
+        );
+        assert_eq!(
+            old.iter().filter(|path| path.exists()).count(),
+            expected_count,
+            "{mode}"
+        );
+        assert_eq!(
+            new.iter().filter(|path| path.exists()).count(),
+            2 - expected_count,
+            "{mode}"
+        );
+        if !success {
+            assert_eq!(
+                fs::read_to_string(config_dir.join("log/last.log")).unwrap(),
+                log
+            );
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let config_root = root.path().join("config");
+    let config_dir = if cfg!(target_os = "macos") {
+        config_root.join("Library/Application Support/Onomedit")
+    } else {
+        config_root.join("Onomedit")
+    };
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "editor": format!("\"{}\" one", editor.display()), "multi_tab": false,
+            "expand_subdirs": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let a = root.path().join("a.txt");
+    let b = root.path().join("b.txt");
+    fs::write(&a, "A").unwrap();
+    fs::write(&b, "B").unwrap();
+    let output = run(
+        &["rename", a.to_str().unwrap(), b.to_str().unwrap()],
+        &config_root,
+        None,
+    );
+    assert!(!output.status.success());
+    assert_eq!(fs::read(a).unwrap(), b"A");
+    assert_eq!(fs::read(b).unwrap(), b"B");
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

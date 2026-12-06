@@ -60,7 +60,12 @@ impl MovePlan {
         if let Some((_, parent)) = &logs {
             if parent.missing.is_empty() {
                 let logger = RenameLogger::new(&parent.resolved);
-                for path in [&logger.last_path, &logger.history_path, &logger.error_path] {
+                for path in [
+                    &logger.last_path,
+                    &logger.history_path,
+                    &logger.error_path,
+                    &logger.identity_path,
+                ] {
                     if let Some(entry) = entry_identity(path)? {
                         log_entries.push(entry);
                         if native_move::is_redirect(&fs::symlink_metadata(path)?) {
@@ -318,18 +323,12 @@ impl Runner {
                         .as_deref_mut()
                         .map_or(Ok(()), |log| log.record(&movement.source.path, &actual));
                     if let Err(error) = recorded {
-                        report_failure(
-                            &mut result,
-                            log.as_deref_mut(),
-                            movement,
-                            format!(
-                                "项目已移动至 \"{}\"，写入恢复日志失败: {error}",
-                                actual.display()
-                            ),
-                        );
-                    } else {
-                        result.success.push((movement.source.path.clone(), actual));
+                        result.log_errors.push(format!(
+                            "项目已移动至 \"{}\"，写入恢复日志失败: {error}",
+                            actual.display()
+                        ));
                     }
+                    result.success.push((movement.source.path.clone(), actual));
                 }
                 Err(error) => {
                     let mut reason = if error.kind() == io::ErrorKind::CrossesDevices {
@@ -481,6 +480,7 @@ fn report_failure(
     if let Some(log) = log {
         if let Err(error) = log.record_error(&movement.describe(&reason)) {
             reason.push_str(&format!("\n写入错误日志失败: {error}"));
+            result.log_errors.push(format!("写入错误日志失败: {error}"));
         }
     }
     result.failed.push((

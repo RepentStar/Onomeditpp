@@ -199,7 +199,7 @@ fn shared_execute_cases_match() {
         let root = directory.path().join("tree");
         let logger = RenameLogger::new(directory.path().join("log"));
         build_files(&root, &case.files);
-        logger.begin_session();
+        logger.begin_session().unwrap();
 
         let outcome = Renamer::new(Some(logger.clone())).run(&absolute_pairs(&root, &case.pairs));
         let result = if case.duplicate_error {
@@ -230,12 +230,14 @@ fn shared_restore_cases_match() {
         let root = directory.path().join("tree");
         let logger = RenameLogger::new(directory.path().join("log"));
         build_files(&root, &case.files);
-        logger.begin_session();
+        logger.begin_session().unwrap();
         for pair in &case.log_pairs {
-            logger.record(&root.join(&pair.old), &root.join(&pair.new));
+            logger
+                .record(&root.join(&pair.old), &root.join(&pair.new))
+                .unwrap();
         }
         if case.clear_last_before_restore {
-            logger.begin_session();
+            logger.begin_session().unwrap();
         }
 
         let partial_lines = case.partial_indexes.map(|indexes| {
@@ -260,9 +262,11 @@ fn shared_restore_cases_match() {
 fn shared_history_rotation_boundary() {
     let directory = tempfile::tempdir().unwrap();
     let logger = RenameLogger::new(directory.path().join("log"));
-    logger.begin_session();
+    logger.begin_session().unwrap();
     fs::write(&logger.history_path, vec![b'x'; ROTATE_BYTES as usize + 1]).unwrap();
-    logger.record(Path::new("old.txt"), Path::new("new.txt"));
+    logger
+        .record(Path::new("old.txt"), Path::new("new.txt"))
+        .unwrap();
 
     assert_eq!(
         fs::metadata(logger.log_dir.join("history.1.log"))
@@ -345,9 +349,11 @@ fn shared_parse_line_cases_match() {
 fn shared_log_bytes_use_platform_newlines() {
     let directory = tempfile::tempdir().unwrap();
     let logger = RenameLogger::new(directory.path().join("log"));
-    logger.begin_session();
-    logger.record(Path::new("旧<-->.txt"), Path::new("新.txt"));
-    logger.record_error("first\nsecond\n\n");
+    logger.begin_session().unwrap();
+    logger
+        .record(Path::new("旧<-->.txt"), Path::new("新.txt"))
+        .unwrap();
+    logger.record_error("first\nsecond\n\n").unwrap();
 
     let newline: &[u8] = if cfg!(windows) { b"\r\n" } else { b"\n" };
     let mut pair = "旧<-->.txt<-->新.txt".as_bytes().to_vec();
@@ -365,17 +371,19 @@ fn shared_log_bytes_use_platform_newlines() {
 fn shared_history_rotation_keeps_five_newest_generations() {
     let directory = tempfile::tempdir().unwrap();
     let logger = RenameLogger::new(directory.path().join("log"));
-    logger.begin_session();
+    logger.begin_session().unwrap();
     for (index, marker) in b"ABCDEFG".iter().copied().enumerate() {
         fs::write(
             &logger.history_path,
             vec![marker; ROTATE_BYTES as usize + 1],
         )
         .unwrap();
-        logger.record(
-            Path::new(&format!("old{index}")),
-            Path::new(&format!("new{index}")),
-        );
+        logger
+            .record(
+                Path::new(&format!("old{index}")),
+                Path::new(&format!("new{index}")),
+            )
+            .unwrap();
     }
 
     let newline: &[u8] = if cfg!(windows) { b"\r\n" } else { b"\n" };

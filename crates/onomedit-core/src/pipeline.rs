@@ -11,7 +11,8 @@ use crate::collection::{self, path_key};
 use crate::config::Config;
 use crate::diff::{diff_text, levenshtein};
 use crate::edit_file::{EditFile, EditFileError};
-use crate::journal::{RenameLogger, parse_line};
+use crate::journal::{RenameLogger, partial_indexes};
+use crate::native_move::{Identity, entry_identity, occupied, rename_no_replace};
 use crate::path::{PathItem, PathType};
 use crate::rules;
 use crate::safe_name::{sanitize_name, unique_path};
@@ -37,6 +38,8 @@ pub struct RenameResult {
     pub success: Vec<(PathBuf, PathBuf)>,
     pub failed: Vec<(PathBuf, PathBuf, String)>,
     pub skipped: Vec<PathBuf>,
+    pub log_errors: Vec<String>,
+    pub identity_warnings: Vec<String>,
 }
 
 impl RenameResult {
@@ -91,6 +94,8 @@ pub enum PipelineError {
     NoFiles,
     #[error("应用排除规则后没有可处理的文件")]
     NoFilesAfterExclude,
+    #[error("路径包含不能无损表示的非 UTF-8 名称，未执行任何移动")]
+    NonUtf8Path,
     #[error("--absolute 仅适用于 full 路径类型")]
     AbsoluteRequiresFull,
     #[error("{0}")]
@@ -124,6 +129,26 @@ pub struct PlanSession {
     pub items: Vec<PathItem>,
     edit_file: Option<EditFile>,
     absolute_sources: Option<Vec<Source>>,
+    source_identities: Option<HashMap<PathBuf, Identity>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IdentitySnapshot(HashMap<PathBuf, Identity>);
+
+impl IdentitySnapshot {
+    pub fn for_pairs(&self, pairs: &[RenamePair]) -> Self {
+        Self(
+            pairs
+                .iter()
+                .filter_map(|pair| {
+                    self.0
+                        .get(&pair.old)
+                        .copied()
+                        .map(|identity| (pair.old.clone(), identity))
+                })
+                .collect(),
+        )
+    }
 }
 
 impl PlanSession {
@@ -138,6 +163,10 @@ impl PlanSession {
             .as_ref()
             .ok_or_else(|| io::Error::other("未创建编辑文件"))?
             .signature()
+    }
+
+    pub fn identity_snapshot(&self) -> IdentitySnapshot {
+        IdentitySnapshot(self.source_identities.clone().unwrap_or_default())
     }
 }
 
@@ -201,9 +230,15 @@ impl RenamePipeline {
         if paths.is_empty() {
             return Err(PipelineError::NoFiles);
         }
+        if paths.iter().any(|path| path.to_str().is_none()) {
+            return Err(PipelineError::NonUtf8Path);
+        }
         let mut items: Vec<PathItem> = paths.into_iter().map(PathItem::new).collect();
         if self.config.expand_subdirs {
             items = collection::expand(items, self.config.subdirs_depth, self.absolute);
+        }
+        if items.iter().any(|item| item.full().to_str().is_none()) {
+            return Err(PipelineError::NonUtf8Path);
         }
         items = collection::filter(items, &self.config.exclude, self.absolute);
         let mut sources = HashMap::new();
@@ -232,6 +267,22 @@ impl RenamePipeline {
         if items.is_empty() {
             return Err(PipelineError::NoFilesAfterExclude);
         }
+        let source_identities = if self.absolute {
+            None
+        } else {
+            Some(
+                items
+                    .iter()
+                    .map(|item| {
+                        entry_identity(item.full())?
+                            .map(|identity| (item.full().to_owned(), identity))
+                            .ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::NotFound, "源目录项不存在")
+                            })
+                    })
+                    .collect::<io::Result<HashMap<_, _>>>()?,
+            )
+        };
         let temp_dir = (!self.config.temp_dir.is_empty()).then(|| Path::new(&self.config.temp_dir));
         let edit_file = if self.absolute && !self.config.open_editor {
             None
@@ -252,6 +303,7 @@ impl RenamePipeline {
             items,
             edit_file,
             absolute_sources,
+            source_identities,
         })
     }
 
@@ -409,6 +461,7 @@ impl RenamePipeline {
             .take()
             .map(|sources| MovePlan::build(sources, &pairs, logger.as_ref()))
             .transpose()?;
+        let source_identities = session.source_identities.take();
         drop(session);
         if dry_run {
             let preview = (self.config.preview.diff || self.config.preview.distance)
@@ -424,10 +477,16 @@ impl RenamePipeline {
         let result = if let Some(plan) = absolute_plan {
             plan.execute(true)?
         } else {
-            if let Some(log) = &logger {
-                log.begin_session();
-            }
-            Renamer::new(logger).run(&pairs)?
+            check_duplicate_targets(&pairs)?;
+            let checked = logger
+                .as_ref()
+                .map(|log| log.begin_checked_session(true))
+                .transpose()?;
+            Renamer::run_checked_with_snapshot_and_log(
+                pairs.as_slice(),
+                checked,
+                source_identities,
+            )?
         };
         Ok(PipelineOutcome {
             result,
@@ -482,6 +541,9 @@ pub fn find_duplicate_targets(pairs: &[RenamePair]) -> Vec<(PathBuf, Vec<PathBuf
 
 pub struct Renamer {
     logger: Option<RenameLogger>,
+    checked_log: Option<crate::journal::CheckedSession>,
+    expected_identities: Option<HashMap<PathBuf, Identity>>,
+    restore_identities: Option<Vec<Option<Identity>>>,
     temp_sequence: usize,
 }
 
@@ -489,28 +551,101 @@ impl Renamer {
     pub fn new(logger: Option<RenameLogger>) -> Self {
         Self {
             logger,
+            checked_log: None,
+            expected_identities: None,
+            restore_identities: None,
             temp_sequence: 0,
         }
     }
 
-    pub fn run(mut self, pairs: &[RenamePair]) -> Result<RenameResult, DuplicateTargetError> {
+    pub(crate) fn with_checked_log(log: Option<crate::journal::CheckedSession>) -> Self {
+        Self {
+            logger: None,
+            checked_log: log,
+            expected_identities: None,
+            restore_identities: None,
+            temp_sequence: 0,
+        }
+    }
+
+    fn with_checked_log_and_identities(
+        log: Option<crate::journal::CheckedSession>,
+        expected_identities: Option<HashMap<PathBuf, Identity>>,
+    ) -> Self {
+        Self {
+            logger: None,
+            checked_log: log,
+            expected_identities,
+            restore_identities: None,
+            temp_sequence: 0,
+        }
+    }
+
+    fn with_checked_log_and_restore_identities(
+        log: Option<crate::journal::CheckedSession>,
+        identities: Vec<Option<Identity>>,
+    ) -> Self {
+        Self {
+            logger: None,
+            checked_log: log,
+            expected_identities: None,
+            restore_identities: Some(identities),
+            temp_sequence: 0,
+        }
+    }
+
+    pub fn run(self, pairs: &[RenamePair]) -> Result<RenameResult, DuplicateTargetError> {
+        self.run_with_move(pairs, rename_ensure_parent)
+    }
+
+    fn run_with_move(
+        mut self,
+        pairs: &[RenamePair],
+        mut move_entry: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<RenameResult, DuplicateTargetError> {
         let conflicts = find_duplicate_targets(pairs);
         if !conflicts.is_empty() {
             return Err(DuplicateTargetError { conflicts });
         }
 
         let mut result = RenameResult::default();
-        let mut pending: HashMap<String, RenamePair> = pairs
+        if let Some(logger) = self.logger.take() {
+            match logger.begin_checked_session(false) {
+                Ok(log) => self.checked_log = Some(log),
+                Err(error) => {
+                    for pair in pairs {
+                        result.failed.push((
+                            pair.old.clone(),
+                            pair.requested_new.clone(),
+                            format!("日志初始化失败，未移动: {error}"),
+                        ));
+                    }
+                    return Ok(result);
+                }
+            }
+        }
+        let identities: Vec<_> = self.restore_identities.take().unwrap_or_else(|| {
+            pairs
+                .iter()
+                .map(|pair| {
+                    self.expected_identities
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.get(&pair.old))
+                        .copied()
+                })
+                .collect()
+        });
+        let mut pending: HashMap<String, usize> = pairs
             .iter()
-            .cloned()
-            .map(|pair| (path_key(&pair.old), pair))
+            .enumerate()
+            .map(|(index, pair)| (path_key(&pair.old), index))
             .collect();
         let mut removed = HashSet::new();
-        let mut moved: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+        let mut moved: Vec<(PathBuf, usize)> = Vec::new();
 
-        for pair in pairs {
+        for (index, pair) in pairs.iter().enumerate() {
             let old_key = path_key(&pair.old);
-            if removed.contains(&old_key) {
+            if removed.contains(&index) {
                 continue;
             }
             if pair.old == pair.requested_new {
@@ -520,61 +655,132 @@ impl Renamer {
             }
             let mut actual_new = pair.requested_new.clone();
             let operation = (|| -> io::Result<()> {
+                check_identity(&pair.old, identities[index])?;
+                if pair.old.to_str().is_none() || actual_new.to_str().is_none() {
+                    return Err(io::Error::other(PipelineError::NonUtf8Path));
+                }
                 let new_key = path_key(&actual_new);
-                if actual_new.exists() && pending.contains_key(&new_key) {
+                if entry_identity(&actual_new)?.is_some() && pending.contains_key(&new_key) {
                     let displaced = pending.remove(&new_key).expect("checked pending key");
-                    let temporary = self.temp_name(&actual_new);
-                    rename_ensure_parent(&actual_new, &temporary)?;
-                    removed.insert(new_key);
-                    moved.push((temporary, displaced.old, displaced.requested_new));
+                    let mut temporary = self.temp_name(&actual_new);
+                    loop {
+                        check_identity(&actual_new, identities[displaced])?;
+                        match move_entry(&actual_new, &temporary) {
+                            Ok(()) => break,
+                            Err(error) if occupied(&error) => {
+                                temporary = self.temp_name(&actual_new);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    removed.insert(displaced);
+                    moved.push((temporary, displaced));
                 }
-                if actual_new.exists() {
-                    actual_new = unique_path(&actual_new);
+                loop {
+                    if entry_identity(&actual_new)?.is_some() {
+                        actual_new = unique_path(&pair.requested_new);
+                    }
+                    check_identity(&pair.old, identities[index])?;
+                    match move_entry(&pair.old, &actual_new) {
+                        Ok(()) => return Ok(()),
+                        Err(error) if occupied(&error) => {
+                            actual_new = unique_path(&pair.requested_new);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                rename_ensure_parent(&pair.old, &actual_new)
             })();
             pending.remove(&old_key);
             match operation {
                 Ok(()) => {
                     result.success.push((pair.old.clone(), actual_new.clone()));
-                    self.record(&pair.old, &actual_new);
+                    self.record(&pair.old, &actual_new, &mut result);
                 }
                 Err(error) => {
                     result
                         .failed
                         .push((pair.old.clone(), actual_new.clone(), error.to_string()));
-                    self.record_error(&format!(
-                        "{} -> {}: {error}",
-                        pair.old.display(),
-                        actual_new.display()
-                    ));
+                    self.record_error(
+                        &format!(
+                            "{} -> {}: {error}",
+                            pair.old.display(),
+                            actual_new.display()
+                        ),
+                        &mut result,
+                    );
                 }
             }
         }
 
-        for (temporary, old, mut target) in moved {
-            if target.exists() {
-                target = unique_path(&target);
-            }
-            let operation = rename_ensure_parent(&temporary, &target);
+        for (temporary, index) in moved {
+            let old = pairs[index].old.clone();
+            let requested = &pairs[index].requested_new;
+            let mut target = requested.clone();
+            let operation = loop {
+                if fs::symlink_metadata(&target).is_ok() {
+                    target = unique_path(requested);
+                }
+                let checked = check_identity(&temporary, identities[index]);
+                if let Err(error) = checked {
+                    break Err(error);
+                }
+                match move_entry(&temporary, &target) {
+                    Ok(()) => break Ok(()),
+                    Err(error) if occupied(&error) => target = unique_path(requested),
+                    Err(error) => break Err(error),
+                }
+            };
             match operation {
                 Ok(()) => {
                     result.success.push((old.clone(), target.clone()));
-                    self.record(&old, &target);
+                    self.record(&old, &target, &mut result);
                 }
                 Err(error) => {
+                    let reason = format!("{error}；暂存项保留在: {}", temporary.display());
                     result
                         .failed
-                        .push((old.clone(), target.clone(), error.to_string()));
-                    self.record_error(&format!(
-                        "{} -> {}: {error}",
-                        old.display(),
-                        target.display()
-                    ));
+                        .push((old.clone(), target.clone(), reason.clone()));
+                    self.record_error(
+                        &format!("{} -> {}: {reason}", old.display(), target.display()),
+                        &mut result,
+                    );
                 }
             }
         }
         Ok(result)
+    }
+
+    pub fn run_checked(
+        pairs: &[RenamePair],
+        logger: Option<RenameLogger>,
+    ) -> Result<RenameResult, PipelineError> {
+        check_duplicate_targets(pairs)?;
+        let checked = logger
+            .as_ref()
+            .map(|log| log.begin_checked_session(true))
+            .transpose()?;
+        Ok(Self::with_checked_log(checked).run(pairs)?)
+    }
+
+    pub fn run_checked_with_snapshot(
+        pairs: &[RenamePair],
+        logger: Option<RenameLogger>,
+        snapshot: IdentitySnapshot,
+    ) -> Result<RenameResult, PipelineError> {
+        check_duplicate_targets(pairs)?;
+        let checked = logger
+            .as_ref()
+            .map(|log| log.begin_checked_session(true))
+            .transpose()?;
+        Self::run_checked_with_snapshot_and_log(pairs, checked, Some(snapshot.0))
+    }
+
+    fn run_checked_with_snapshot_and_log(
+        pairs: &[RenamePair],
+        checked: Option<crate::journal::CheckedSession>,
+        snapshot: Option<HashMap<PathBuf, Identity>>,
+    ) -> Result<RenameResult, PipelineError> {
+        Ok(Self::with_checked_log_and_identities(checked, snapshot).run(pairs)?)
     }
 
     fn temp_name(&mut self, target: &Path) -> PathBuf {
@@ -596,29 +802,56 @@ impl Renamer {
                 stem,
                 extension
             ));
-            if !candidate.exists() {
+            if entry_identity(&candidate).ok().flatten().is_none() {
                 return candidate;
             }
         }
     }
 
-    fn record(&self, old: &Path, new: &Path) {
-        if let Some(logger) = &self.logger {
-            logger.record(old, new);
+    fn record(&mut self, old: &Path, new: &Path, result: &mut RenameResult) {
+        if let Some(log) = self.checked_log.as_mut() {
+            if let Err(error) = log.record(old, new) {
+                result.log_errors.push(format!(
+                    "项目已移动至 \"{}\"，写入恢复日志失败: {error}",
+                    new.display()
+                ));
+            }
         }
     }
 
-    fn record_error(&self, message: &str) {
-        if let Some(logger) = &self.logger {
-            logger.record_error(message);
+    fn record_error(&mut self, message: &str, result: &mut RenameResult) {
+        if let Some(log) = self.checked_log.as_mut() {
+            if let Err(error) = log.record_error(message) {
+                result.log_errors.push(format!("写入错误日志失败: {error}"));
+            }
         }
     }
 }
 
+fn check_identity(path: &Path, expected: Option<Identity>) -> io::Result<()> {
+    if let Some(expected) = expected {
+        if entry_identity(path)? != Some(expected) {
+            return Err(io::Error::other("源目录项身份已变化，已跳过"));
+        }
+    }
+    Ok(())
+}
+
+fn check_duplicate_targets(pairs: &[RenamePair]) -> Result<(), DuplicateTargetError> {
+    let conflicts = find_duplicate_targets(pairs);
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(DuplicateTargetError { conflicts })
+    }
+}
+
 pub fn rename_ensure_parent(old: &Path, new: &Path) -> io::Result<()> {
-    match fs::rename(old, new) {
+    match rename_no_replace(old, new) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && old.exists() => {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(old).is_ok() =>
+        {
             let Some(parent) = new.parent() else {
                 return Err(error);
             };
@@ -626,7 +859,7 @@ pub fn rename_ensure_parent(old: &Path, new: &Path) -> io::Result<()> {
                 return Err(error);
             }
             fs::create_dir_all(parent)?;
-            fs::rename(old, new)
+            rename_no_replace(old, new)
         }
         Err(error) => Err(error),
     }
@@ -637,24 +870,42 @@ pub fn restore(
     all_history: bool,
     partial_lines: Option<&[String]>,
 ) -> Result<RenameResult, PipelineError> {
-    let pairs: Vec<(PathBuf, PathBuf)> = if let Some(lines) = partial_lines {
-        lines
-            .iter()
-            .map(|line| parse_line(line))
-            .collect::<Result<_, _>>()?
-    } else if all_history {
+    let all_history = all_history && partial_lines.is_none();
+    let original = if all_history {
         logger.read_history()
     } else {
         logger.read_last()
     };
-    let reverse: Vec<RenamePair> = pairs
+    let indexes = if let Some(lines) = partial_lines {
+        partial_indexes(&original, lines)?
+    } else {
+        (0..original.len()).collect()
+    };
+    if indexes.is_empty() {
+        return Ok(RenameResult::default());
+    }
+    let (original_identities, warnings) = logger.read_identities(&original);
+    let identities: Vec<_> = indexes.iter().map(|&i| original_identities[i]).collect();
+    let pairs: Vec<_> = indexes.iter().map(|&i| original[i].clone()).collect();
+    let reverse: Vec<(RenamePair, Option<Identity>)> = pairs
         .into_iter()
+        .zip(identities.iter().copied())
         .rev()
-        .map(|(old, new)| RenamePair::new(new, old))
+        .map(|((old, new), identity)| (RenamePair::new(new, old), identity))
         .collect();
+    let result = RenameResult {
+        identity_warnings: warnings,
+        ..RenameResult::default()
+    };
+    let reverse_pairs: Vec<RenamePair> = reverse.iter().map(|(pair, _)| pair.clone()).collect();
+    let expected: Vec<Option<Identity>> = reverse.iter().map(|(_, identity)| *identity).collect();
+    let absolute_identities_match = reverse_pairs.iter().zip(&expected).all(|(pair, expected)| {
+        expected.is_none_or(|expected| entry_identity(&pair.old).ok().flatten() == Some(expected))
+    });
     if !all_history
-        && !reverse.is_empty()
-        && reverse.iter().all(|pair| {
+        && !reverse_pairs.is_empty()
+        && absolute_identities_match
+        && reverse_pairs.iter().all(|pair| {
             absolute_path::target(&pair.old, true).is_ok()
                 && absolute_path::target(&pair.requested_new, true).is_ok()
         })
@@ -662,8 +913,8 @@ pub fn restore(
         let cwd = std::env::current_dir()?;
         let mut seen = HashSet::new();
         let mut sources = Vec::new();
-        for pair in &reverse {
-            let source = match Source::read(&pair.old, &cwd) {
+        for (pair, expected) in reverse_pairs.iter().zip(&expected) {
+            let mut source = match Source::read(&pair.old, &cwd) {
                 Ok(source) => source,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => break,
                 Err(error) => return Err(error.into()),
@@ -671,18 +922,32 @@ pub fn restore(
             if !seen.insert(source.key()) {
                 break;
             }
+            if let Some(expected) = expected {
+                source.identity = *expected;
+            }
             sources.push(source);
         }
-        if sources.len() == reverse.len() {
+        if sources.len() == reverse_pairs.len() {
             let reverse: Vec<_> = sources
                 .iter()
-                .zip(&reverse)
+                .zip(&reverse_pairs)
                 .map(|(source, pair)| RenamePair::new(&source.path, &pair.requested_new))
                 .collect();
-            return MovePlan::build(sources, &reverse, Some(logger))?.execute(false);
+            let mut moved = MovePlan::build(sources, &reverse, Some(logger))?.execute(false)?;
+            moved.failed.extend(result.failed);
+            moved.identity_warnings.extend(result.identity_warnings);
+            return Ok(moved);
         }
     }
-    Ok(Renamer::new(Some(logger.clone())).run(&reverse)?)
+    if reverse_pairs.is_empty() {
+        return Ok(result);
+    }
+    let checked = Some(logger.begin_checked_session(false)?);
+    let mut moved =
+        Renamer::with_checked_log_and_restore_identities(checked, expected).run(&reverse_pairs)?;
+    moved.failed.extend(result.failed);
+    moved.identity_warnings.extend(result.identity_warnings);
+    Ok(moved)
 }
 
 #[cfg(test)]
@@ -769,7 +1034,7 @@ mod tests {
         fs::write(&a, "AAA").unwrap();
         fs::write(&b, "BBB").unwrap();
         let logger = RenameLogger::new(dir.path().join("log"));
-        logger.begin_session();
+        logger.begin_session().unwrap();
         let result = Renamer::new(Some(logger.clone()))
             .run(&[pair(&a, &b), pair(&b, &a)])
             .unwrap();
@@ -822,5 +1087,383 @@ mod tests {
             pairs[0].requested_new,
             dir.path().join("folder.part1.part2")
         );
+    }
+
+    #[test]
+    fn checked_pipeline_rejects_unsafe_last_log_before_moving_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let target = dir.path().join("target.txt");
+        let log_dir = dir.path().join("log");
+        fs::write(&source, "payload").unwrap();
+        fs::create_dir(&log_dir).unwrap();
+        fs::create_dir(log_dir.join("last.log")).unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            auto_rules: vec![Rule {
+                scope: PathType::Stem,
+                find: "source".into(),
+                replace: "target".into(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+        let result = pipeline.complete(session, false, Some(RenameLogger::new(&log_dir)));
+        assert!(result.is_err());
+        assert!(source.exists());
+        assert!(!target.exists());
+        assert!(log_dir.join("last.log").is_dir());
+    }
+
+    #[test]
+    fn ordinary_move_never_replaces_an_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let target = dir.path().join("target.txt");
+        fs::write(&source, "source").unwrap();
+        fs::write(&target, "target").unwrap();
+        assert!(rename_ensure_parent(&source, &target).is_err());
+        assert_eq!(fs::read_to_string(source).unwrap(), "source");
+        assert_eq!(fs::read_to_string(target).unwrap(), "target");
+    }
+
+    #[test]
+    fn ordinary_move_accepts_relative_paths() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let source = dir.path().join("source.txt");
+        let target = dir.path().join("nested/target.txt");
+        fs::write(&source, "payload").unwrap();
+        rename_ensure_parent(&source, &target).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn ordinary_late_collisions_retry_numbering_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let target = dir.path().join("target.txt");
+        fs::write(&source, "source").unwrap();
+        let mut arrivals = 0;
+        let result = Renamer::new(None)
+            .run_with_move(&[pair(&source, &target)], |old, new| {
+                if arrivals < 2 {
+                    // Insert after the executor's availability check and before the real syscall.
+                    fs::write(new, "arrival").unwrap();
+                    arrivals += 1;
+                }
+                rename_ensure_parent(old, new)
+            })
+            .unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        assert_eq!(result.success[0].1, dir.path().join("target (2).txt"));
+        assert_eq!(fs::read(target).unwrap(), b"arrival");
+        assert_eq!(
+            fs::read(dir.path().join("target (1).txt")).unwrap(),
+            b"arrival"
+        );
+    }
+
+    #[test]
+    fn staged_source_snapshot_survives_a_late_temp_collision_and_detects_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let replacement = dir.path().join("replacement.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        fs::write(&replacement, "replacement").unwrap();
+        let snapshot = HashMap::from([
+            (a.clone(), entry_identity(&a).unwrap().unwrap()),
+            (b.clone(), entry_identity(&b).unwrap().unwrap()),
+        ]);
+        let mut collision = None;
+        let mut replaced = None;
+        let result = Renamer::with_checked_log_and_identities(None, Some(snapshot))
+            .run_with_move(&[pair(&a, &b), pair(&b, &a)], |old, new| {
+                if new
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".__onomedit_tmp_")
+                {
+                    if collision.is_none() {
+                        fs::write(new, "arrival").unwrap();
+                        collision = Some(new.to_owned());
+                    } else {
+                        rename_ensure_parent(old, new)?;
+                        fs::rename(new, dir.path().join("saved-original")).unwrap();
+                        fs::rename(&replacement, new).unwrap();
+                        replaced = Some(new.to_owned());
+                        return Ok(());
+                    }
+                }
+                rename_ensure_parent(old, new)
+            })
+            .unwrap();
+        assert_eq!(result.success.len(), 1);
+        assert_eq!(result.failed.len(), 1);
+        assert!(result.failed[0].2.contains("身份已变化"));
+        assert_eq!(fs::read(collision.unwrap()).unwrap(), b"arrival");
+        assert_eq!(fs::read(replaced.unwrap()).unwrap(), b"replacement");
+        assert_eq!(fs::read(dir.path().join("saved-original")).unwrap(), b"B");
+    }
+
+    #[test]
+    fn history_restore_checks_identity_when_each_link_becomes_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let c = dir.path().join("c.txt");
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::write(&a, "payload").unwrap();
+        Renamer::run_checked(&[pair(&a, &b)], Some(logger.clone())).unwrap();
+        Renamer::run_checked(&[pair(&b, &c)], Some(logger.clone())).unwrap();
+        let result = restore(&logger, true, None).unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        assert_eq!(result.success.len(), 2);
+        assert_eq!(fs::read(a).unwrap(), b"payload");
+        assert!(!b.exists() && !c.exists());
+    }
+
+    #[test]
+    fn restore_skips_replaced_directories_and_preserves_hard_link_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("directory");
+        let target = root.path().join("renamed-directory");
+        let replacement = root.path().join("replacement");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        Renamer::run_checked(&[pair(&source, &target)], Some(logger.clone())).unwrap();
+        fs::remove_dir(&target).unwrap();
+        fs::rename(&replacement, &target).unwrap();
+        let result = restore(&logger, false, None).unwrap();
+        assert_eq!(result.failed.len(), 1);
+        assert!(target.is_dir() && !source.exists());
+
+        let file = root.path().join("file");
+        let alias = root.path().join("alias");
+        let renamed = root.path().join("renamed");
+        fs::write(&file, "payload").unwrap();
+        fs::hard_link(&file, &alias).unwrap();
+        Renamer::run_checked(&[pair(&file, &renamed)], Some(logger.clone())).unwrap();
+        let result = restore(&logger, false, None).unwrap();
+        assert_eq!(result.success.len(), 1);
+        assert_eq!(
+            entry_identity(&file).unwrap(),
+            entry_identity(&alias).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planned_symlink_replacement_is_not_followed_or_moved() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let referent = root.path().join("referent");
+        let source = root.path().join("link");
+        let replacement = root.path().join("replacement-link");
+        let target = root.path().join("target");
+        fs::write(&referent, "payload").unwrap();
+        symlink(&referent, &source).unwrap();
+        symlink(&referent, &replacement).unwrap();
+        let mut config = Config {
+            expand_subdirs: false,
+            ..Config::default()
+        };
+        config.exclude.symlinks = false;
+        let pipeline = RenamePipeline::new(config);
+        let session = pipeline
+            .prepare(&[source.to_str().unwrap().into()])
+            .unwrap();
+        fs::remove_file(&source).unwrap();
+        fs::rename(replacement, &source).unwrap();
+        let result = Renamer::run_checked_with_snapshot(
+            &[pair(&source, &target)],
+            None,
+            session.identity_snapshot(),
+        )
+        .unwrap();
+        assert_eq!(result.failed.len(), 1);
+        assert!(source.is_symlink());
+        assert!(!target.exists());
+        assert_eq!(fs::read(&referent).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn cycle_staging_skips_an_occupied_temporary_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let occupied_temp = dir
+            .path()
+            .join(format!(".__onomedit_tmp_{}_1_b.txt", std::process::id()));
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        fs::write(&occupied_temp, "preserve").unwrap();
+        let result = Renamer::new(None)
+            .run(&[pair(&a, &b), pair(&b, &a)])
+            .unwrap();
+        assert_eq!(result.success.len(), 2);
+        assert_eq!(fs::read_to_string(a).unwrap(), "B");
+        assert_eq!(fs::read_to_string(b).unwrap(), "A");
+        assert_eq!(fs::read_to_string(occupied_temp).unwrap(), "preserve");
+    }
+
+    #[test]
+    fn prepared_plan_does_not_move_a_replacement_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let target = dir.path().join("target.txt");
+        let replacement = dir.path().join("replacement.txt");
+        fs::write(&source, "original").unwrap();
+        fs::write(&replacement, "replacement").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            auto_rules: vec![Rule {
+                scope: PathType::Stem,
+                find: "source".into(),
+                replace: "target".into(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+        let expected = session.source_identities.as_ref().unwrap()[&source];
+        fs::remove_file(&source).unwrap();
+        fs::rename(&replacement, &source).unwrap();
+        assert_ne!(entry_identity(&source).unwrap(), Some(expected));
+        let outcome = pipeline.complete(session, false, None).unwrap();
+        assert!(outcome.result.success.is_empty());
+        assert_eq!(outcome.result.failed.len(), 1);
+        assert!(outcome.result.failed[0].2.contains("源目录项身份已变化"));
+        assert_eq!(fs::read_to_string(&source).unwrap(), "replacement");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn restore_skips_a_replacement_at_the_recorded_target_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let target = dir.path().join("target.txt");
+        let replacement = dir.path().join("replacement.txt");
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::write(&source, "original").unwrap();
+        fs::write(&replacement, "replacement").unwrap();
+        Renamer::run_checked(&[RenamePair::new(&source, &target)], Some(logger.clone())).unwrap();
+        fs::remove_file(&target).unwrap();
+        fs::rename(&replacement, &target).unwrap();
+        let result = restore(&logger, false, None).unwrap();
+        assert!(result.success.is_empty());
+        assert_eq!(result.failed.len(), 1);
+        assert!(result.failed[0].2.contains("身份已变化"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "replacement");
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn restore_keeps_legacy_logs_usable_and_warns_when_identity_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let target = dir.path().join("target.txt");
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::write(&target, "payload").unwrap();
+        fs::write(
+            &logger.last_path,
+            format!("{}<-->{}\n", source.display(), target.display()),
+        )
+        .unwrap();
+        let result = restore(&logger, false, None).unwrap();
+        assert_eq!(result.success, [(target.clone(), source.clone())]);
+        assert!(!result.identity_warnings.is_empty());
+        assert_eq!(fs::read_to_string(source).unwrap(), "payload");
+    }
+
+    #[test]
+    fn post_move_last_and_history_write_errors_keep_the_moved_result_visible() {
+        for fail_history in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source.txt");
+            let target = dir.path().join("target.txt");
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            fs::write(&source, "payload").unwrap();
+            let mut checked = logger.begin_checked_session(true).unwrap();
+            if fail_history {
+                checked.make_history_read_only_for_test();
+            } else {
+                checked.make_last_read_only_for_test();
+            }
+            let result = Renamer::with_checked_log(Some(checked))
+                .run(&[RenamePair::new(&source, &target)])
+                .unwrap();
+            assert_eq!(result.success, [(source.clone(), target.clone())]);
+            assert!(!result.log_errors.is_empty());
+            assert!(!source.exists());
+            assert_eq!(fs::read_to_string(target).unwrap(), "payload");
+        }
+    }
+
+    #[test]
+    fn error_log_write_failure_is_retained_in_result_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("missing.txt");
+        let target = dir.path().join("target.txt");
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        let mut checked = logger.begin_checked_session(true).unwrap();
+        checked.make_error_read_only_for_test();
+        let result = Renamer::with_checked_log(Some(checked))
+            .run(&[RenamePair::new(&source, &target)])
+            .unwrap();
+        assert_eq!(result.failed.len(), 1);
+        assert!(
+            result
+                .log_errors
+                .iter()
+                .any(|error| error.contains("写入错误日志失败"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_executor_rejects_non_utf8_names_before_moving() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = dir.path().join(std::ffi::OsString::from_vec(vec![
+            b'f', b'i', b'l', b'e', 0xff,
+        ]));
+        fs::write(&invalid, "payload").unwrap();
+        let target = dir.path().join("target");
+        let result = Renamer::new(None).run(&[pair(&invalid, &target)]).unwrap();
+        assert_eq!(result.failed.len(), 1);
+        assert!(result.failed[0].2.contains("非 UTF-8"));
+        assert!(!target.exists());
+        assert_eq!(fs::read(&invalid).unwrap(), b"payload");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_rejects_non_utf8_children_discovered_by_directory_expansion() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir
+            .path()
+            .join(std::ffi::OsString::from_vec(vec![b'b', b'a', b'd', 0xfe]));
+        fs::write(&child, "payload").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            expand_subdirs: true,
+            subdirs_depth: 1,
+            ..Config::default()
+        });
+        let result = pipeline.prepare(&[dir.path().to_string_lossy().into_owned()]);
+        assert!(matches!(result, Err(PipelineError::NonUtf8Path)));
+        assert_eq!(fs::read(&child).unwrap(), b"payload");
     }
 }

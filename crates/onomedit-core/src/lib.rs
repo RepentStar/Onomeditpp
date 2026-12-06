@@ -15,4 +15,4 @@ pub mod transforms;
 
 pub use config::Config;
 pub use path::{PathItem, PathType};
-pub use pipeline::{PipelineError, RenamePair, RenameResult, Renamer};
+pub use pipeline::{IdentitySnapshot, PipelineError, RenamePair, RenameResult, Renamer};

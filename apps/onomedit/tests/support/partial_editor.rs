@@ -1,0 +1,21 @@
+use std::{env, fs};
+
+fn main() {
+    let args: Vec<_> = env::args().collect();
+    let path = args.last().unwrap();
+    let text = fs::read_to_string(path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    match args[1].as_str() {
+        "one" => lines.truncate(1),
+        "empty" => lines.clear(),
+        "blank" => lines[0].clear(),
+        "keep" => {}
+        "add" => lines.push(lines[0].clone()),
+        "duplicate" => lines[1] = lines[0].clone(),
+        "alter" => lines[0].push_str("-changed"),
+        "separator" => lines[0] = lines[0].replace("<-->", "<->"),
+        "invalid" => { fs::write(path, [0xff]).unwrap(); return; }
+        _ => panic!("unknown mode"),
+    }
+    fs::write(path, lines.join("\n")).unwrap();
+}

@@ -51,8 +51,10 @@ fn absolute_preview_then_move_and_restore_with_collision() {
     fs::write(&other, "second").unwrap();
     fs::write(&occupied, "existing").unwrap();
     let logger = RenameLogger::new(dir.path().join("log"));
-    logger.begin_session();
-    logger.record(Path::new("before"), Path::new("after"));
+    logger.begin_session().unwrap();
+    logger
+        .record(Path::new("before"), Path::new("after"))
+        .unwrap();
     let previous = fs::read(&logger.last_path).unwrap();
     let pipeline = pipeline();
 
@@ -103,8 +105,10 @@ fn absolute_preflight_errors_preserve_previous_session_and_batch() {
     let second = dir.path().join("second.txt");
     let requested = dir.path().join("absent/requested.txt");
     let logger = RenameLogger::new(dir.path().join("log"));
-    logger.begin_session();
-    logger.record(Path::new("before"), Path::new("after"));
+    logger.begin_session().unwrap();
+    logger
+        .record(Path::new("before"), Path::new("after"))
+        .unwrap();
     let previous = fs::read(&logger.last_path).unwrap();
     fs::write(&first, "first").unwrap();
     fs::write(&second, "second").unwrap();
@@ -274,7 +278,7 @@ fn absolute_case_only_move_and_restore_leave_hard_links_intact() {
 fn absolute_protects_log_file_with_an_external_hard_link() {
     let dir = tempfile::tempdir().unwrap();
     let logger = RenameLogger::new(dir.path().join("log"));
-    logger.begin_session();
+    logger.begin_session().unwrap();
     let source = dir.path().join("source.txt");
     fs::write(&source, "payload").unwrap();
     fs::remove_file(&logger.last_path).unwrap();

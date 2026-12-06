@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use onomedit_core::collection;
 use onomedit_core::config::{self, Config};
-use onomedit_core::journal::{RenameLogger, SEPARATOR};
+use onomedit_core::journal::{RenameLogger, SEPARATOR, partial_indexes};
 use onomedit_core::path::PathType;
 use onomedit_core::pipeline::{PipelineOutcome, RenamePipeline, restore};
 use onomedit_platform::{clipboard, editor};
@@ -1039,7 +1039,19 @@ fn print_outcome(outcome: PipelineOutcome) -> i32 {
             }
         }
     }
-    i32::from(!outcome.result.failed.is_empty())
+    for error in &outcome.result.log_errors {
+        match current() {
+            Language::ZhCn => error_line!("日志写入失败，文件已移动: {error}"),
+            Language::EnUs => error_line!("Log write failed; file was moved: {error}"),
+        }
+    }
+    for warning in &outcome.result.identity_warnings {
+        match current() {
+            Language::ZhCn => error_line!("提示: {warning}"),
+            Language::EnUs => error_line!("Warning: {warning}"),
+        }
+    }
+    i32::from(!outcome.result.failed.is_empty() || !outcome.result.log_errors.is_empty())
 }
 
 fn command_restore(all: bool, partial: bool, yes: bool) -> i32 {
@@ -1115,7 +1127,19 @@ fn command_restore(all: bool, partial: bool, yes: bool) -> i32 {
                     }
                 }
             }
-            i32::from(!result.failed.is_empty())
+            for error in &result.log_errors {
+                match current() {
+                    Language::ZhCn => error_line!("日志写入失败，文件已移动: {error}"),
+                    Language::EnUs => error_line!("Log write failed; file was moved: {error}"),
+                }
+            }
+            for warning in &result.identity_warnings {
+                match current() {
+                    Language::ZhCn => error_line!("提示: {warning}"),
+                    Language::EnUs => error_line!("Warning: {warning}"),
+                }
+            }
+            i32::from(!result.failed.is_empty() || !result.log_errors.is_empty())
         }
         Err(error) => {
             localized_error(&error);
@@ -1182,21 +1206,30 @@ fn edit_restore_lines(logger: &RenameLogger) -> Result<Vec<String>, String> {
     file.reopen()
         .and_then(|mut reader| reader.read_to_string(&mut contents))
         .map_err(|error| error.to_string())?;
-    let lines: Vec<String> = contents
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if lines.len() > pairs.len() {
+    let lines: Vec<String> = contents.lines().map(str::to_owned).collect();
+    validate_partial_restore_lines(&pairs, &lines)
+}
+
+fn validate_partial_restore_lines(
+    original: &[(PathBuf, PathBuf)],
+    lines: &[String],
+) -> Result<Vec<String>, String> {
+    if lines.len() > original.len() {
         return Err(match current() {
-            Language::ZhCn => "错误: 筛选后的行数超过原始行数，已中止",
+            Language::ZhCn => "错误: 筛选后的行数超过原始行数，已中止".into(),
             Language::EnUs => {
                 "Error: the filtered list has more entries than the original; operation cancelled"
+                    .into()
             }
-        }
-        .into());
+        });
     }
-    Ok(lines)
+    partial_indexes(original, lines).map_err(|_| match current() {
+        Language::ZhCn => "错误: 部分恢复只能删除原始记录整行，已中止".to_owned(),
+        Language::EnUs => {
+            "Error: partial restore may only delete original rows; operation cancelled".to_owned()
+        }
+    })?;
+    Ok(lines.to_vec())
 }
 
 fn command_history(all: bool) -> i32 {
@@ -1307,5 +1340,51 @@ mod tests {
         assert!(Cli::try_parse_from(["onomedit", "rename", "a", "--path-type", "bad"]).is_err());
         assert!(Cli::try_parse_from(["onomedit", "completion", "bad"]).is_err());
         assert!(Cli::try_parse_from(["onomedit", "--help"]).is_err());
+    }
+
+    #[test]
+    fn partial_restore_allows_only_a_submultiset_of_original_rows() {
+        let original = vec![
+            (PathBuf::from("a.txt"), PathBuf::from("b.txt")),
+            (PathBuf::from("c.txt"), PathBuf::from("d.txt")),
+        ];
+        let lines = vec!["a.txt<-->b.txt".to_owned()];
+        assert_eq!(
+            validate_partial_restore_lines(&original, &lines).unwrap(),
+            lines
+        );
+        assert!(
+            validate_partial_restore_lines(&original, &[])
+                .unwrap()
+                .is_empty()
+        );
+        for invalid in [
+            vec!["a.txt<-->./b.txt".to_owned()],
+            vec!["x.txt<-->y.txt".to_owned()],
+            vec!["a.txt<-->changed.txt".to_owned()],
+            vec!["a.txt<->b.txt".to_owned()],
+            vec![
+                "a.txt<-->b.txt".to_owned(),
+                "a.txt<-->b.txt".to_owned(),
+                "a.txt<-->b.txt".to_owned(),
+            ],
+        ] {
+            assert!(validate_partial_restore_lines(&original, &invalid).is_err());
+        }
+        let duplicate = vec![
+            (PathBuf::from("same.txt"), PathBuf::from("same (1).txt")),
+            (PathBuf::from("same.txt"), PathBuf::from("same (1).txt")),
+        ];
+        assert!(
+            validate_partial_restore_lines(
+                &duplicate,
+                &[
+                    "same.txt<-->same (1).txt".into(),
+                    "same.txt<-->same (1).txt".into(),
+                    "same.txt<-->same (1).txt".into(),
+                ],
+            )
+            .is_err()
+        );
     }
 }

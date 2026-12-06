@@ -30,16 +30,20 @@ pub fn sanitize_name(name: &str, replacement: &str) -> String {
 }
 
 pub fn unique_path(target: &Path) -> PathBuf {
-    if !target.exists() {
+    if !path_entry_exists(target) {
         return target.to_owned();
     }
     for n in 1_u64.. {
         let candidate = numbered_path(target, n);
-        if !candidate.exists() {
+        if !path_entry_exists(&candidate) {
             return candidate;
         }
     }
     unreachable!()
+}
+
+fn path_entry_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
 }
 
 pub(crate) fn numbered_path(target: &Path, number: u64) -> PathBuf {
@@ -93,5 +97,16 @@ mod tests {
                 .unwrap(),
             "x.tar (1).gz"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unique_path_treats_dangling_symlinks_as_occupied() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("x.txt");
+        symlink(dir.path().join("missing"), &target).unwrap();
+        assert_eq!(unique_path(&target), dir.path().join("x (1).txt"));
     }
 }

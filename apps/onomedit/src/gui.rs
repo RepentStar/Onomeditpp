@@ -12,7 +12,7 @@ use onomedit_core::diff::{diff_text, levenshtein};
 use onomedit_core::journal::RenameLogger;
 use onomedit_core::path::{PathItem, PathType};
 use onomedit_core::pipeline::{
-    DuplicateTargetError, RenamePair, RenamePipeline, RenameResult, Renamer,
+    DuplicateTargetError, IdentitySnapshot, RenamePair, RenamePipeline, RenameResult, Renamer,
     find_duplicate_targets, restore,
 };
 use onomedit_platform::{clipboard, editor};
@@ -46,6 +46,7 @@ enum WorkerEvent {
     Status(String),
     Planned {
         pairs: Vec<RenamePair>,
+        identities: IdentitySnapshot,
         base: PathBuf,
         config: Config,
         dry_run: bool,
@@ -73,10 +74,17 @@ struct ConfirmationState {
     rows: Vec<ConfirmRow>,
     config: Config,
     dry_run: bool,
+    identities: IdentitySnapshot,
 }
 
 impl ConfirmationState {
-    fn new(pairs: Vec<RenamePair>, base: &Path, config: Config, dry_run: bool) -> Self {
+    fn new(
+        pairs: Vec<RenamePair>,
+        base: &Path,
+        config: Config,
+        dry_run: bool,
+        identities: IdentitySnapshot,
+    ) -> Self {
         let rows = pairs
             .into_iter()
             .enumerate()
@@ -106,6 +114,7 @@ impl ConfirmationState {
             rows,
             config,
             dry_run,
+            identities,
         }
     }
 
@@ -115,6 +124,10 @@ impl ConfirmationState {
             .filter(|row| row.checked)
             .map(|row| row.pair.clone())
             .collect()
+    }
+
+    fn selected_identities(&self) -> IdentitySnapshot {
+        self.identities.for_pairs(&self.selected_pairs())
     }
 }
 
@@ -247,6 +260,20 @@ impl OnomeditApp {
             self.status = self.language().text("请先添加文件").to_owned();
             return;
         }
+        if self
+            .shown_paths
+            .iter()
+            .chain(&self.raw_paths)
+            .any(|path| path.to_str().is_none())
+        {
+            self.status = match self.language() {
+                Language::ZhCn => "路径包含不能无损表示的非 UTF-8 名称，未执行任何移动".into(),
+                Language::EnUs => {
+                    "A path cannot be represented as UTF-8; no files were moved".into()
+                }
+            };
+            return;
+        }
         let paths: Vec<String> = self
             .shown_paths
             .iter()
@@ -328,10 +355,12 @@ impl OnomeditApp {
                 }
                 if !dry_run && settings.skip_confirmation {
                     let logger = RenameLogger::new(config::log_dir());
-                    logger.begin_session();
-                    let result = Renamer::new(Some(logger))
-                        .run(&pairs)
-                        .map_err(|error| error.to_string())?;
+                    let result = Renamer::run_checked_with_snapshot(
+                        &pairs,
+                        Some(logger),
+                        session.identity_snapshot(),
+                    )
+                    .map_err(|error| error.to_string())?;
                     send_event(
                         &sender,
                         &repaint,
@@ -346,6 +375,7 @@ impl OnomeditApp {
                         &repaint,
                         WorkerEvent::Planned {
                             pairs,
+                            identities: session.identity_snapshot(),
                             base,
                             config: settings,
                             dry_run,
@@ -372,6 +402,7 @@ impl OnomeditApp {
             return;
         }
         let pairs = confirmation.selected_pairs();
+        let identities = confirmation.selected_identities();
         if pairs.is_empty() {
             self.status = self.language().text("未勾选任何项目").to_owned();
             return;
@@ -382,8 +413,7 @@ impl OnomeditApp {
         let repaint = context.clone();
         std::thread::spawn(move || {
             let logger = RenameLogger::new(config::log_dir());
-            logger.begin_session();
-            match Renamer::new(Some(logger)).run(&pairs) {
+            match Renamer::run_checked_with_snapshot(&pairs, Some(logger), identities) {
                 Ok(result) => send_event(
                     &sender,
                     &repaint,
@@ -430,6 +460,7 @@ impl OnomeditApp {
                 WorkerEvent::Status(status) => self.status = status,
                 WorkerEvent::Planned {
                     pairs,
+                    identities,
                     base,
                     config,
                     dry_run,
@@ -447,15 +478,31 @@ impl OnomeditApp {
                             format!("Rename plan: {} items; review before applying", pairs.len())
                         }
                     };
-                    self.view =
-                        View::Confirm(ConfirmationState::new(pairs, &base, config, dry_run));
+                    self.view = View::Confirm(ConfirmationState::new(
+                        pairs, &base, config, dry_run, identities,
+                    ));
                 }
                 WorkerEvent::Completed { result, operation } => {
                     self.busy = false;
                     self.status = format_result(self.language(), operation, &result);
+                    if !result.log_errors.is_empty()
+                        || !result.failed.is_empty()
+                        || !result.identity_warnings.is_empty()
+                    {
+                        let mut details = vec![self.status.clone()];
+                        details.extend(result.failed.iter().map(|(old, new, reason)| {
+                            format!("{} -> {}: {reason}", old.display(), new.display())
+                        }));
+                        self.alert = Some(details.join("\n"));
+                    }
                     self.view = View::Main;
                     self.refresh_paths();
-                    if operation == Operation::Rename && self.config.exit_after {
+                    if operation == Operation::Rename
+                        && self.config.exit_after
+                        && result.failed.is_empty()
+                        && result.log_errors.is_empty()
+                        && result.identity_warnings.is_empty()
+                    {
                         self.close_at = Some(Instant::now() + Duration::from_millis(600));
                     }
                 }
@@ -989,7 +1036,7 @@ fn format_result(language: Language, operation: Operation, result: &RenameResult
         Operation::Rename => language.text("重命名完成"),
         Operation::Restore => language.text("恢复完成"),
     };
-    match language {
+    let mut summary = match language {
         Language::ZhCn => format!(
             "{label}: 成功 {} / 失败 {} / 无变化 {}",
             result.success.len(),
@@ -1002,7 +1049,23 @@ fn format_result(language: Language, operation: Operation, result: &RenameResult
             result.failed.len(),
             result.skipped.len()
         ),
+    };
+    if !result.log_errors.is_empty() {
+        let details = result.log_errors.join("; ");
+        summary.push_str(&match language {
+            Language::ZhCn => format!("；日志不完整，已移动目标/错误: {details}"),
+            Language::EnUs => {
+                format!("; recovery log incomplete (moved targets/errors): {details}")
+            }
+        });
     }
+    if !result.identity_warnings.is_empty() {
+        summary.push_str(&match language {
+            Language::ZhCn => format!("；提示: {}", result.identity_warnings.join("; ")),
+            Language::EnUs => format!("; warning: {}", result.identity_warnings.join("; ")),
+        });
+    }
+    summary
 }
 
 fn display_path(path: &Path, base: &Path) -> String {
@@ -1079,6 +1142,7 @@ mod tests {
             Path::new("C:/work"),
             Config::default(),
             false,
+            IdentitySnapshot::default(),
         );
         assert_eq!(state.rows[0].id, 0);
         assert_eq!(state.rows[0].old_display, "a.txt");
@@ -1097,6 +1161,7 @@ mod tests {
             Path::new(""),
             Config::default(),
             true,
+            IdentitySnapshot::default(),
         );
         assert!(state.dry_run);
         assert_eq!(state.selected_pairs().len(), 1);
@@ -1117,10 +1182,55 @@ mod tests {
             success: vec![("a".into(), "b".into())],
             failed: vec![("c".into(), "d".into(), "no".into())],
             skipped: vec!["e".into()],
+            ..RenameResult::default()
         };
         assert_eq!(
             format_result(Language::ZhCn, Operation::Rename, &result),
             "重命名完成: 成功 1 / 失败 1 / 无变化 1"
         );
+        let mut incomplete = result;
+        incomplete.log_errors.push("moved to target.txt".into());
+        assert!(
+            format_result(Language::ZhCn, Operation::Rename, &incomplete).contains("日志不完整")
+        );
+    }
+
+    #[test]
+    fn confirmation_preserves_plan_identity_after_edit_file_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.txt");
+        let replacement = root.path().join("replacement.txt");
+        let target = root.path().join("target.txt");
+        fs::write(&source, "original").unwrap();
+        fs::write(&replacement, "replacement").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            expand_subdirs: false,
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[source.to_str().unwrap().to_owned()])
+            .unwrap();
+        let edit = session.edit_path().to_owned();
+        let state = ConfirmationState::new(
+            vec![RenamePair::new(&source, &target)],
+            root.path(),
+            Config::default(),
+            false,
+            session.identity_snapshot(),
+        );
+        drop(session);
+        assert!(!edit.exists());
+        fs::remove_file(&source).unwrap();
+        fs::rename(&replacement, &source).unwrap();
+        let result = Renamer::run_checked_with_snapshot(
+            &state.selected_pairs(),
+            None,
+            state.selected_identities(),
+        )
+        .unwrap();
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(fs::read(source).unwrap(), b"replacement");
+        assert!(!target.exists());
     }
 }
