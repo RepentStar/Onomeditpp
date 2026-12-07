@@ -598,6 +598,10 @@ impl Renamer {
                     }
                     removed.insert(displaced);
                     moved.push((temporary, displaced));
+                    if displaced == index {
+                        // Case-only moves stage this source; finalize and record it below.
+                        return Ok(());
+                    }
                 }
                 loop {
                     if entry_identity(&actual_new)?.is_some() {
@@ -615,6 +619,7 @@ impl Renamer {
             })();
             pending.remove(&old_key);
             match operation {
+                Ok(()) if removed.contains(&index) => {}
                 Ok(()) => {
                     result.success.push((pair.old.clone(), actual_new.clone()));
                     self.record(
@@ -944,6 +949,75 @@ mod tests {
 
     fn pair(old: &Path, new: &Path) -> RenamePair {
         RenamePair::new(old, new)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_only_rename_and_restore_report_each_entry_once() {
+        for directory in [false, true] {
+            // Relative paths also exercise the ordinary executor during restore.
+            let dir = tempfile::tempdir_in(".").unwrap();
+            let relative = dir
+                .path()
+                .strip_prefix(std::env::current_dir().unwrap())
+                .unwrap();
+            let old = relative.join("PHOTO.jpg");
+            let new = relative.join("photo.jpg");
+            if directory {
+                fs::create_dir(&old).unwrap();
+                fs::write(old.join("content.txt"), "payload").unwrap();
+            } else {
+                fs::write(&old, "payload").unwrap();
+            }
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            let pipeline = RenamePipeline::new(Config {
+                open_editor: false,
+                expand_subdirs: false,
+                auto_rules: vec![Rule {
+                    scope: PathType::Stem,
+                    kind: "convert".into(),
+                    convert: "lower".into(),
+                    ..Rule::default()
+                }],
+                ..Config::default()
+            });
+            let outcome = pipeline
+                .run_direct(&[old.to_str().unwrap().into()], false, Some(logger.clone()))
+                .unwrap();
+            assert!(outcome.result.failed.is_empty(), "{:?}", outcome.result);
+            assert_eq!(outcome.result.success, [(old.clone(), new.clone())]);
+            assert!(outcome.result.skipped.is_empty());
+            assert!(outcome.result.log_errors.is_empty());
+            assert_eq!(logger.read_last(), [(old.clone(), new.clone())]);
+            assert!(
+                fs::read_dir(dir.path())
+                    .unwrap()
+                    .any(|entry| { entry.unwrap().file_name() == "photo.jpg" })
+            );
+
+            let restored = restore(&logger, false, None).unwrap();
+            assert!(restored.failed.is_empty(), "{restored:?}");
+            assert_eq!(restored.success, [(new, old.clone())]);
+            assert!(restored.skipped.is_empty());
+            assert!(restored.log_errors.is_empty() && restored.state_errors.is_empty());
+            assert!(logger.snapshot(false).unwrap().entries().is_empty());
+            let entries: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert!(entries.iter().any(|name| name == "PHOTO.jpg"));
+            assert!(
+                !entries
+                    .iter()
+                    .any(|name| name.to_string_lossy().starts_with(".__onomedit_tmp_"))
+            );
+            let content = if directory {
+                old.join("content.txt")
+            } else {
+                old
+            };
+            assert_eq!(fs::read(content).unwrap(), b"payload");
+        }
     }
 
     #[test]

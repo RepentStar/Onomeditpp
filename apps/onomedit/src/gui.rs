@@ -553,6 +553,13 @@ impl OnomeditApp {
                         self.alert = Some(details.join("\n"));
                     }
                     self.view = View::Main;
+                    for path in &mut self.raw_paths {
+                        if let Some((_, actual_new)) =
+                            result.success.iter().find(|(old, _)| old == path)
+                        {
+                            *path = actual_new.clone();
+                        }
+                    }
                     self.refresh_paths();
                     if operation == Operation::Rename
                         && self.config.exit_after
@@ -1252,6 +1259,144 @@ mod tests {
             close_at: None,
             alert: None,
         }
+    }
+
+    #[test]
+    fn completed_rename_refreshes_paths_for_repeat_and_restore() {
+        for selected_count in [1, 2] {
+            let root = tempfile::tempdir().unwrap();
+            let logger = RenameLogger::new(root.path().join("logs"));
+            let old = [
+                root.path().join("报告.txt"),
+                root.path().join("照片 01.jpg"),
+            ];
+            for path in &old {
+                fs::write(path, "payload").unwrap();
+            }
+            let mut app = test_app();
+            app.config.exit_after = false;
+            app.add_paths(old.clone());
+            let pairs: Vec<_> = old[..selected_count]
+                .iter()
+                .map(|path| {
+                    RenamePair::new(
+                        path,
+                        path.with_file_name(format!(
+                            "已整理-{}",
+                            path.file_name().unwrap().to_str().unwrap()
+                        )),
+                    )
+                })
+                .collect();
+            let result = Renamer::run_checked(&pairs, Some(logger.clone())).unwrap();
+            assert!(result.failed.is_empty(), "{result:?}");
+            let mut expected = old.to_vec();
+            for (index, pair) in pairs.iter().enumerate() {
+                expected[index] = pair.requested_new.clone();
+            }
+            app.sender
+                .send(WorkerEvent::Completed {
+                    result,
+                    operation: Operation::Rename,
+                })
+                .unwrap();
+            app.receive_events();
+            assert_eq!(app.raw_paths, expected);
+            assert_eq!(app.shown_paths.len(), 2);
+            assert!(
+                app.shown_paths
+                    .iter()
+                    .all(|path| expected.contains(path) && path.exists())
+            );
+            assert!(!app.busy && app.close_at.is_none());
+
+            let pipeline = RenamePipeline::new(Config {
+                open_editor: false,
+                expand_subdirs: false,
+                ..Config::default()
+            });
+            let inputs: Vec<_> = app
+                .shown_paths
+                .iter()
+                .map(|path| path.to_str().unwrap().into())
+                .collect();
+            assert_eq!(pipeline.prepare(&inputs).unwrap().items.len(), 2);
+
+            let result = onomedit_core::pipeline::restore(&logger, false, None).unwrap();
+            assert!(result.failed.is_empty(), "{result:?}");
+            app.sender
+                .send(WorkerEvent::Completed {
+                    result,
+                    operation: Operation::Restore,
+                })
+                .unwrap();
+            app.receive_events();
+            assert_eq!(app.raw_paths, old);
+            assert!(app.shown_paths.iter().all(|path| path.exists()));
+        }
+    }
+
+    #[test]
+    fn completed_rename_uses_actual_numbered_targets_and_preserves_other_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old.txt");
+        let occupied = root.path().join("occupied.txt");
+        let unchanged = root.path().join("unchanged.txt");
+        let missing = root.path().join("missing.txt");
+        for path in [&old, &occupied, &unchanged, &missing] {
+            fs::write(path, "payload").unwrap();
+        }
+        let mut app = test_app();
+        app.config.exit_after = false;
+        app.add_paths([old.clone(), unchanged.clone(), missing.clone()]);
+        fs::remove_file(&missing).unwrap();
+        let result = Renamer::run_checked(
+            &[
+                RenamePair::new(&old, &occupied),
+                RenamePair::new(&unchanged, &unchanged),
+                RenamePair::new(&missing, root.path().join("failed.txt")),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.success.len(), 1);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.skipped.len(), 1);
+        app.sender
+            .send(WorkerEvent::Completed {
+                result,
+                operation: Operation::Rename,
+            })
+            .unwrap();
+        app.receive_events();
+        assert_eq!(
+            app.raw_paths,
+            [root.path().join("occupied (1).txt"), unchanged, missing]
+        );
+        assert!(app.alert.is_some());
+    }
+
+    #[test]
+    fn completed_swap_updates_inputs_simultaneously() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let mut app = test_app();
+        app.add_paths([a.clone(), b.clone()]);
+        let result =
+            Renamer::run_checked(&[RenamePair::new(&a, &b), RenamePair::new(&b, &a)], None)
+                .unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        app.sender
+            .send(WorkerEvent::Completed {
+                result,
+                operation: Operation::Rename,
+            })
+            .unwrap();
+        app.receive_events();
+        assert_eq!(app.raw_paths, [b, a]);
     }
 
     #[cfg(windows)]
