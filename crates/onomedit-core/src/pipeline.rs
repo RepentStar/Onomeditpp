@@ -1792,6 +1792,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_non_utf8_fixture(path: &Path) -> bool {
+        match fs::write(path, "payload") {
+            Ok(()) => true,
+            Err(error)
+                if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EILSEQ) =>
+            {
+                eprintln!("skipping test: filesystem rejected non-UTF-8 fixture {path:?}: {error}");
+                false
+            }
+            Err(error) => panic!("failed to write non-UTF-8 fixture {path:?}: {error}"),
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn ordinary_executor_rejects_non_utf8_names_before_moving() {
         use std::os::unix::ffi::OsStringExt;
@@ -1800,7 +1814,9 @@ mod tests {
         let invalid = dir.path().join(std::ffi::OsString::from_vec(vec![
             b'f', b'i', b'l', b'e', 0xff,
         ]));
-        fs::write(&invalid, "payload").unwrap();
+        if !write_non_utf8_fixture(&invalid) {
+            return;
+        }
         let target = dir.path().join("target");
         let result = Renamer::new(None).run(&[pair(&invalid, &target)]).unwrap();
         assert_eq!(result.failed.len(), 1);
@@ -1818,7 +1834,9 @@ mod tests {
         let child = dir
             .path()
             .join(std::ffi::OsString::from_vec(vec![b'b', b'a', b'd', 0xfe]));
-        fs::write(&child, "payload").unwrap();
+        if !write_non_utf8_fixture(&child) {
+            return;
+        }
         let pipeline = RenamePipeline::new(Config {
             expand_subdirs: true,
             subdirs_depth: 1,

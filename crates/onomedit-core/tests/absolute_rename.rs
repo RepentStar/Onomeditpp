@@ -187,8 +187,8 @@ fn absolute_restore_consumes_normalized_and_noop_entries() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.txt");
     let target = dir.path().join("target.txt");
-    let dotted_source = PathBuf::from(format!(r"{}\.\source.txt", dir.path().display()));
-    let dotted_target = PathBuf::from(format!(r"{}\.\target.txt", dir.path().display()));
+    let dotted_source = dir.path().join(".").join("source.txt");
+    let dotted_target = dir.path().join(".").join("target.txt");
     fs::write(&target, "payload").unwrap();
     let logger = RenameLogger::new(dir.path().join("log"));
     fs::create_dir_all(&logger.log_dir).unwrap();
