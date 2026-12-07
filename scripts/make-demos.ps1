@@ -11,10 +11,28 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $tapeDir = Join-Path $repoRoot "demos"
-$exe = (Resolve-Path -LiteralPath $Executable).Path
+$exe = $Executable
+if (Test-Path -LiteralPath $Executable) {
+    $exe = (Resolve-Path -LiteralPath $Executable).Path
+}
 
 if (-not (Get-Command vhs -ErrorAction SilentlyContinue)) {
     throw "未找到 vhs，请先安装后重试"
+}
+
+if (-not (Test-Path -LiteralPath $exe)) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw "未找到 CLI 入口 $exe，且未安装 cargo，请先安装 Rust 工具链"
+    }
+    Write-Host "未找到 CLI 入口 $exe，执行 cargo build 生成..."
+    Push-Location $repoRoot
+    try {
+        cargo build --locked --release --bin onomedit
+    }
+    finally {
+        Pop-Location
+    }
+    $exe = (Resolve-Path -LiteralPath (Join-Path $repoRoot "target\release\onomedit.exe")).Path
 }
 
 # 每个演示的沙箱准备脚本，参数为演示目录。
@@ -76,6 +94,7 @@ foreach ($name in $names) {
     $work = Join-Path $sandbox "work"
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     $previousAppData = $env:APPDATA
+    $previousPath = $env:PATH
 
     Write-Host "== 录制 $name =="
     try {
@@ -96,6 +115,7 @@ foreach ($name in $names) {
     }
     finally {
         $env:APPDATA = $previousAppData
+        $env:PATH = $previousPath
         Remove-Item Env:ONOMEDIT_DEMO_DIR -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
     }
