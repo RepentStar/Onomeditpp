@@ -1041,11 +1041,14 @@ fn print_outcome(outcome: PipelineOutcome) -> i32 {
 }
 
 fn print_result(result: &RenameResult, restoring: bool) -> i32 {
-    let label = match (current(), restoring) {
-        (Language::ZhCn, false) => "重命名完成",
-        (Language::ZhCn, true) => "恢复完成",
-        (Language::EnUs, false) => "Rename complete",
-        (Language::EnUs, true) => "Restore complete",
+    let state_failure = restoring && !result.state_errors.is_empty();
+    let label = match (current(), restoring, state_failure) {
+        (Language::ZhCn, true, true) => "恢复部分完成（撤销状态更新失败）",
+        (Language::EnUs, true, true) => "Restore partially completed (undo state update failed)",
+        (Language::ZhCn, false, _) => "重命名完成",
+        (Language::ZhCn, true, false) => "恢复完成",
+        (Language::EnUs, false, _) => "Rename complete",
+        (Language::EnUs, true, false) => "Restore complete",
     };
     match current() {
         Language::ZhCn => output_line!(
@@ -1063,6 +1066,26 @@ fn print_result(result: &RenameResult, restoring: bool) -> i32 {
             result.total()
         ),
     }
+    if state_failure {
+        for (old, new) in &result.success {
+            match current() {
+                Language::ZhCn => {
+                    output_line!("文件已移动: {} -> {}", old.display(), new.display())
+                }
+                Language::EnUs => {
+                    output_line!("File moved: {} -> {}", old.display(), new.display())
+                }
+            }
+        }
+        match current() {
+            Language::ZhCn => error_line!(
+                "再次恢复前请核对文件当前位置和撤销状态；日志中可能仍保留已完成记录。核对后由用户发起重试。"
+            ),
+            Language::EnUs => error_line!(
+                "Before retrying, check current file locations and undo state; the log may still contain completed entries. Retry manually after checking."
+            ),
+        }
+    }
     for (old, new, error) in &result.failed {
         match current() {
             Language::ZhCn => error_line!("失败: {} -> {}: {error}", old.display(), new.display()),
@@ -1073,8 +1096,14 @@ fn print_result(result: &RenameResult, restoring: bool) -> i32 {
     }
     for error in &result.log_errors {
         match current() {
-            Language::ZhCn => error_line!("日志写入失败，文件已移动: {error}"),
-            Language::EnUs => error_line!("Log write failed; file was moved: {error}"),
+            Language::ZhCn => error_line!("日志写入失败: {error}"),
+            Language::EnUs => error_line!("Log write failed: {error}"),
+        }
+    }
+    for error in &result.state_errors {
+        match current() {
+            Language::ZhCn => error_line!("撤销状态持久化失败: {error}"),
+            Language::EnUs => error_line!("Failed to persist undo state: {error}"),
         }
     }
     for warning in &result.identity_warnings {
@@ -1083,7 +1112,11 @@ fn print_result(result: &RenameResult, restoring: bool) -> i32 {
             Language::EnUs => error_line!("Warning: {warning}"),
         }
     }
-    i32::from(!result.failed.is_empty() || !result.log_errors.is_empty())
+    i32::from(
+        !result.failed.is_empty()
+            || !result.log_errors.is_empty()
+            || !result.state_errors.is_empty(),
+    )
 }
 
 fn command_restore(all: bool, partial: bool, yes: bool, settings: &Config) -> i32 {

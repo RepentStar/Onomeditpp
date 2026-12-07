@@ -128,6 +128,62 @@ fn shared_editor_split_cases_match_expected_behavior() {
 }
 
 #[test]
+fn launcher_and_save_polling_share_the_original_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("edit.txt");
+    fs::write(&path, "original").unwrap();
+    let before = onomedit_core::edit_file::signature(&path).unwrap();
+    let command = format!(
+        "{} sleep 0.45",
+        command_arg(&test_editor().to_string_lossy())
+    );
+    let started = std::time::Instant::now();
+    let result = onomedit_platform::editor::launch_and_wait(
+        &command,
+        &path,
+        before,
+        false,
+        Duration::from_millis(650),
+        |_| {},
+    );
+    let elapsed = started.elapsed();
+    assert!(matches!(
+        result,
+        Err(onomedit_platform::editor::EditorError::Timeout)
+    ));
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "wait restarted at stage change: {elapsed:?}"
+    );
+    eprintln!("T-03 total wait: {elapsed:?}, configured: 650ms");
+}
+
+#[test]
+fn save_first_observed_after_the_deadline_is_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("edit.txt");
+    fs::write(&path, "original").unwrap();
+    let before = onomedit_core::edit_file::signature(&path).unwrap();
+    let command = format!("{} launcher", command_arg(&test_editor().to_string_lossy()));
+    let result = onomedit_platform::editor::launch_and_wait(
+        &command,
+        &path,
+        before,
+        true,
+        Duration::from_millis(30),
+        |_| {
+            // The callback deliberately holds the observer past the deadline.
+            std::thread::sleep(Duration::from_millis(60));
+            fs::write(&path, "late save").unwrap();
+        },
+    );
+    assert!(
+        matches!(result, Err(onomedit_platform::editor::EditorError::Timeout)),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn editor_errors_abort_empty_commands_nonzero_exits_and_timeouts() {
     for (mode, multi_tab) in [
         ("save-fail", false),
@@ -145,7 +201,11 @@ fn editor_errors_abort_empty_commands_nonzero_exits_and_timeouts() {
             &path,
             signature,
             multi_tab,
-            Duration::from_millis(100),
+            if matches!(mode, "save-fail" | "fail") {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(100)
+            },
             |_| {},
         );
         assert!(result.is_err(), "{mode} must abort");

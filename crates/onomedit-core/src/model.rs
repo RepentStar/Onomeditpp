@@ -26,6 +26,7 @@ pub struct RenameResult {
     pub failed: Vec<(PathBuf, PathBuf, String)>,
     pub skipped: Vec<PathBuf>,
     pub log_errors: Vec<String>,
+    pub state_errors: Vec<String>,
     pub identity_warnings: Vec<String>,
 }
 

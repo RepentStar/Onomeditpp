@@ -48,7 +48,10 @@ struct UndoEntry {
     id: u64,
     old: PathBuf,
     new: PathBuf,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     identity: Option<[u64; 4]>,
+    #[serde(default)]
+    legacy_identity: Option<bool>,
 }
 
 /// Return the original occurrences retained by an editor. Compare text exactly:
@@ -190,13 +193,14 @@ impl RenameLogger {
             session.record(old, new)
         } else {
             // Legacy callers also import path-only records whose entries no longer exist.
-            session.record_paths(old, new)
+            session.record_legacy_paths(old, new)
         }
     }
 
     pub fn record_error(&self, message: &str) -> io::Result<()> {
-        self.begin_checked_session(false)?
-            .record_error(message.trim_end_matches('\n'))
+        let _operation = self.lock_operation()?;
+        let mut error = open_log(&self.error_path, true)?;
+        write_line(&mut error, &format!("{}\n", message.trim_end_matches('\n')))
     }
 
     pub fn read_last(&self) -> Vec<(PathBuf, PathBuf)> {
@@ -246,7 +250,7 @@ impl RenameLogger {
             let history = parse_pairs_checked(history_bytes.as_deref().unwrap_or_default())?;
             if !history.is_empty() {
                 entry_refs.extend((0..history.len() as u64).map(SnapshotEntryRef::Legacy));
-                identities.extend(self.read_identities(&history).0);
+                identities.extend(self.read_identities(&history)?.0);
                 entries.extend(history);
                 legacy_source = Some(LegacySource::History);
             }
@@ -261,7 +265,7 @@ impl RenameLogger {
                     let last = parse_pairs_checked(last_bytes.as_deref().unwrap_or_default())?;
                     if !last.is_empty() {
                         entry_refs.extend((0..last.len() as u64).map(SnapshotEntryRef::Legacy));
-                        identities.extend(self.read_identities(&last).0);
+                        identities.extend(self.read_identities(&last)?.0);
                         entries.extend(last);
                         legacy_source = Some(LegacySource::Last);
                     } else if !all_history && let Some(session) = undo.sessions.last() {
@@ -340,6 +344,7 @@ impl RenameLogger {
                     old,
                     new,
                     identity: identity.map(Identity::components),
+                    legacy_identity: Some(identity.is_none()),
                 })
                 .collect(),
         });
@@ -362,7 +367,7 @@ impl RenameLogger {
         };
         let suffix_start = history.len().checked_sub(pairs.len());
         if let Some(start) = suffix_start.filter(|&start| history[start..] == pairs) {
-            let identities = self.read_identities(&history).0;
+            let identities = self.read_identities(&history)?.0;
             Self::push_session(
                 state,
                 history[..start].to_vec(),
@@ -374,14 +379,14 @@ impl RenameLogger {
                 identities[start..].to_vec(),
             ))
         } else {
-            let identities = self.read_identities(&pairs).0;
+            let identities = self.read_identities(&pairs)?.0;
             Ok(Self::push_session(state, pairs, identities))
         }
     }
 
     fn archive_history(&self, state: &mut UndoState) -> io::Result<Option<u64>> {
         let pairs = read_pairs_checked(&self.history_path)?;
-        let identities = self.read_identities(&pairs).0;
+        let identities = self.read_identities(&pairs)?.0;
         Ok(Self::push_session(state, pairs, identities))
     }
 
@@ -444,32 +449,45 @@ impl RenameLogger {
     pub(crate) fn read_identities(
         &self,
         pairs: &[(PathBuf, PathBuf)],
-    ) -> (Vec<Option<Identity>>, Vec<String>) {
-        let contents = match fs::read_to_string(&self.identity_path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return (
-                    vec![None; pairs.len()],
-                    if pairs.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec!["日志没有身份侧车，按路径兼容恢复".to_owned()]
-                    },
-                );
-            }
-            Err(error) => {
-                return (
-                    vec![None; pairs.len()],
-                    vec![format!("身份侧车无法读取，按路径兼容恢复: {error}")],
-                );
-            }
+    ) -> io::Result<(Vec<Option<Identity>>, Vec<String>)> {
+        self.parse_identities(pairs).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("身份校验失败，恢复已中止，文件移动数 0: {error}"),
+            )
+        })
+    }
+
+    fn parse_identities(
+        &self,
+        pairs: &[(PathBuf, PathBuf)],
+    ) -> io::Result<(Vec<Option<Identity>>, Vec<String>)> {
+        let sidecar_exists = match fs::symlink_metadata(&self.identity_path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
         };
-        let mut records = Vec::<(PathBuf, PathBuf, Identity)>::new();
+        if !sidecar_exists {
+            return Ok((
+                vec![None; pairs.len()],
+                if pairs.is_empty() {
+                    Vec::new()
+                } else {
+                    vec!["日志没有身份侧车，按路径兼容恢复".to_owned()]
+                },
+            ));
+        }
+        let contents = fs::read_to_string(&self.identity_path)
+            .map_err(|error| io::Error::new(error.kind(), format!("身份侧车无法读取: {error}")))?;
+        let mut records = Vec::<(PathBuf, PathBuf, Option<Identity>)>::new();
         for line in contents.lines().filter(|line| !line.is_empty()) {
-            let parsed: io::Result<Option<(PathBuf, PathBuf, Identity)>> = (|| {
+            let parsed: io::Result<(PathBuf, PathBuf, Option<Identity>)> = (|| {
                 let value: serde_json::Value = serde_json::from_str(line)?;
                 if value["version"].as_u64() != Some(1) {
-                    return Ok(None);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "身份记录版本无法解释",
+                    ));
                 }
                 let old = PathBuf::from(value["old"].as_str().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "身份记录缺少 old")
@@ -477,40 +495,53 @@ impl RenameLogger {
                 let new = PathBuf::from(value["new"].as_str().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "身份记录缺少 new")
                 })?);
-                let values: Vec<u64> = serde_json::from_value(value["identity"].clone())?;
-                let identity = Identity::from_components(&values).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "身份记录格式无效")
-                })?;
-                Ok(Some((old, new, identity)))
+                let identity = if value["legacy"].as_bool() == Some(true)
+                    && value.get("identity") == Some(&serde_json::Value::Null)
+                {
+                    None
+                } else {
+                    let values: Vec<u64> = serde_json::from_value(value["identity"].clone())?;
+                    Some(Identity::from_components(&values).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "身份记录格式无效")
+                    })?)
+                };
+                Ok((old, new, identity))
             })();
             match parsed {
-                Ok(Some(record)) => records.push(record),
-                Ok(None) => {}
+                Ok(record) => records.push(record),
                 Err(error) => {
-                    return (
-                        vec![None; pairs.len()],
-                        vec![format!("身份侧车格式损坏，按路径兼容恢复: {error}")],
-                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("身份侧车格式损坏: {error}"),
+                    ));
                 }
             }
         }
         let mut found = vec![None; pairs.len()];
+        let mut matched = vec![false; pairs.len()];
         let mut cursor = records.len();
         for index in (0..pairs.len()).rev() {
             if let Some(position) = records[..cursor]
                 .iter()
                 .rposition(|(old, new, _)| (&pairs[index].0, &pairs[index].1) == (old, new))
             {
-                found[index] = Some(records[position].2);
+                found[index] = records[position].2;
+                matched[index] = true;
                 cursor = position;
             }
         }
+        if matched.contains(&false) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "身份侧车缺少对应记录",
+            ));
+        }
         let warnings = if found.iter().any(Option::is_none) {
-            vec!["部分日志记录没有身份数据，缺失项按路径兼容恢复".to_owned()]
+            vec!["旧日志兼容方式：缺少身份数据的记录按路径恢复".to_owned()]
         } else {
             Vec::new()
         };
-        (found, warnings)
+        Ok((found, warnings))
     }
 
     pub(crate) fn begin_checked_session(&self, reset: bool) -> io::Result<CheckedSession> {
@@ -538,11 +569,43 @@ impl RenameLogger {
         lock_log(&last)?;
         let error = Some(open_log(&self.error_path, true)?);
         let mut history = open_log(&self.history_path, true)?;
-        let identity = open_log(&self.identity_path, true)?;
+        // Validate the sidecar before resetting logs. When creating one, mark
+        // existing path-only records explicitly before archiving or appending.
+        let identity_exists = match fs::symlink_metadata(&self.identity_path) {
+            Ok(_) => {
+                drop(open_log(&self.identity_path, true)?);
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        let (legacy_history, legacy_last) = if identity_exists {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                read_pairs_checked(&self.history_path)?,
+                read_pairs_checked(&self.last_path)?,
+            )
+        };
         if history.metadata()?.len() > ROTATE_BYTES {
             drop(history);
             self.rotate()?;
             history = open_log(&self.history_path, true)?;
+        }
+        let mut identity = open_log(&self.identity_path, true)?;
+        if !identity_exists {
+            let suffix = legacy_history
+                .len()
+                .checked_sub(legacy_last.len())
+                .filter(|&start| legacy_history[start..] == legacy_last);
+            for (old, new) in &legacy_history {
+                write_legacy_identity(&mut identity, old, new)?;
+            }
+            if suffix.is_none() {
+                for (old, new) in &legacy_last {
+                    write_legacy_identity(&mut identity, old, new)?;
+                }
+            }
         }
         if reset {
             self.prepare_new_session()?;
@@ -671,6 +734,18 @@ impl CheckedSession {
         }
     }
 
+    fn record_legacy_paths(&mut self, old: &Path, new: &Path) -> io::Result<()> {
+        record_line(old, new)?;
+        write_legacy_identity(
+            self.identity
+                .as_mut()
+                .expect("forward identity log is open"),
+            old,
+            new,
+        )?;
+        self.record_paths(old, new)
+    }
+
     pub(crate) fn is_restore(&self) -> bool {
         self.restore.is_some()
     }
@@ -711,12 +786,23 @@ impl CheckedSession {
     }
 }
 
+fn write_legacy_identity(file: &mut File, old: &Path, new: &Path) -> io::Result<()> {
+    let record = serde_json::json!({
+        "version": 1, "old": old, "new": new, "identity": null, "legacy": true,
+    });
+    write_line(file, &format!("{record}\n"))
+}
+
 fn parse_undo_state(bytes: Option<&[u8]>) -> io::Result<UndoState> {
-    let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty()) else {
+    let Some(bytes) = bytes else {
         return Ok(UndoState::default());
     };
-    let state: UndoState = serde_json::from_slice(bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let state: UndoState = serde_json::from_slice(bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("撤销身份数据校验失败，恢复已中止，文件移动数 0: {error}"),
+        )
+    })?;
     if state.version != UNDO_VERSION
         || state.next_session_id == 0
         || state
@@ -726,7 +812,23 @@ fn parse_undo_state(bytes: Option<&[u8]>) -> io::Result<UndoState> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "撤销状态版本或会话编号无效",
+            "撤销身份数据校验失败，恢复已中止，文件移动数 0: 撤销状态版本或会话编号无效",
+        ));
+    }
+    if state
+        .sessions
+        .iter()
+        .flat_map(|session| &session.entries)
+        .any(|entry| {
+            entry
+                .identity
+                .is_some_and(|values| Identity::from_components(&values).is_none())
+                || (entry.identity.is_none() && entry.legacy_identity == Some(false))
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "撤销身份数据校验失败，恢复已中止，文件移动数 0: 身份记录格式无效",
         ));
     }
     Ok(state)
@@ -803,8 +905,8 @@ fn read_pairs(path: &Path) -> Vec<(PathBuf, PathBuf)> {
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::read(path).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -856,7 +958,7 @@ mod tests {
         let logger = RenameLogger::new(dir.path().join("logs"));
         let mut session = logger.begin_checked_session(true).unwrap();
         session.record(&source, &target).unwrap();
-        let (identities, warnings) = logger.read_identities(&logger.read_last());
+        let (identities, warnings) = logger.read_identities(&logger.read_last()).unwrap();
         assert!(warnings.is_empty());
         assert!(identities[0].is_some());
         let record: serde_json::Value =
@@ -900,14 +1002,15 @@ mod tests {
     }
 
     #[test]
-    fn corrupted_identity_sidecar_is_an_explicit_path_fallback_warning() {
+    fn corrupted_identity_sidecar_aborts_validation() {
         let dir = tempfile::tempdir().unwrap();
         let logger = RenameLogger::new(dir.path());
         let pair = (PathBuf::from("old"), PathBuf::from("new"));
         fs::write(&logger.identity_path, "{broken json}\n").unwrap();
-        let (identities, warnings) = logger.read_identities(std::slice::from_ref(&pair));
-        assert_eq!(identities, [None]);
-        assert!(warnings[0].contains("格式损坏"));
+        let error = logger
+            .read_identities(std::slice::from_ref(&pair))
+            .unwrap_err();
+        assert!(error.to_string().contains("格式损坏"));
     }
 
     #[test]
@@ -924,7 +1027,7 @@ mod tests {
         fs::remove_file(&new).unwrap();
         fs::rename(&replacement, &new).unwrap();
         session.record(&old, &new).unwrap();
-        let (identities, warnings) = logger.read_identities(&logger.read_last());
+        let (identities, warnings) = logger.read_identities(&logger.read_last()).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(identities.len(), 2);
         assert_ne!(identities[0], identities[1]);
@@ -1018,7 +1121,7 @@ mod tests {
         fs::write(&logger.history_path, vec![b'x'; ROTATE_BYTES as usize + 1]).unwrap();
         let session = logger.begin_checked_session(false).unwrap();
         drop(session);
-        let (identities, warnings) = logger.read_identities(&logger.read_last());
+        let (identities, warnings) = logger.read_identities(&logger.read_last()).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(identities, [entry_identity(&b).unwrap()]);
         assert!(logger.log_dir.join("history.1.log").exists());

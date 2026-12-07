@@ -758,7 +758,12 @@ impl Renamer {
                 log.record(old, new)
             };
             if let Err(error) = recorded {
-                result.log_errors.push(format!(
+                let errors = if log.is_restore() {
+                    &mut result.state_errors
+                } else {
+                    &mut result.log_errors
+                };
+                errors.push(format!(
                     "项目已移动至 \"{}\"，写入恢复日志失败: {error}",
                     new.display()
                 ));
@@ -866,7 +871,11 @@ pub fn restore_snapshot(
         result.skipped.extend(current.skipped);
         result.failed.extend(current.failed);
         result.log_errors.extend(current.log_errors);
-        if !result.failed.is_empty() || !result.log_errors.is_empty() {
+        result.state_errors.extend(current.state_errors);
+        if !result.failed.is_empty()
+            || !result.log_errors.is_empty()
+            || !result.state_errors.is_empty()
+        {
             break;
         }
     }
@@ -1768,6 +1777,75 @@ mod tests {
             assert!(!result.log_errors.is_empty());
             assert!(!source.exists());
             assert_eq!(fs::read_to_string(target).unwrap(), "payload");
+        }
+    }
+
+    #[test]
+    fn restore_state_failure_after_real_moves_preserves_success_and_other_failures() {
+        for (count, fail_after, missing) in [(1, 1, false), (3, 2, false), (2, 1, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let logger = RenameLogger::new(root.path().join("log"));
+            let forward: Vec<_> = (0..count + usize::from(missing))
+                .map(|index| {
+                    let old = root.path().join(format!("old-{index}"));
+                    let new = root.path().join(format!("new-{index}"));
+                    fs::write(&old, format!("payload-{index}")).unwrap();
+                    pair(&old, &new)
+                })
+                .collect();
+            Renamer::run_checked(&forward, Some(logger.clone())).unwrap();
+            let snapshot = logger.snapshot(false).unwrap();
+            let operation = logger.lock_operation().unwrap();
+            let imported = snapshot.import_legacy_for_restore(&logger).unwrap();
+            let refs = snapshot.entry_refs(imported).unwrap();
+            let expected = snapshot.identities();
+            let mut checked = logger.begin_restore_locked_session(operation).unwrap();
+            if missing {
+                fs::remove_file(&forward[count].requested_new).unwrap();
+            }
+            let reverse: Vec<_> = forward
+                .iter()
+                .map(|entry| pair(&entry.requested_new, &entry.old))
+                .collect();
+            let saved_state = root.path().join("saved-undo.json");
+            let mut moved = 0;
+            let renamer = Renamer {
+                restore_identities: Some(expected),
+                restore_entry_refs: Some(refs),
+                ..Renamer::new(None)
+            };
+            let result = renamer.run_pairs(
+                &reverse,
+                |old, new| {
+                    rename_ensure_parent(old, new)?;
+                    moved += 1;
+                    if moved == fail_after {
+                        fs::rename(&logger.undo_path, &saved_state).unwrap();
+                        fs::create_dir(&logger.undo_path).unwrap();
+                    }
+                    Ok(())
+                },
+                Some(&mut checked),
+            );
+            assert_eq!(result.success.len(), count);
+            assert_eq!(result.failed.len(), usize::from(missing));
+            assert_eq!(result.state_errors.len(), count - fail_after + 1);
+            assert!(result.log_errors.is_empty());
+            for entry in &forward[..count] {
+                assert!(
+                    result
+                        .success
+                        .contains(&(entry.requested_new.clone(), entry.old.clone()))
+                );
+                assert!(entry.old.is_file() && !entry.requested_new.exists());
+            }
+            let state: serde_json::Value =
+                serde_json::from_slice(&fs::read(&saved_state).unwrap()).unwrap();
+            assert_eq!(
+                state["sessions"][0]["entries"].as_array().unwrap().len(),
+                forward.len() - fail_after + 1
+            );
+            assert!(logger.undo_path.is_dir());
         }
     }
 

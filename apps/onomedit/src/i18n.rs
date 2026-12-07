@@ -123,6 +123,7 @@ impl Language {
             "关闭" => "Close",
             "重命名完成" => "Rename complete",
             "恢复完成" => "Restore complete",
+            "操作详情" => "Operation details",
             "等待超时必须是数字" => "Wait timeout must be a number",
             "展开层级必须是整数" => "Expansion depth must be an integer",
             _ => source,

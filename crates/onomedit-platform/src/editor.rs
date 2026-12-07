@@ -108,12 +108,13 @@ pub fn launch_and_wait(
     let args = split_command(editor_command)?;
     let executable =
         resolve_command(&args[0]).ok_or_else(|| EditorError::NotFound(args[0].clone()))?;
+    let started = Instant::now();
+    let deadline = started + timeout;
     let mut process =
         spawn(&executable, &args[1..], edit_path).map_err(|source| EditorError::Launch {
             command: editor_command.into(),
             source,
         })?;
-    let started = Instant::now();
     if multi_tab || uses_save_polling(&executable) {
         if multi_tab {
             on_status("编辑器已启动（多标签模式），等待文件保存…");
@@ -123,40 +124,49 @@ pub fn launch_and_wait(
         poll_save(
             edit_path,
             original_signature,
-            timeout,
+            deadline,
             &mut process,
             &mut on_status,
         )?;
         return Ok(());
     }
     loop {
-        if let Some(status) = process.try_wait().map_err(|source| EditorError::Launch {
-            command: editor_command.into(),
-            source,
-        })? {
+        let observed = observe_before_deadline(deadline, Instant::now, || {
+            process.try_wait().map_err(|source| EditorError::Launch {
+                command: editor_command.into(),
+                source,
+            })
+        });
+        let status = match observed {
+            Err(EditorError::Timeout) => {
+                on_status("等待编辑器超时，操作已中止");
+                return Err(EditorError::Timeout);
+            }
+            other => other?,
+        };
+        if let Some(status) = status {
             if !status.success() {
                 return Err(EditorError::Exit(status));
             }
             if started.elapsed() < QUICK_EXIT && signature(edit_path)? == original_signature {
                 on_status("检测到启动器型编辑器，等待文件保存（超时后放弃）…");
-                poll_save(
+                return poll_save(
                     edit_path,
                     original_signature,
-                    timeout,
+                    deadline,
                     &mut process,
                     &mut on_status,
-                )?;
+                );
+            }
+            if Instant::now() >= deadline {
+                on_status("等待编辑器超时，操作已中止");
+                return Err(EditorError::Timeout);
             }
             return Ok(());
         }
-        if started.elapsed() > timeout {
-            on_status(&format!(
-                "等待编辑器超时（{:.0}s），已中止",
-                timeout.as_secs_f64()
-            ));
-            return Err(EditorError::Timeout);
-        }
-        thread::sleep(PROCESS_POLL_INTERVAL);
+        thread::sleep(
+            PROCESS_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
 }
 
@@ -172,24 +182,47 @@ fn uses_save_polling(executable: &Path) -> bool {
 fn poll_save(
     path: &Path,
     original: Signature,
-    timeout: Duration,
+    deadline: Instant,
     process: &mut Child,
     on_status: &mut impl FnMut(&str),
 ) -> Result<(), EditorError> {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        if let Some(status) = process.try_wait()? {
-            if !status.success() {
-                return Err(EditorError::Exit(status));
+    loop {
+        let observed = observe_before_deadline(deadline, Instant::now, || {
+            if let Some(status) = process.try_wait()? {
+                if !status.success() {
+                    return Err(EditorError::Exit(status));
+                }
             }
+            Ok(signature(path)? != original)
+        });
+        match observed {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(EditorError::Timeout) => {
+                on_status("等待保存超时，已中止");
+                return Err(EditorError::Timeout);
+            }
+            Err(error) => return Err(error),
         }
-        if signature(path)? != original {
-            return Ok(());
-        }
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }
-    on_status("等待保存超时，已中止");
-    Err(EditorError::Timeout)
+}
+
+// Observing a completion can itself cross the deadline (process query or file
+// hashing). Confirm eligibility after the observation as well as before it.
+fn observe_before_deadline<T>(
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    observe: impl FnOnce() -> Result<T, EditorError>,
+) -> Result<T, EditorError> {
+    if now() >= deadline {
+        return Err(EditorError::Timeout);
+    }
+    let result = observe();
+    if now() >= deadline {
+        return Err(EditorError::Timeout);
+    }
+    result
 }
 
 fn spawn(executable: &Path, arguments: &[String], edit_path: &Path) -> std::io::Result<Child> {
@@ -291,6 +324,40 @@ fn resolve_command(command: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_observations_at_or_after_deadline_always_timeout() {
+        use std::cell::Cell;
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        for observed_at in [deadline, deadline + Duration::from_nanos(1)] {
+            // Process completion and valid-save observations share this guard.
+            for completion in [false, true] {
+                let clock = Cell::new(started);
+                let result = observe_before_deadline(
+                    deadline,
+                    || clock.get(),
+                    || {
+                        clock.set(observed_at);
+                        Ok(completion)
+                    },
+                );
+                assert!(matches!(result, Err(EditorError::Timeout)));
+            }
+        }
+        assert!(observe_before_deadline(deadline, || started, || Ok(true)).unwrap());
+        let called = Cell::new(false);
+        let result = observe_before_deadline(
+            deadline,
+            || deadline,
+            || {
+                called.set(true);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(EditorError::Timeout)));
+        assert!(!called.get());
+    }
 
     #[test]
     fn splits_plain_and_quoted_commands() {

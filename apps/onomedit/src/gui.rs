@@ -19,6 +19,10 @@ use onomedit_platform::{clipboard, editor};
 
 const WINDOW_TITLE: &str = "Onomedit - 批量重命名";
 
+#[cfg(all(test, windows))]
+#[path = "../tests/support/restore_failure.rs"]
+mod restore_failure;
+
 pub fn run() -> eframe::Result<()> {
     let config = config::try_load().map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
     let language = Language::from_code(&config.language);
@@ -460,12 +464,16 @@ impl OnomeditApp {
 
     fn restore_last(&mut self) {
         let logger = RenameLogger::new(config::log_dir());
+        self.restore_last_from(&logger);
+    }
+
+    fn restore_last_from(&mut self, logger: &RenameLogger) {
         match logger.snapshot(false) {
             Ok(snapshot) if snapshot.entries().is_empty() => {
                 self.status = self.language().text("没有可恢复的记录").to_owned();
             }
             Ok(snapshot) => self.view = View::RestoreConfirm(snapshot),
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.show_failure(error.to_string()),
         }
     }
 
@@ -526,12 +534,19 @@ impl OnomeditApp {
                 }
                 WorkerEvent::Completed { result, operation } => {
                     self.busy = false;
+                    self.close_at = None;
                     self.status = format_result(self.language(), operation, &result);
                     if !result.log_errors.is_empty()
+                        || !result.state_errors.is_empty()
                         || !result.failed.is_empty()
                         || !result.identity_warnings.is_empty()
                     {
                         let mut details = vec![self.status.clone()];
+                        if !result.log_errors.is_empty() || !result.state_errors.is_empty() {
+                            details.extend(result.success.iter().map(|(old, new)| {
+                                format!("{} -> {}", old.display(), new.display())
+                            }));
+                        }
                         details.extend(result.failed.iter().map(|(old, new, reason)| {
                             format!("{} -> {}: {reason}", old.display(), new.display())
                         }));
@@ -543,23 +558,27 @@ impl OnomeditApp {
                         && self.config.exit_after
                         && result.failed.is_empty()
                         && result.log_errors.is_empty()
+                        && result.state_errors.is_empty()
                         && result.identity_warnings.is_empty()
                     {
                         self.close_at = Some(Instant::now() + Duration::from_millis(600));
                     }
                 }
                 WorkerEvent::Failed(error) => {
-                    self.busy = false;
-                    if error.starts_with("检测到目标重名") {
-                        self.alert = Some(error.clone());
-                    }
-                    self.status = match self.language() {
-                        Language::ZhCn => format!("出错: {error}"),
-                        Language::EnUs => format!("Error: {error}"),
-                    };
+                    self.show_failure(error);
                 }
             }
         }
+    }
+
+    fn show_failure(&mut self, error: String) {
+        self.busy = false;
+        self.close_at = None;
+        self.alert = Some(error.clone());
+        self.status = match self.language() {
+            Language::ZhCn => format!("操作已中止: {error}"),
+            Language::EnUs => format!("Operation aborted: {error}"),
+        };
     }
 
     fn show_main(&mut self, context: &egui::Context, ui: &mut egui::Ui) {
@@ -1075,7 +1094,7 @@ impl eframe::App for OnomeditApp {
             let mut open = true;
             let mut dismiss = false;
             let language = self.language();
-            egui::Window::new(language.text("目标重名，已中止"))
+            egui::Window::new(language.text("操作详情"))
                 .collapsible(false)
                 .resizable(true)
                 .open(&mut open)
@@ -1099,9 +1118,14 @@ fn send_event(sender: &Sender<WorkerEvent>, context: &egui::Context, event: Work
 }
 
 fn format_result(language: Language, operation: Operation, result: &RenameResult) -> String {
-    let label = match operation {
-        Operation::Rename => language.text("重命名完成"),
-        Operation::Restore => language.text("恢复完成"),
+    let incomplete_restore = operation == Operation::Restore && !result.state_errors.is_empty();
+    let label = match (operation, incomplete_restore, language) {
+        (Operation::Restore, true, Language::ZhCn) => "恢复部分完成（撤销状态更新失败）",
+        (Operation::Restore, true, Language::EnUs) => {
+            "Restore partially completed (undo state update failed)"
+        }
+        (Operation::Rename, _, _) => language.text("重命名完成"),
+        (Operation::Restore, false, _) => language.text("恢复完成"),
     };
     let mut summary = match language {
         Language::ZhCn => format!(
@@ -1130,6 +1154,19 @@ fn format_result(language: Language, operation: Operation, result: &RenameResult
         summary.push_str(&match language {
             Language::ZhCn => format!("；提示: {}", result.identity_warnings.join("; ")),
             Language::EnUs => format!("; warning: {}", result.identity_warnings.join("; ")),
+        });
+    }
+    if !result.state_errors.is_empty() {
+        let details = result.state_errors.join("; ");
+        summary.push_str(&match language {
+            Language::ZhCn => format!("；撤销状态持久化失败: {details}"),
+            Language::EnUs => format!("; failed to persist undo state: {details}"),
+        });
+    }
+    if incomplete_restore {
+        summary.push_str(match language {
+            Language::ZhCn => "；再次恢复前请核对文件当前位置和撤销状态，日志中可能仍保留已完成记录。核对后由用户发起重试。",
+            Language::EnUs => "; Before retrying, check current file locations and undo state; the log may still contain completed entries. Retry manually after checking.",
         });
     }
     summary
@@ -1194,6 +1231,199 @@ fn install_system_font(context: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app() -> OnomeditApp {
+        let (sender, receiver) = mpsc::channel();
+        OnomeditApp {
+            config: Config {
+                exit_after: true,
+                ..Config::default()
+            },
+            raw_paths: Vec::new(),
+            shown_paths: Vec::new(),
+            path_type: PathType::Stem,
+            expand_subdirs: false,
+            depth: 0,
+            status: String::new(),
+            busy: true,
+            view: View::Main,
+            sender,
+            receiver,
+            close_at: None,
+            alert: None,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restore_persistence_failure_keeps_window_and_all_move_details() {
+        for (count, failed) in [(1, false), (3, false), (2, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let logger = RenameLogger::new(root.path().join("log"));
+            let _lock = restore_failure::prepare(root.path(), &logger, count, failed);
+            let before = fs::read(&logger.undo_path).unwrap();
+            let result = onomedit_core::pipeline::restore(&logger, false, None).unwrap();
+            assert_eq!(result.success.len(), count);
+            assert_eq!(result.failed.len(), usize::from(failed));
+            assert_eq!(result.state_errors.len(), count);
+            assert!(result.log_errors.is_empty());
+            assert_eq!(fs::read(&logger.undo_path).unwrap(), before);
+            let mut app = test_app();
+            app.sender
+                .send(WorkerEvent::Completed {
+                    result,
+                    operation: Operation::Restore,
+                })
+                .unwrap();
+            app.receive_events();
+            assert!(app.status.contains("部分完成"), "{}", app.status);
+            assert!(app.close_at.is_none() && !app.busy);
+            let details = app.alert.unwrap();
+            assert!(
+                details.contains("核对") && details.contains("撤销状态"),
+                "{details}"
+            );
+            for index in 0..count {
+                let old = root.path().join(format!("old-{index}"));
+                let new = root.path().join(format!("new-{index}"));
+                assert_eq!(
+                    fs::read(&old).unwrap(),
+                    format!("payload-{index}").as_bytes()
+                );
+                assert!(!new.exists());
+                assert!(
+                    details.contains(old.to_str().unwrap())
+                        && details.contains(new.to_str().unwrap()),
+                    "{details}"
+                );
+            }
+            if failed {
+                assert!(details.contains("身份已变化"), "{details}");
+            }
+        }
+    }
+
+    #[test]
+    fn aborted_worker_operations_retain_error_details_and_keep_window_open() {
+        for error in [
+            "身份校验失败，恢复已中止，文件移动数 0: JSON",
+            "Editor wait timed out; operation cancelled",
+        ] {
+            let mut app = test_app();
+            app.close_at = Some(Instant::now());
+            app.sender.send(WorkerEvent::Failed(error.into())).unwrap();
+            app.receive_events();
+            assert!(!app.busy && app.close_at.is_none());
+            assert_eq!(app.alert.as_deref(), Some(error));
+            assert!(app.status.contains(error));
+        }
+    }
+
+    #[test]
+    fn editor_timeout_preserves_gui_sources_and_cleans_the_edit_file() {
+        let root = tempfile::tempdir().unwrap();
+        let editor = root
+            .path()
+            .join(format!("fake-editor{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            std::process::Command::new("rustc")
+                .args(["--edition=2024", "-o"])
+                .arg(&editor)
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../crates/onomedit-platform/tests/support/fake_editor.rs"
+                ))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let old = root.path().join("old.txt");
+        let edit_dir = root.path().join("edits");
+        fs::create_dir(&edit_dir).unwrap();
+        fs::write(&old, "payload").unwrap();
+        for multi_tab in [false, true] {
+            let pipeline = RenamePipeline::new(Config {
+                temp_dir: edit_dir.to_str().unwrap().into(),
+                expand_subdirs: false,
+                ..Config::default()
+            });
+            let error = (|| -> Result<(), String> {
+                let session = pipeline.prepare(&[old.to_str().unwrap().into()]).unwrap();
+                editor::launch_and_wait(
+                    &format!("\"{}\" sleep 1", editor.display()),
+                    session.edit_path(),
+                    session.signature().unwrap(),
+                    multi_tab,
+                    Duration::from_millis(50),
+                    |_| {},
+                )
+                .map_err(|error| error.to_string())?;
+                let _ = pipeline.complete(session, false, None).unwrap();
+                Ok(())
+            })()
+            .unwrap_err();
+            let mut app = test_app();
+            app.sender.send(WorkerEvent::Failed(error)).unwrap();
+            app.receive_events();
+            assert!(app.status.contains("中止") && app.status.contains("timed out"));
+            assert!(app.alert.as_ref().unwrap().contains("timed out"));
+            assert!(app.close_at.is_none() && !app.busy);
+            assert_eq!(fs::read(&old).unwrap(), b"payload");
+            assert_eq!(fs::read_dir(&edit_dir).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn restore_identity_failure_is_visible_before_confirmation_and_allows_repair() {
+        for read_failure in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let logger = RenameLogger::new(root.path().join("log"));
+            let old = root.path().join("old");
+            let new = root.path().join("new");
+            fs::write(&old, "payload").unwrap();
+            Renamer::run_checked(&[RenamePair::new(&old, &new)], Some(logger.clone())).unwrap();
+            let valid = fs::read(&logger.identity_path).unwrap();
+            let state = fs::read(&logger.undo_path).unwrap();
+            if read_failure {
+                fs::remove_file(&logger.identity_path).unwrap();
+                fs::create_dir(&logger.identity_path).unwrap();
+            } else {
+                fs::write(&logger.identity_path, "{truncated").unwrap();
+            }
+            let mut app = test_app();
+            app.restore_last_from(&logger);
+            assert!(matches!(app.view, View::Main));
+            assert!(
+                app.status.contains("中止") && app.status.contains("移动数 0"),
+                "{}",
+                app.status
+            );
+            assert!(app.alert.as_ref().unwrap().contains("身份校验失败"));
+            assert!(app.close_at.is_none());
+            assert!(!old.exists());
+            assert_eq!(fs::read(&new).unwrap(), b"payload");
+            assert_eq!(fs::read(&logger.undo_path).unwrap(), state);
+            if read_failure {
+                fs::remove_dir(&logger.identity_path).unwrap();
+            }
+            fs::write(&logger.identity_path, valid).unwrap();
+            app.restore_last_from(&logger);
+            let View::RestoreConfirm(snapshot) = &app.view else {
+                panic!("repair should allow confirmation")
+            };
+            let result = restore_snapshot(&logger, snapshot, None).unwrap();
+            assert_eq!(result.success, [(new, old.clone())]);
+            app.sender
+                .send(WorkerEvent::Completed {
+                    result,
+                    operation: Operation::Restore,
+                })
+                .unwrap();
+            app.receive_events();
+            assert!(app.status.starts_with("恢复完成"));
+            assert_eq!(fs::read(&old).unwrap(), b"payload");
+        }
+    }
 
     fn pair(old: &str, new: &str) -> RenamePair {
         RenamePair::new(old, new)

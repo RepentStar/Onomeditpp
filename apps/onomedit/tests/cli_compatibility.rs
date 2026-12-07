@@ -5,6 +5,77 @@ use std::process::{Command, Output, Stdio};
 
 use serde::Deserialize;
 
+#[cfg(windows)]
+#[path = "support/restore_failure.rs"]
+mod restore_failure;
+
+#[cfg(windows)]
+#[test]
+fn restore_state_write_failure_reports_partial_completion_and_actual_moves() {
+    let tools = tempfile::tempdir().unwrap();
+    let editor = tools.path().join("partial-editor.exe");
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&editor)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/partial_editor.rs"
+            ))
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [
+        vec!["restore", "--yes"],
+        vec!["restore", "--all", "--yes"],
+        vec!["restore", "--partial"],
+    ] {
+        for (count, failed) in [(1, false), (3, false), (2, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let config_dir = root.path().join("Onomedit");
+            let logger = onomedit_core::journal::RenameLogger::new(config_dir.join("log"));
+            let _lock = restore_failure::prepare(root.path(), &logger, count, failed);
+            fs::write(config_dir.join("config.json"), serde_json::to_vec(&serde_json::json!({
+                "language": "en-US", "editor": format!("\"{}\" keep", editor.display()), "multi_tab": false,
+            })).unwrap()).unwrap();
+            let before = fs::read(&logger.undo_path).unwrap();
+            let output = run(&args, root.path(), None);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains("Restore partially completed"), "{stdout}");
+            assert!(stdout.contains(&format!("{count} succeeded")), "{stdout}");
+            assert!(
+                stderr.contains("undo state") && stderr.contains("Before retrying"),
+                "{stderr}"
+            );
+            for index in 0..count {
+                let old = root.path().join(format!("old-{index}"));
+                let new = root.path().join(format!("new-{index}"));
+                assert_eq!(
+                    fs::read(&old).unwrap(),
+                    format!("payload-{index}").as_bytes()
+                );
+                assert!(!new.exists());
+                assert!(
+                    stdout.contains(old.to_str().unwrap())
+                        && stdout.contains(new.to_str().unwrap()),
+                    "{stdout}"
+                );
+            }
+            if failed {
+                assert!(stderr.contains("Failed:"), "{stderr}");
+                assert_eq!(
+                    fs::read(root.path().join(format!("new-{count}"))).unwrap(),
+                    b"replacement"
+                );
+            }
+            assert_eq!(fs::read(&logger.undo_path).unwrap(), before);
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct Fixture {
     cases: Vec<Case>,
@@ -1169,6 +1240,94 @@ fn editor_failure_and_timeout_preserve_sources_and_cleanup_edit_files() {
         assert!(!root.path().join("rule.txt").exists());
         assert!(!root.path().join("changed.txt").exists());
         assert_eq!(fs::read_dir(&edit_dir).unwrap().count(), 0);
+    }
+
+    let logger = onomedit_core::journal::RenameLogger::new(cfg.join("log"));
+    let renamed = root.path().join("b.txt");
+    onomedit_core::pipeline::Renamer::run_checked(
+        &[onomedit_core::pipeline::RenamePair::new(&source, &renamed)],
+        Some(logger.clone()),
+    )
+    .unwrap();
+    let last = fs::read(&logger.last_path).unwrap();
+    let undo = fs::read(&logger.undo_path).unwrap();
+    for multi_tab in [false, true] {
+        fs::write(
+            cfg.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "editor": format!("\"{}\" sleep 1", editor.display()),
+                "editor_timeout": 0.1, "multi_tab": multi_tab, "temp_dir": edit_dir,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let output = run(&["restore", "--partial"], root.path(), None);
+        assert!(!output.status.success());
+        let messages = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(messages.contains("timed out"), "{messages}");
+        assert_eq!(fs::read(&renamed).unwrap(), b"payload");
+        assert!(!source.exists());
+        assert_eq!(fs::read(&logger.last_path).unwrap(), last);
+        assert_eq!(fs::read(&logger.undo_path).unwrap(), undo);
+        assert_eq!(fs::read_dir(&edit_dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn identity_validation_failure_aborts_cli_restore_in_every_mode() {
+    for flags in [vec!["--yes"], vec!["--all", "--yes"], vec!["--partial"]] {
+        for corruption in ["json", "read", "version"] {
+            let root = tempfile::tempdir().unwrap();
+            let cfg = if cfg!(target_os = "macos") {
+                root.path().join("Library/Application Support/Onomedit")
+            } else {
+                root.path().join("Onomedit")
+            };
+            let logger = onomedit_core::journal::RenameLogger::new(cfg.join("log"));
+            let old = root.path().join("old");
+            let new = root.path().join("new");
+            let saved = root.path().join("saved");
+            fs::write(&old, "original").unwrap();
+            onomedit_core::pipeline::Renamer::run_checked(
+                &[onomedit_core::pipeline::RenamePair::new(&old, &new)],
+                Some(logger.clone()),
+            )
+            .unwrap();
+            fs::rename(&new, &saved).unwrap();
+            fs::write(&new, "replacement").unwrap();
+            let before = fs::read(&logger.undo_path).unwrap();
+            match corruption {
+                "read" => {
+                    fs::remove_file(&logger.identity_path).unwrap();
+                    fs::create_dir(&logger.identity_path).unwrap();
+                }
+                "version" => fs::write(&logger.identity_path, "{\"version\":99}\n").unwrap(),
+                _ => fs::write(&logger.identity_path, "{truncated").unwrap(),
+            }
+            let mut args = vec!["restore"];
+            args.extend(flags.iter().copied());
+            let output = run(&args, root.path(), None);
+            assert!(!output.status.success());
+            let messages = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                messages.contains("身份校验失败")
+                    && messages.contains("中止")
+                    && messages.contains("移动数 0"),
+                "{messages}"
+            );
+            assert!(!old.exists());
+            assert_eq!(fs::read(&new).unwrap(), b"replacement");
+            assert_eq!(fs::read(saved).unwrap(), b"original");
+            assert_eq!(fs::read(&logger.undo_path).unwrap(), before);
+        }
     }
 }
 

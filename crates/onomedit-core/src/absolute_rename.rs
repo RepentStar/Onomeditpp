@@ -350,7 +350,7 @@ impl Runner {
                     );
                     if let Err(error) = recorded {
                         result
-                            .log_errors
+                            .state_errors
                             .push(format!("无变化项目的撤销状态更新失败: {error}"));
                     }
                 }
@@ -381,7 +381,12 @@ impl Runner {
                         }
                     });
                     if let Err(error) = recorded {
-                        result.log_errors.push(format!(
+                        let errors = if log.as_ref().is_some_and(|log| log.is_restore()) {
+                            &mut result.state_errors
+                        } else {
+                            &mut result.log_errors
+                        };
+                        errors.push(format!(
                             "项目已移动至 \"{}\"，写入恢复日志失败: {error}",
                             actual.display()
                         ));
