@@ -383,14 +383,7 @@ fn absolute_parent_aliases_preserve_entries_and_detect_dependencies() {
     assert_eq!(session.items.len(), 1);
     let unchanged = edit(&pipeline, &[&a], &[&alias.join("a")], false, &logger).unwrap();
     assert_eq!(unchanged.result.skipped, std::slice::from_ref(&a));
-    let conflict = edit(
-        &pipeline,
-        &[&real, &b],
-        &[&dir.path().join("moved"), &alias.join("c")],
-        true,
-        &logger,
-    )
-    .unwrap_err();
+    let conflict = edit(&pipeline, &[&real], &[&alias.join("child")], true, &logger).unwrap_err();
     assert!(conflict.to_string().contains("目录依赖"));
 
     let occupied = real.join("dangling");
