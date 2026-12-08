@@ -35,6 +35,9 @@ impl Language {
         if self == Self::ZhCn {
             return source;
         }
+        if let Some((_, translated)) = CLI_TRANSLATIONS.iter().find(|(key, _)| *key == source) {
+            return translated;
+        }
         match source {
             "Onomedit - 批量重命名" => "Onomedit - Batch Rename",
             "就绪（可拖入文件或文件夹）" => "Ready (drop files or folders here)",
@@ -131,6 +134,209 @@ impl Language {
     }
 }
 
+pub const CLI_TRANSLATIONS: &[(&str, &str)] = &[
+    (
+        "没有可处理的文件（路径不存在或剪贴板为空）",
+        "No files to process (paths do not exist or the clipboard is empty)",
+    ),
+    (
+        "应用排除规则后没有可处理的文件",
+        "No files remain after applying exclusion rules",
+    ),
+    (
+        "临时文件行数 {actual} 与文件数 {expected} 不一致，已中止（防止错位改名）",
+        "The edit file has {actual} lines for {expected} files; operation cancelled to prevent mismatched renames",
+    ),
+    (
+        "检测到目标重名，已中止（未执行任何重命名）:",
+        "Duplicate targets detected; operation cancelled before any rename:",
+    ),
+    ("  目标: {target}", "  Target: {target}"),
+    (
+        "需要布尔值（true/false/1/0）",
+        "expected a boolean (true/false/1/0)",
+    ),
+    (
+        "编辑器已启动（多标签模式），等待文件保存…",
+        "Editor started in multi-tab mode; waiting for the file to be saved…",
+    ),
+    (
+        "检测到单实例/标签式编辑器，等待文件保存…",
+        "Detected a single-instance/tabbed editor; waiting for the file to be saved…",
+    ),
+    (
+        "等待编辑器超时，操作已中止",
+        "Editor wait timed out; operation cancelled",
+    ),
+    (
+        "等待保存超时，已中止",
+        "Save wait timed out; operation cancelled",
+    ),
+    (
+        "检测到启动器型编辑器，等待文件保存（超时后放弃）…",
+        "Detected a launcher-style editor; waiting for the file to be saved (will give up on timeout)…",
+    ),
+    ("未知配置键 '{key}'", "Unknown configuration key '{key}'"),
+    ("未知规则种类: {kind}", "Unknown rule kind: {kind}"),
+    (
+        "未知插入位置: {position}",
+        "Unknown insertion position: {position}",
+    ),
+    (
+        "subdirs_depth 必须是大于或等于 0 的整数",
+        "subdirs_depth must be an integer >= 0",
+    ),
+    (
+        "editor_timeout 必须是大于 0 的有限数值",
+        "editor_timeout must be a finite number greater than 0",
+    ),
+    ("editor_timeout 超出范围", "editor_timeout is out of range"),
+    (
+        "第 {line} 行: {old} -> {new}: {reason}",
+        "Line {line}: {old} -> {new}: {reason}",
+    ),
+    (
+        "源目录项与编辑计划不匹配",
+        "Source entries do not match the edit plan",
+    ),
+    (
+        "路径与活动日志目录冲突",
+        "Path conflicts with the active log directory",
+    ),
+    ("检测到目标重名", "Duplicate target detected"),
+    (
+        "存在目录依赖，请拆成多次执行",
+        "Directory dependencies exist; split this into multiple operations",
+    ),
+    ("目标", "Target"),
+    (
+        "目标重名，已中止（未执行任何重命名）",
+        "Duplicate targets detected; operation cancelled before any rename",
+    ),
+    (
+        "检测到目标重名，已中止（未执行任何重命名）: {groups} 组目标、涉及 {files} 个文件",
+        "Duplicate targets detected; operation cancelled before any rename: {groups} target groups involving {files} files",
+    ),
+    (
+        "目标重名，已中止（未执行任何重命名）:",
+        "Duplicate targets detected; operation cancelled before any rename:",
+    ),
+    (
+        "临时文件行数 {actual} 与文件数 {expected} 不一致，已中止（防止错位改名）",
+        "The edit file has {actual} lines for {expected} files; operation cancelled to prevent mismatched renames",
+    ),
+    ("无法读取撤销状态", "Could not read undo state"),
+    (
+        "恢复记录与撤销状态不匹配",
+        "Restore entries do not match the undo state",
+    ),
+    (
+        "撤销状态缺少当前会话",
+        "Undo state is missing the current session",
+    ),
+    (
+        "撤销身份数据校验失败，恢复已中止，文件移动数 0",
+        "Undo identity validation failed; restore aborted; files moved: 0",
+    ),
+    (
+        "身份校验失败，恢复已中止，文件移动数 0",
+        "Identity validation failed; restore aborted; files moved: 0",
+    ),
+    (
+        "系统或文件系统不支持无覆盖重命名",
+        "The system or filesystem does not support renaming without replacement",
+    ),
+    (
+        "无效的 Windows 路径段 {name:?}",
+        "Invalid Windows path segment {name:?}",
+    ),
+    (
+        "无法将父目录转换为常规绝对路径",
+        "Could not convert the parent directory to a standard absolute path",
+    ),
+    (
+        "源目录项已变化或不存在: {path:?}",
+        "Source entry changed or does not exist: {path:?}",
+    ),
+    ("路径无法编码为 UTF-8", "Path cannot be encoded as UTF-8"),
+    (
+        "路径包含行分隔符或 NUL",
+        "Path contains a line separator or NUL",
+    ),
+    (
+        "路径包含日志分隔符 {separator}",
+        "Path contains the log separator {separator}",
+    ),
+    (
+        "名称段包含路径分隔符",
+        "Name segment contains a path separator",
+    ),
+    (
+        "路径使用了 Windows 设备或扩展命名空间",
+        "Path uses a Windows device or extended namespace",
+    ),
+    (
+        "路径包含 Windows 备用数据流分隔符",
+        "Path contains a Windows alternate data stream separator",
+    ),
+    (
+        "请填写完整的绝对路径和名称",
+        "Enter a complete absolute path and name",
+    ),
+    (
+        "路径包含 .. 段或以 . 结尾",
+        "Path contains a .. segment or ends in .",
+    ),
+    (
+        "根目录不能作为移动源",
+        "A root directory cannot be used as a move source",
+    ),
+    (
+        "无法确认规范化前后的源目录项相同",
+        "Could not verify that the source entry is unchanged after normalization",
+    ),
+    (
+        "父路径必须为绝对目录",
+        "Parent path must be an absolute directory",
+    ),
+    (
+        "活动日志必须是独立的普通文件",
+        "The active log must be a standalone regular file",
+    ),
+    (
+        "跨卷移动需要在同一卷内执行",
+        "Cross-volume moves must be performed within the same volume",
+    ),
+    ("暂存项保留在", "Staged item retained at"),
+    (
+        "暂存恢复失败，恢复路径",
+        "Restore staging failed; restore path",
+    ),
+    ("身份记录格式无效", "Identity record format is invalid"),
+    ("身份侧车格式损坏", "Identity sidecar is corrupted"),
+    ("身份侧车无法读取", "Identity sidecar could not be read"),
+    (
+        "日志没有身份侧车，按路径兼容恢复",
+        "Log has no identity sidecar; restoring by path for compatibility",
+    ),
+    ("无法解析日志行", "Could not parse log line"),
+    (
+        "无变化项目的撤销状态更新失败",
+        "Failed to update undo state for unchanged entries",
+    ),
+    ("项目已移动至", "Item moved to"),
+    ("写入恢复日志失败", "Failed to write restore log"),
+    (
+        "日志初始化失败，未移动",
+        "Log initialization failed; nothing was moved",
+    ),
+    ("源目录项不存在", "Source entry does not exist"),
+    ("未创建编辑文件", "Edit file was not created"),
+    ("临时文件行数", "Edit file line count"),
+    ("文件数", "file count"),
+    ("无效的配置", "Invalid configuration"),
+];
+
 pub const ALL_LANGUAGES: [Language; 2] = [Language::ZhCn, Language::EnUs];
 
 pub fn set_current(language: Language) {
@@ -154,5 +360,17 @@ mod tests {
         assert_eq!(Language::from_code("en_US"), Language::EnUs);
         assert_eq!(Language::EnUs.text("保存"), "Save");
         assert_eq!(Language::ZhCn.text("保存"), "保存");
+    }
+
+    #[test]
+    fn every_cli_translation_has_an_english_entry() {
+        for (source, english) in CLI_TRANSLATIONS {
+            assert_eq!(
+                Language::EnUs.text(source),
+                *english,
+                "missing CLI translation for {source}"
+            );
+            assert_eq!(Language::ZhCn.text(source), *source);
+        }
     }
 }

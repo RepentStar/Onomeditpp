@@ -75,7 +75,7 @@
     {
       "name": "unknown_help_topic",
       "args": ["help", "missing"],
-      "exit_code": 1,
+      "exit_code": 2,
       "stdout": "",
       "stderr": "未知子命令: missing（可执行 onomedit help 查看全部）\n",
       "stderr_windows": "未知子命令: missing（可执行 onomedit help 查看全部）\r\n"
@@ -254,289 +254,289 @@
       "name": "unknown_command",
       "args": ["missing"],
       "exit_code": 2,
-      "stderr_len": 192,
-      "stderr_fnv1a64": "9ed5b51af6e437d9",
-      "stderr_windows_len": 194,
-      "stderr_windows_fnv1a64": "fa16f6534ae009cf"
+      "stderr_len": 172,
+      "stderr_fnv1a64": "acc6da8a15383793",
+      "stderr_windows_len": 174,
+      "stderr_windows_fnv1a64": "e192b1989e52aed3"
     },
     {
       "name": "completion_missing",
       "args": ["completion"],
       "exit_code": 2,
-      "stderr_len": 124,
-      "stderr_fnv1a64": "4818c4dfcb0df1f8",
-      "stderr_windows_len": 126,
-      "stderr_windows_fnv1a64": "93c723020ff30916"
+      "stderr_len": 108,
+      "stderr_fnv1a64": "9b4794978699e7df",
+      "stderr_windows_len": 110,
+      "stderr_windows_fnv1a64": "7cace7e1599c29d1"
     },
     {
       "name": "completion_invalid",
       "args": ["completion", "tcsh"],
       "exit_code": 2,
-      "stderr_len": 170,
-      "stderr_fnv1a64": "cf9650c7b45d1ecb",
-      "stderr_windows_len": 172,
-      "stderr_windows_fnv1a64": "4c1d45edf747dfd7"
+      "stderr_len": 167,
+      "stderr_fnv1a64": "194442a3e45ab454",
+      "stderr_windows_len": 169,
+      "stderr_windows_fnv1a64": "80a90fdaafa53b4e"
     },
     {
       "name": "config_set_missing",
       "args": ["config", "set"],
       "exit_code": 2,
-      "stderr_len": 114,
-      "stderr_fnv1a64": "19b4ef1312af5fb5",
-      "stderr_windows_len": 116,
-      "stderr_windows_fnv1a64": "443d970cbf3f261d"
+      "stderr_len": 98,
+      "stderr_fnv1a64": "79d04a61004aff0a",
+      "stderr_windows_len": 100,
+      "stderr_windows_fnv1a64": "7a51d75f15fd1b4a"
     },
     {
       "name": "config_set_value_missing",
       "args": ["config", "set", "editor"],
       "exit_code": 2,
-      "stderr_len": 109,
-      "stderr_fnv1a64": "cd767b4e87e58eac",
-      "stderr_windows_len": 111,
-      "stderr_windows_fnv1a64": "df0c8c6e54f192a0"
+      "stderr_len": 93,
+      "stderr_fnv1a64": "e4c66f8e665ca99d",
+      "stderr_windows_len": 95,
+      "stderr_windows_fnv1a64": "4314e9e0afe7088d"
     },
     {
       "name": "config_bool_invalid",
       "args": ["config", "set", "sort_reverse", "maybe"],
       "exit_code": 1,
-      "stderr_len": 44,
-      "stderr_fnv1a64": "0212808b90bcc277",
-      "stderr_windows_len": 45,
-      "stderr_windows_fnv1a64": "4228a826f0b5b5bc"
+      "stderr_len": 53,
+      "stderr_fnv1a64": "a952e6f917e6cd07",
+      "stderr_windows_len": 54,
+      "stderr_windows_fnv1a64": "9ea144439d25a86c"
     },
     {
       "name": "config_int_invalid",
       "args": ["config", "set", "subdirs_depth", "abc"],
       "exit_code": 1,
-      "stderr_len": 54,
-      "stderr_fnv1a64": "a6a42dd3d9cccbbc",
-      "stderr_windows_len": 55,
-      "stderr_windows_fnv1a64": "f5c22efb16fb4319"
+      "stderr_len": 55,
+      "stderr_fnv1a64": "c45e82ab3d009e44",
+      "stderr_windows_len": 56,
+      "stderr_windows_fnv1a64": "ad32f0f8a80a1b61"
     },
     {
       "name": "config_float_invalid",
       "args": ["config", "set", "editor_timeout", "abc"],
       "exit_code": 1,
-      "stderr_len": 49,
-      "stderr_fnv1a64": "72634c11341da8b8",
-      "stderr_windows_len": 50,
-      "stderr_windows_fnv1a64": "7c7abd3b8e79dc95"
+      "stderr_len": 53,
+      "stderr_fnv1a64": "af6f449052b77668",
+      "stderr_windows_len": 54,
+      "stderr_windows_fnv1a64": "d19fad3c8dd25ea5"
     },
     {
       "name": "config_json_invalid",
       "args": ["config", "set", "auto_rules", "{bad"],
       "exit_code": 1,
-      "stderr_len": 84,
-      "stderr_fnv1a64": "3ad723ee2520e0c9",
-      "stderr_windows_len": 85,
-      "stderr_windows_fnv1a64": "1c7636a916e0ce82"
+      "stderr_len": 55,
+      "stderr_fnv1a64": "744333c5b6e659e0",
+      "stderr_windows_len": 56,
+      "stderr_windows_fnv1a64": "74a2acf5c97efebd"
     },
     {
       "name": "rename_path_type_invalid",
       "args": ["rename", "a", "--path-type", "bad"],
       "exit_code": 2,
-      "stderr_len": 434,
-      "stderr_fnv1a64": "97e866c0716c1ee5",
-      "stderr_windows_len": 440,
-      "stderr_windows_fnv1a64": "3eb2769bf5edde1f"
+      "stderr_len": 431,
+      "stderr_fnv1a64": "47d911c89a3bd33a",
+      "stderr_windows_len": 437,
+      "stderr_windows_fnv1a64": "4188a90dd6c0b22e"
     },
     {
       "name": "rename_sort_invalid",
       "args": ["rename", "a", "--sort-by", "bad"],
       "exit_code": 2,
-      "stderr_len": 454,
-      "stderr_fnv1a64": "f737942c2363a5fd",
-      "stderr_windows_len": 460,
-      "stderr_windows_fnv1a64": "1c84aec73d266e23"
+      "stderr_len": 451,
+      "stderr_fnv1a64": "d9054ccfc9eaed8a",
+      "stderr_windows_len": 457,
+      "stderr_windows_fnv1a64": "8d0599989008f13a"
     },
     {
       "name": "rename_depth_invalid",
       "args": ["rename", "a", "--depth", "abc"],
       "exit_code": 2,
-      "stderr_len": 389,
-      "stderr_fnv1a64": "fc7dc76c9b46c9bc",
-      "stderr_windows_len": 395,
-      "stderr_windows_fnv1a64": "a1cb0a31194aedd6"
+      "stderr_len": 387,
+      "stderr_fnv1a64": "0e20ab106c821992",
+      "stderr_windows_len": 393,
+      "stderr_windows_fnv1a64": "695d9afdd9cbe5d6"
     },
     {
       "name": "rename_timeout_invalid",
       "args": ["rename", "a", "--timeout", "abc"],
       "exit_code": 2,
-      "stderr_len": 393,
-      "stderr_fnv1a64": "cb4a28ba9b370331",
-      "stderr_windows_len": 399,
-      "stderr_windows_fnv1a64": "230d8e8aa3b589fd"
+      "stderr_len": 386,
+      "stderr_fnv1a64": "82e360d5a0ebfec5",
+      "stderr_windows_len": 392,
+      "stderr_windows_fnv1a64": "c8a2183ac111359d"
     },
     {
       "name": "rename_exclude_invalid",
       "args": ["rename", "a", "--exclude", "bad"],
       "exit_code": 2,
-      "stderr_len": 486,
-      "stderr_fnv1a64": "58c70ab43a81e7ae",
-      "stderr_windows_len": 492,
-      "stderr_windows_fnv1a64": "dd66aedd105183b6"
+      "stderr_len": 483,
+      "stderr_fnv1a64": "6379f0ec9bec3971",
+      "stderr_windows_len": 489,
+      "stderr_windows_fnv1a64": "23ed7d0da5dc6343"
     },
     {
       "name": "history_extra",
       "args": ["history", "extra"],
       "exit_code": 2,
-      "stderr_len": 79,
-      "stderr_fnv1a64": "69d294a70741a4bb",
-      "stderr_windows_len": 81,
-      "stderr_windows_fnv1a64": "a72b756c4cead2e3"
+      "stderr_len": 80,
+      "stderr_fnv1a64": "9b16aff86b87dc5e",
+      "stderr_windows_len": 82,
+      "stderr_windows_fnv1a64": "5587835fda098c7c"
     },
     {
       "name": "help_extra",
       "args": ["help", "rename", "extra"],
       "exit_code": 2,
-      "stderr_len": 79,
-      "stderr_fnv1a64": "69d294a70741a4bb",
-      "stderr_windows_len": 81,
-      "stderr_windows_fnv1a64": "a72b756c4cead2e3"
+      "stderr_len": 80,
+      "stderr_fnv1a64": "9b16aff86b87dc5e",
+      "stderr_windows_len": 82,
+      "stderr_windows_fnv1a64": "5587835fda098c7c"
     },
     {
       "name": "config_action_invalid",
       "args": ["config", "missing"],
       "exit_code": 2,
-      "stderr_len": 148,
-      "stderr_fnv1a64": "04454e3d23215bd8",
-      "stderr_windows_len": 150,
-      "stderr_windows_fnv1a64": "e24342af2e05622e"
+      "stderr_len": 145,
+      "stderr_fnv1a64": "67e6e7fee86d8447",
+      "stderr_windows_len": 147,
+      "stderr_windows_fnv1a64": "7bf7640e78c1d317"
     },
     {
       "name": "config_set_extra",
       "args": ["config", "set", "editor", "code", "extra"],
       "exit_code": 2,
-      "stderr_len": 79,
-      "stderr_fnv1a64": "69d294a70741a4bb",
-      "stderr_windows_len": 81,
-      "stderr_windows_fnv1a64": "a72b756c4cead2e3"
+      "stderr_len": 80,
+      "stderr_fnv1a64": "9b16aff86b87dc5e",
+      "stderr_windows_len": 82,
+      "stderr_windows_fnv1a64": "5587835fda098c7c"
     },
     {
       "name": "config_set_editor_missing",
       "args": ["config", "set-editor"],
       "exit_code": 2,
-      "stderr_len": 137,
-      "stderr_fnv1a64": "8733569e29f67086",
-      "stderr_windows_len": 139,
-      "stderr_windows_fnv1a64": "d58fe5e2561afbd0"
+      "stderr_len": 121,
+      "stderr_fnv1a64": "8bcea2f709b0e32b",
+      "stderr_windows_len": 123,
+      "stderr_windows_fnv1a64": "4154783ed241e3bd"
     },
     {
       "name": "config_reset_extra",
       "args": ["config", "reset", "extra"],
       "exit_code": 2,
-      "stderr_len": 79,
-      "stderr_fnv1a64": "69d294a70741a4bb",
-      "stderr_windows_len": 81,
-      "stderr_windows_fnv1a64": "a72b756c4cead2e3"
+      "stderr_len": 80,
+      "stderr_fnv1a64": "9b16aff86b87dc5e",
+      "stderr_windows_len": 82,
+      "stderr_windows_fnv1a64": "5587835fda098c7c"
     },
     {
       "name": "completion_extra",
       "args": ["completion", "bash", "extra"],
       "exit_code": 2,
-      "stderr_len": 79,
-      "stderr_fnv1a64": "69d294a70741a4bb",
-      "stderr_windows_len": 81,
-      "stderr_windows_fnv1a64": "a72b756c4cead2e3"
+      "stderr_len": 80,
+      "stderr_fnv1a64": "9b16aff86b87dc5e",
+      "stderr_windows_len": 82,
+      "stderr_windows_fnv1a64": "5587835fda098c7c"
     },
     {
       "name": "rename_path_type_missing",
       "args": ["rename", "a", "--path-type"],
       "exit_code": 2,
-      "stderr_len": 390,
-      "stderr_fnv1a64": "c27d1603244703ad",
-      "stderr_windows_len": 396,
-      "stderr_windows_fnv1a64": "d19524f6dadc031f"
+      "stderr_len": 387,
+      "stderr_fnv1a64": "84a779f1b9d42b8d",
+      "stderr_windows_len": 393,
+      "stderr_windows_fnv1a64": "9e1110fa7bd0bbaf"
     },
     {
       "name": "rename_timeout_missing",
       "args": ["rename", "a", "--timeout"],
       "exit_code": 2,
-      "stderr_len": 388,
-      "stderr_fnv1a64": "98c2cb7603be227c",
-      "stderr_windows_len": 394,
-      "stderr_windows_fnv1a64": "d1ee019857667910"
+      "stderr_len": 385,
+      "stderr_fnv1a64": "851cf6138de3d3e6",
+      "stderr_windows_len": 391,
+      "stderr_windows_fnv1a64": "fd6d942a0010042e"
     },
     {
       "name": "rename_sort_missing",
       "args": ["rename", "a", "--sort-by"],
       "exit_code": 2,
-      "stderr_len": 388,
-      "stderr_fnv1a64": "52913fc18f6bc99d",
-      "stderr_windows_len": 394,
-      "stderr_windows_fnv1a64": "f92293f33e3a906f"
+      "stderr_len": 385,
+      "stderr_fnv1a64": "5a71319cde0813b5",
+      "stderr_windows_len": 391,
+      "stderr_windows_fnv1a64": "34f2f763d37ea767"
     },
     {
       "name": "rename_depth_missing",
       "args": ["rename", "a", "--depth"],
       "exit_code": 2,
-      "stderr_len": 386,
-      "stderr_fnv1a64": "e10fc20a7bc0358a",
-      "stderr_windows_len": 392,
-      "stderr_windows_fnv1a64": "9ec2dd06c4d4e432"
+      "stderr_len": 383,
+      "stderr_fnv1a64": "f10fd50b2ea67a0c",
+      "stderr_windows_len": 389,
+      "stderr_windows_fnv1a64": "bfc63bdf07f5a944"
     },
     {
       "name": "rename_exclude_missing",
       "args": ["rename", "a", "--exclude"],
       "exit_code": 2,
-      "stderr_len": 397,
-      "stderr_fnv1a64": "948e847da8e260b5",
-      "stderr_windows_len": 403,
-      "stderr_windows_fnv1a64": "d9fb2d4142006009"
+      "stderr_len": 391,
+      "stderr_fnv1a64": "0067558b750a2723",
+      "stderr_windows_len": 397,
+      "stderr_windows_fnv1a64": "45734f2729268471"
     },
     {
       "name": "restore_extra",
       "args": ["restore", "extra"],
       "exit_code": 2,
-      "stderr_len": 79,
-      "stderr_fnv1a64": "69d294a70741a4bb",
-      "stderr_windows_len": 81,
-      "stderr_windows_fnv1a64": "a72b756c4cead2e3"
+      "stderr_len": 80,
+      "stderr_fnv1a64": "9b16aff86b87dc5e",
+      "stderr_windows_len": 82,
+      "stderr_windows_fnv1a64": "5587835fda098c7c"
     },
     {
       "name": "gui_extra",
       "args": ["gui", "extra"],
       "exit_code": 2,
-      "stderr_len": 79,
-      "stderr_fnv1a64": "69d294a70741a4bb",
-      "stderr_windows_len": 81,
-      "stderr_windows_fnv1a64": "a72b756c4cead2e3"
+      "stderr_len": 80,
+      "stderr_fnv1a64": "9b16aff86b87dc5e",
+      "stderr_windows_len": 82,
+      "stderr_windows_fnv1a64": "5587835fda098c7c"
     },
     {
       "name": "version_extra",
       "args": ["version", "extra"],
       "exit_code": 2,
-      "stderr_len": 79,
-      "stderr_fnv1a64": "69d294a70741a4bb",
-      "stderr_windows_len": 81,
-      "stderr_windows_fnv1a64": "a72b756c4cead2e3"
+      "stderr_len": 80,
+      "stderr_fnv1a64": "9b16aff86b87dc5e",
+      "stderr_windows_len": 82,
+      "stderr_windows_fnv1a64": "5587835fda098c7c"
     },
     {
       "name": "config_json_unclosed",
       "args": ["config", "set", "auto_rules", "["],
       "exit_code": 1,
-      "stderr_len": 50,
-      "stderr_fnv1a64": "5b87c34fda897c62",
-      "stderr_windows_len": 51,
-      "stderr_windows_fnv1a64": "111c4ab0578ff4eb"
+      "stderr_len": 52,
+      "stderr_fnv1a64": "b9a697de4ef89efb",
+      "stderr_windows_len": 53,
+      "stderr_windows_fnv1a64": "6ec3fdc030848350"
     },
     {
       "name": "config_json_trailing_comma",
       "args": ["config", "set", "auto_rules", "[1,]"],
       "exit_code": 1,
-      "stderr_len": 50,
-      "stderr_fnv1a64": "f4b356bf9bc2d536",
-      "stderr_windows_len": 51,
-      "stderr_windows_fnv1a64": "8f9bc595ac18e33f"
+      "stderr_len": 55,
+      "stderr_fnv1a64": "5c8bff38f359193f",
+      "stderr_windows_len": 56,
+      "stderr_windows_fnv1a64": "9af1c0c5805d46c4"
     },
     {
       "name": "config_json_missing_value",
       "args": ["config", "set", "shell_props", "{\"a\":}"],
       "exit_code": 1,
-      "stderr_len": 50,
-      "stderr_fnv1a64": "fcbb006f79d54d2a",
-      "stderr_windows_len": 51,
-      "stderr_windows_fnv1a64": "46fddf6c05639d93"
+      "stderr_len": 58,
+      "stderr_fnv1a64": "86af00405b0a35a1",
+      "stderr_windows_len": 59,
+      "stderr_windows_fnv1a64": "e5967e5ab25c14ba"
     }
   ],
   "config_scenarios": [

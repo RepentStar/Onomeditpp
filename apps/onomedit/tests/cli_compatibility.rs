@@ -172,6 +172,487 @@ fn run_command(command: &mut Command, stdin: Option<&str>) -> Output {
     child.wait_with_output().unwrap()
 }
 
+fn localized_config(root: &Path, language: &str, extra: serde_json::Value) -> PathBuf {
+    let directory = if cfg!(target_os = "macos") {
+        root.join("Library/Application Support/Onomedit")
+    } else {
+        root.join("Onomedit")
+    };
+    fs::create_dir_all(&directory).unwrap();
+    let mut config = serde_json::json!({"language": language, "editor": "configured-editor"});
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    fs::write(
+        directory.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    directory
+}
+
+#[test]
+fn localized_parser_errors_cover_compatibility_and_clap_fallback_without_rewriting_values() {
+    for (language, usage, error, unknown, missing, choice) in [
+        (
+            "zh-CN",
+            "用法:",
+            "错误:",
+            "未知子命令",
+            "缺少必填参数",
+            "无效选项",
+        ),
+        (
+            "en-US",
+            "usage:",
+            "error:",
+            "invalid choice",
+            "the following arguments are required",
+            "invalid choice",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        localized_config(root.path(), language, serde_json::json!({}));
+        for (args, detail, preserved) in [
+            (vec!["未知-command"], unknown, "未知-command"),
+            (vec!["completion"], missing, "shell"),
+            (vec!["config", "set", "editor"], missing, "value"),
+            (
+                vec!["rename", "--path-type", "bad-错误-value"],
+                choice,
+                "bad-错误-value",
+            ),
+            (
+                vec!["rename", "--path-type=bad-错误-value"],
+                choice,
+                "bad-错误-value",
+            ),
+            (
+                vec!["rename", "--bogus-错误"],
+                if language == "en-US" {
+                    "unrecognized arguments"
+                } else {
+                    "无法识别的参数"
+                },
+                "--bogus-错误",
+            ),
+        ] {
+            let output = run(&args, root.path(), None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+            assert!(output.stdout.is_empty());
+            for text in [usage, error, detail, preserved] {
+                assert!(stderr.contains(text), "{args:?} omitted {text}: {stderr}");
+            }
+            if language == "en-US" {
+                assert!(
+                    !stderr.contains("<子命令>") && !stderr.contains("<操作>"),
+                    "{stderr}"
+                );
+            }
+        }
+        let output = run(&["help", "unknown-topic"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(if language == "en-US" {
+            "Unknown command: unknown-topic"
+        } else {
+            "未知子命令: unknown-topic"
+        }));
+        let output = run(
+            &["config", "set", "editor_timeout", "not-a-number"],
+            root.path(),
+            None,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(if language == "en-US" {
+            "Configuration value editor_timeout must be a number: 'not-a-number'"
+        } else {
+            "配置项 editor_timeout 需要数值: 'not-a-number'"
+        }));
+
+        let unknown_command = run(&["bogus"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&unknown_command.stderr);
+        assert_eq!(unknown_command.status.code(), Some(2));
+        assert!(
+            stderr.contains(if language == "en-US" {
+                "invalid choice: 'bogus'"
+            } else {
+                "未知子命令: 'bogus'"
+            }),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("无效选项")
+                || language == "zh-CN" && !stderr.contains("未知子命令: 无效选项"),
+            "{stderr}"
+        );
+        let output = run(&["config", "bogus"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2));
+        if language == "en-US" {
+            assert!(!stderr.contains("<操作>"), "{stderr}");
+            assert!(
+                stderr.contains("argument <action>: invalid choice:"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn config_set_validation_errors_match_localized_python_input_semantics() {
+    for (language, expected) in [
+        (
+            "zh-CN",
+            [
+                "错误: 配置项 subdirs_depth 需要整数值: 'abc'",
+                "错误: 配置项 editor_timeout 需要数值: 'bad'",
+                "错误: 配置项 auto_rules 需要有效 JSON: '{bad'",
+                "错误: 配置项 shell_props 需要有效 JSON: '{bad'",
+                "错误: auto_rules 包含无效规则: 未知规则种类: unknown; 原始 JSON: [{\"kind\":\"unknown\"}]",
+                "错误: auto_rules 包含无效规则: 未知插入位置: middle; 原始 JSON: [{\"kind\":\"insert\",\"insert_at\":\"middle\"}]",
+                "错误: auto_rules 包含无效规则: 未知作用字段: unknown; 原始 JSON: [{\"scope\":\"unknown\"}]",
+            ],
+        ),
+        (
+            "en-US",
+            [
+                "Error: Configuration value subdirs_depth must be an integer: 'abc'",
+                "Error: Configuration value editor_timeout must be a number: 'bad'",
+                "Error: Configuration value auto_rules must be valid JSON: '{bad'",
+                "Error: Configuration value shell_props must be valid JSON: '{bad'",
+                "Error: auto_rules contains an invalid rule: Unknown rule kind: unknown; original JSON: [{\"kind\":\"unknown\"}]",
+                "Error: auto_rules contains an invalid rule: Unknown insertion position: middle; original JSON: [{\"kind\":\"insert\",\"insert_at\":\"middle\"}]",
+                "Error: auto_rules contains an invalid rule: Unknown rule scope: unknown; original JSON: [{\"scope\":\"unknown\"}]",
+            ],
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        localized_config(root.path(), language, serde_json::json!({}));
+        let cases = [
+            ("subdirs_depth", "abc"),
+            ("editor_timeout", "bad"),
+            ("auto_rules", "{bad"),
+            ("shell_props", "{bad"),
+            ("auto_rules", r#"[{"kind":"unknown"}]"#),
+            ("auto_rules", r#"[{"kind":"insert","insert_at":"middle"}]"#),
+            ("auto_rules", r#"[{"scope":"unknown"}]"#),
+        ];
+        for ((key, raw), expected) in cases.into_iter().zip(expected) {
+            let output = run(&["config", "set", key, raw], root.path(), None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{key}={raw}: {stderr}");
+            assert!(output.stdout.is_empty());
+            assert_eq!(stderr.trim_end(), expected, "{key}={raw}");
+        }
+    }
+}
+
+#[test]
+fn chinese_completion_choice_preserves_clap_phrases_inside_the_user_value() {
+    let root = tempfile::tempdir().unwrap();
+    localized_config(root.path(), "zh-CN", serde_json::json!({}));
+    let value = "invalid choice argument usage: error:";
+    let output = run(&["completion", value], root.path(), None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains(value), "user value was changed: {stderr}");
+    assert!(stderr.contains("无效选项"), "{stderr}");
+    assert!(stderr.contains("用法:"), "{stderr}");
+    assert!(stderr.contains("错误:"), "{stderr}");
+}
+
+#[test]
+fn rule_validation_errors_are_localized_in_both_languages_and_preserve_values() {
+    for (language, kind_error, insert_error) in [
+        (
+            "en-US",
+            "Unknown rule kind: unknown",
+            "Unknown insertion position: middle",
+        ),
+        ("zh-CN", "未知规则种类: unknown", "未知插入位置: middle"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        localized_config(root.path(), language, serde_json::json!({}));
+
+        for (value, expected) in [
+            (r#"[{"kind":"unknown"}]"#, kind_error),
+            (
+                r#"[{"kind":"insert","insert":"x","insert_at":"middle"}]"#,
+                insert_error,
+            ),
+        ] {
+            let output = run(&["config", "set", "auto_rules", value], root.path(), None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(expected), "{stderr}");
+            assert_eq!(
+                stderr
+                    .chars()
+                    .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)),
+                language == "zh-CN",
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn localized_business_errors_and_config_validation_preserve_dynamic_content() {
+    for (language, no_files, excluded, boolean, depth, timeout) in [
+        (
+            "en-US",
+            "No files to process (paths do not exist or the clipboard is empty)",
+            "No files remain after applying exclusion rules",
+            "expected a boolean (true/false/1/0)",
+            "subdirs_depth must be an integer >= 0",
+            "editor_timeout must be a finite number greater than 0",
+        ),
+        (
+            "zh-CN",
+            "没有可处理的文件",
+            "应用排除规则后没有可处理的文件",
+            "需要布尔值",
+            "subdirs_depth 必须是大于或等于 0 的整数",
+            "editor_timeout 必须是大于 0 的有限数值",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        localized_config(root.path(), language, serde_json::json!({}));
+        let file = root.path().join("错误-file.txt");
+        fs::write(&file, "payload").unwrap();
+        for (args, expected) in [
+            (vec!["rename", "missing-path", "--no-editor"], no_files),
+            (
+                vec![
+                    "rename",
+                    file.to_str().unwrap(),
+                    "--no-editor",
+                    "--exclude",
+                    "f",
+                ],
+                excluded,
+            ),
+            (vec!["config", "set", "open_editor", "bad"], boolean),
+            (vec!["config", "set", "subdirs_depth", "-1"], depth),
+            (vec!["config", "set", "editor_timeout", "0"], timeout),
+        ] {
+            let output = run(&args, root.path(), None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains(expected), "{args:?}: {stderr}");
+            if args.get(2) == Some(&"open_editor") {
+                assert!(stderr.contains("'bad'"), "{stderr}");
+            }
+        }
+        let path_type = run(&["config", "set", "path_type", "bad"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&path_type.stderr);
+        assert_eq!(path_type.status.code(), Some(1));
+        assert!(
+            stderr.contains(if language == "en-US" {
+                "path_type 'bad' is not supported; choose from: full, name, stem, ext"
+            } else {
+                "path_type 'bad' 不受支持；可选值: full, name, stem, ext"
+            }),
+            "{stderr}"
+        );
+        let sort_by = run(&["config", "set", "sort_by", "bad"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&sort_by.stderr);
+        assert_eq!(sort_by.status.code(), Some(1));
+        assert!(stderr.contains(if language == "en-US" {
+            "sort_by 'bad' is not supported; choose from: default, name, path, mtime, ctime, size"
+        } else {
+            "sort_by 'bad' 不受支持；可选值: default, name, path, mtime, ctime, size"
+        }), "{stderr}");
+        localized_config(
+            root.path(),
+            language,
+            serde_json::json!({"editor":"missing-错误-editor"}),
+        );
+        let output = run(&["rename", file.to_str().unwrap()], root.path(), None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr.contains("missing-错误-editor"), "{stderr}");
+        assert!(
+            stderr.contains(if language == "en-US" {
+                "Executable not found: 'missing-错误-editor'; check PATH or configure the full editor path"
+            } else {
+                "找不到可执行文件: 'missing-错误-editor'，请检查 PATH 或配置编辑器完整路径"
+            }),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn localized_completion_covers_all_shell_comments_descriptions_and_labels() {
+    for language in ["zh-CN", "en-US"] {
+        let root = tempfile::tempdir().unwrap();
+        localized_config(root.path(), language, serde_json::json!({}));
+        for shell in ["bash", "zsh", "pwsh", "fish", "psc"] {
+            let output = run(&["completion", shell], root.path(), None);
+            let script = String::from_utf8(output.stdout).unwrap();
+            assert!(output.status.success() && output.stderr.is_empty());
+            assert!(!script.contains('\r') && !script.contains("@@"), "{shell}");
+            assert!(script.contains("onomedit"));
+            if language == "en-US" {
+                assert!(
+                    !script
+                        .chars()
+                        .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+                    "{shell}: {script}"
+                );
+            } else {
+                assert!(script.contains("生成"), "{shell}");
+            }
+        }
+    }
+}
+
+#[test]
+fn localized_cli_progress_restore_pipes_and_gui_keep_streams_and_exit_codes() {
+    for (
+        language,
+        dry_run,
+        empty_restore,
+        entry_count,
+        prompt,
+        cancelled,
+        no_args_error,
+        gui_error,
+        pipe_error,
+    ) in [
+        (
+            "zh-CN",
+            "（dry-run 预览，共 1 项，未执行）",
+            "没有可恢复的记录",
+            "本次将恢复 1 条记录",
+            "确认执行恢复? [y/N]",
+            "已取消恢复",
+            "错误: 当前为 CLI-only",
+            "CLI-only",
+            "管道未提供任何路径",
+        ),
+        (
+            "en-US",
+            "(dry-run preview: 1 items; not applied)",
+            "Nothing to restore",
+            "Entries to restore: 1",
+            "Proceed with restore? [y/N]",
+            "Restore cancelled",
+            "Error: this CLI-only build",
+            "this build does not include the GUI",
+            "stdin did not provide any paths",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = localized_config(root.path(), language, serde_json::json!({}));
+        let source = root.path().join("dynamic-source.txt");
+        fs::write(&source, "payload").unwrap();
+
+        let preview = run(
+            &[
+                "rename",
+                source.to_str().unwrap(),
+                "--no-editor",
+                "--dry-run",
+            ],
+            root.path(),
+            None,
+        );
+        assert_eq!(preview.status.code(), Some(0));
+        assert!(preview.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&preview.stdout).contains(dry_run));
+
+        let empty = run(&["restore", "--yes"], root.path(), None);
+        assert_eq!(empty.status.code(), Some(0));
+        assert!(empty.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&empty.stdout).contains(empty_restore));
+
+        fs::create_dir_all(config_dir.join("log")).unwrap();
+        fs::write(
+            config_dir.join("log/last.log"),
+            format!(
+                "{}<-->{}\n",
+                root.path().join("old-name").display(),
+                root.path().join("new-name").display()
+            ),
+        )
+        .unwrap();
+        let cancelled_restore = run(&["restore"], root.path(), Some("n\n"));
+        assert_eq!(cancelled_restore.status.code(), Some(0));
+        assert!(cancelled_restore.stderr.is_empty());
+        let stdout = String::from_utf8_lossy(&cancelled_restore.stdout);
+        for expected in [entry_count, prompt, cancelled] {
+            assert!(stdout.contains(expected), "{language}: {stdout}");
+        }
+
+        let piped_empty = run(&["rename"], root.path(), Some(""));
+        assert_eq!(piped_empty.status.code(), Some(1));
+        assert!(piped_empty.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&piped_empty.stderr).contains(pipe_error));
+
+        let no_args = run(&Vec::<&str>::new(), root.path(), None);
+        assert_eq!(no_args.status.code(), Some(1));
+        assert!(no_args.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&no_args.stderr).contains(no_args_error));
+        let gui = run(&["gui"], root.path(), None);
+        assert_eq!(gui.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&gui.stderr).contains(gui_error));
+
+        let editor_set = run(&["config", "set-editor", "my-editor"], root.path(), None);
+        assert_eq!(editor_set.status.code(), Some(0));
+        assert!(editor_set.stderr.is_empty());
+        assert!(
+            String::from_utf8_lossy(&editor_set.stdout).contains(if language == "en-US" {
+                "Editor set to: my-editor"
+            } else {
+                "编辑器已设置为: my-editor"
+            })
+        );
+    }
+}
+
+#[test]
+fn english_help_retains_examples_sort_choices_exclusion_and_restore_details() {
+    let root = tempfile::tempdir().unwrap();
+    localized_config(root.path(), "en-US", serde_json::json!({}));
+    for (topic, required) in [
+        (
+            "rename",
+            vec![
+                "mtime",
+                "ctime",
+                "readonly",
+                "exclude.*",
+                "Examples:",
+                "paths",
+                "descending",
+            ],
+        ),
+        (
+            "completion",
+            vec![
+                "completion fish >",
+                "completion psc",
+                "Supported shells: bash, zsh, pwsh, fish, and psc.",
+            ],
+        ),
+        ("restore", vec!["--all", "--partial", "--yes", "Examples:"]),
+    ] {
+        let output = run(&["help", topic], root.path(), None);
+        assert!(output.status.success() && output.stderr.is_empty());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for text in required {
+            assert!(stdout.contains(text), "{topic} omitted {text}: {stdout}");
+        }
+    }
+}
+
 #[test]
 fn partial_restore_only_deletes_rows_and_preserves_normal_editor_line_counts() {
     let tools = tempfile::tempdir().unwrap();
@@ -547,17 +1028,33 @@ fn shared_cli_error_byte_snapshots_match() {
         } else {
             &snapshot.stderr_fnv1a64
         };
+        let mut normalized_lf = Vec::new();
+        let mut index = 0;
+        while index < output.stderr.len() {
+            if output.stderr[index..].starts_with(b"\r\n") {
+                normalized_lf.push(b'\n');
+                index += 2;
+            } else {
+                normalized_lf.push(output.stderr[index]);
+                index += 1;
+            }
+        }
         assert_eq!(
             output.stderr.len(),
             expected_len,
-            "{} stderr byte length",
-            snapshot.name
+            "{} stderr byte length: {:?}",
+            snapshot.name,
+            String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
             fnv1a64(&output.stderr),
             expected_hash.as_str(),
-            "{} stderr bytes",
-            snapshot.name
+            "{} stderr bytes: {:?} ({:02x?}), LF {} {}",
+            snapshot.name,
+            String::from_utf8_lossy(&output.stderr),
+            output.stderr,
+            normalized_lf.len(),
+            fnv1a64(&normalized_lf)
         );
     }
 }
@@ -1261,7 +1758,7 @@ fn editor_failure_and_timeout_preserve_sources_and_cleanup_edit_files() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(messages.contains("timed out"), "{messages}");
+        assert!(messages.contains("超时"), "{messages}");
         assert_eq!(fs::read(&renamed).unwrap(), b"payload");
         assert!(!source.exists());
         assert_eq!(fs::read(&logger.last_path).unwrap(), last);

@@ -6,12 +6,13 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use onomedit_core::collection;
 use onomedit_core::config::{self, Config};
 use onomedit_core::journal::{RenameLogger, RestoreSnapshot, SEPARATOR, partial_indexes};
+use onomedit_core::model::PipelineError;
 use onomedit_core::path::PathType;
 use onomedit_core::pipeline::{PipelineOutcome, RenamePipeline, RenameResult, restore_snapshot};
 use onomedit_platform::{clipboard, editor};
 
 use crate::completion;
-use crate::i18n::{Language, current, set_current};
+use crate::i18n::{CLI_TRANSLATIONS, Language, current, set_current};
 
 fn write_platform_line(mut writer: impl Write, arguments: std::fmt::Arguments<'_>) {
     let text = arguments.to_string();
@@ -206,9 +207,14 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
         Err(error) => {
             let code = if error.use_stderr() { 2 } else { 0 };
             if let Some(message) = compatible_parse_error(&arguments) {
-                error_line!("{message}");
+                error_line!("{}", localize_parse_error(&message));
             } else {
-                let _ = error.print();
+                let message = localize_clap_fallback(&error.to_string());
+                if error.use_stderr() {
+                    error_line!("{message}");
+                } else {
+                    output_line!("{message}");
+                }
             }
             return code;
         }
@@ -225,7 +231,7 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
         match config::try_load() {
             Ok(settings) => settings,
             Err(error) => {
-                localized_error(&error);
+                localized_config_error(&error);
                 return 1;
             }
         }
@@ -259,6 +265,108 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
             print!("{}", completion::generate(&shell).expect("validated shell"));
             0
         }
+    }
+}
+
+fn localize_parse_error(message: &str) -> String {
+    let Some(choice) = message.find("invalid choice: ") else {
+        return localize_parse_error_fragment(message);
+    };
+    let value_start = choice + "invalid choice: ".len();
+    let Some(quote) = message.as_bytes().get(value_start).copied() else {
+        return localize_parse_error_fragment(message);
+    };
+    let mut escaped = false;
+    let value_end = message.as_bytes()[value_start + 1..]
+        .iter()
+        .enumerate()
+        .find_map(|(offset, &byte)| {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == quote {
+                return Some(value_start + 2 + offset);
+            }
+            None
+        });
+    let Some(value_end) = value_end.filter(|&end| message[end..].starts_with(" (choose from "))
+    else {
+        return localize_parse_error_fragment(message);
+    };
+    format!(
+        "{}{}{}",
+        localize_parse_error_fragment(&message[..value_start]),
+        &message[value_start..value_end],
+        localize_parse_error_fragment(&message[value_end..]),
+    )
+}
+
+fn localize_parse_error_fragment(message: &str) -> String {
+    let mut message = message.to_owned();
+    if current() == Language::ZhCn {
+        for (from, to) in [
+            ("usage:", "用法:"),
+            ("error:", "错误:"),
+            ("argument <子命令>: invalid choice:", "未知子命令:"),
+            ("argument <操作>: invalid choice:", "参数 <操作>: 无效选项:"),
+            ("argument shell: invalid choice:", "参数 shell: 无效选项:"),
+            ("argument ", "参数 "),
+            ("invalid choice:", "无效选项:"),
+            ("the following arguments are required:", "缺少必填参数:"),
+            ("unrecognized arguments:", "无法识别的参数:"),
+            ("expected at least one argument", "至少需要一个参数"),
+            ("expected one argument", "需要一个参数"),
+            ("invalid int value:", "无效整数值:"),
+            ("invalid float value:", "无效数值:"),
+            (" (choose from ", "（可选: "),
+        ] {
+            message = message.replacen(from, to, 1);
+        }
+        if let Some(prefix) = message.strip_suffix(')') {
+            message = format!("{prefix}）");
+        }
+    } else {
+        for (from, to) in [
+            ("argument <子命令>: invalid choice:", "invalid choice:"),
+            (
+                "argument <操作>: invalid choice:",
+                "argument <action>: invalid choice:",
+            ),
+            ("<子命令>", "<command>"),
+            ("<操作>", "<action>"),
+        ] {
+            message = message.replacen(from, to, 1);
+        }
+    }
+    message
+}
+
+fn localize_clap_fallback(message: &str) -> String {
+    let message = localize_parse_error(message)
+        .replacen(
+            "Usage:",
+            if current() == Language::ZhCn {
+                "用法:"
+            } else {
+                "usage:"
+            },
+            1,
+        )
+        .replacen("Error:", "error:", 1);
+    if current() == Language::ZhCn {
+        message
+            .replacen("unexpected argument ", "无法识别的参数: ", 1)
+            .replacen("unexpected 参数 ", "无法识别的参数: ", 1)
+            .replacen(" found", "", 1)
+            .replacen("tip:", "提示:", 1)
+            .replacen("to pass ", "如需传入 ", 1)
+            .replacen(", use '-- ", "，请使用 '-- ", 1)
+            .replacen("' as a value", "' 作为参数", 1)
+    } else {
+        message
+            .replacen("unexpected argument ", "unrecognized arguments: ", 1)
+            .replacen(" found", "", 1)
     }
 }
 
@@ -365,8 +473,12 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
     const EXCLUDE_TYPES: [&str; 12] = config::EXCLUDE_CHOICES;
     let mut index = 1;
     while index < args.len() {
-        let option = args[index].as_str();
-        let value = args.get(index + 1).map(String::as_str);
+        let raw_option = args[index].as_str();
+        let (option, inline_value) = raw_option
+            .split_once('=')
+            .map_or((raw_option, None), |(option, value)| (option, Some(value)));
+        let value = inline_value.or_else(|| args.get(index + 1).map(String::as_str));
+        let consumed = if inline_value.is_some() { 1 } else { 2 };
         let invalid_choice = |name: &str, choices: &[&str], display: &str| {
             value
                 .filter(|value| !value.starts_with("--") && !choices.contains(value))
@@ -389,7 +501,7 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                 {
                     return Some(message);
                 }
-                index += 2;
+                index += consumed;
             }
             "--sort-by" => {
                 if value.is_none_or(|value| value.starts_with("--")) {
@@ -404,11 +516,18 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                 ) {
                     return Some(message);
                 }
-                index += 2;
+                index += consumed;
             }
             "--exclude" => {
                 let mut value_index = index + 1;
-                if value_index == args.len() || args[value_index].starts_with('-') {
+                if let Some(value) = inline_value {
+                    if !EXCLUDE_TYPES.contains(&value) {
+                        return Some(format!(
+                            "{RENAME_USAGE}\nomonedit rename: error: argument --exclude: invalid choice: {} (choose from 'f', 'file', 'd', 'dir', 'l', 'link', 'r', 'readonly', 'h', 'hidden', 's', 'system')",
+                            python_quote(value)
+                        ));
+                    }
+                } else if value_index == args.len() || args[value_index].starts_with('-') {
                     return Some(format!(
                         "{RENAME_USAGE}\nonomedit rename: error: argument --exclude: expected at least one argument"
                     ));
@@ -439,7 +558,7 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                         ));
                     }
                 }
-                index += 2;
+                index += consumed;
             }
             "--timeout" => {
                 if value.is_none_or(|value| value.starts_with("--")) {
@@ -455,7 +574,7 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                         ));
                     }
                 }
-                index += 2;
+                index += consumed;
             }
             _ => index += 1,
         }
@@ -479,7 +598,7 @@ fn command_help(topic: Option<&str>) -> i32 {
                 error_line!("Unknown command: {topic} (run onomedit help to list commands)")
             }
         }
-        return 1;
+        return 2;
     }
     unreachable!("root help is always defined")
 }
@@ -653,6 +772,247 @@ fn localized_error(error: &impl std::fmt::Display) {
     }
 }
 
+fn localized_config_error(error: &config::ConfigError) {
+    let message = match error {
+        config::ConfigError::Io(error) => match current() {
+            Language::ZhCn => format!("配置 I/O 错误: {error}"),
+            Language::EnUs => format!("Configuration I/O error: {error}"),
+        },
+        config::ConfigError::Json(error) => match current() {
+            Language::ZhCn => format!("配置 JSON 错误: {error}"),
+            Language::EnUs => format!("Configuration JSON error: {error}"),
+        },
+        config::ConfigError::UnknownKey(key) => match current() {
+            Language::ZhCn => format!("未知配置键 '{key}'"),
+            Language::EnUs => format!("Unknown configuration key '{key}'"),
+        },
+        config::ConfigError::InvalidValue(message) => localize_config_validation_message(message),
+    };
+    localized_error(&message);
+}
+
+fn localize_config_validation_message(message: &str) -> String {
+    match current() {
+        Language::EnUs => match message {
+            "需要布尔值（true/false/1/0）" => "expected a boolean (true/false/1/0)".into(),
+            "subdirs_depth 必须是大于或等于 0 的整数" | "subdirs_depth must be an integer >= 0" => {
+                "subdirs_depth must be an integer >= 0".into()
+            }
+            "editor_timeout 必须是大于 0 的有限数值"
+            | "editor_timeout must be a finite number greater than 0" => {
+                "editor_timeout must be a finite number greater than 0".into()
+            }
+            "editor_timeout is out of range" => message.into(),
+            "sort_by must be one of default, name, path, mtime, ctime, size" => message.into(),
+            value if value.starts_with("未知规则种类: ") => {
+                format!("Unknown rule kind: {}", &value["未知规则种类: ".len()..])
+            }
+            value if value.contains(" 未知规则种类: ") => {
+                let (key, kind) = value.split_once(" 未知规则种类: ").unwrap();
+                format!(
+                    "{key}: {}",
+                    current()
+                        .text("未知规则种类: {kind}")
+                        .replace("{kind}", kind)
+                )
+            }
+            value if value.starts_with("未知插入位置: ") => format!(
+                "Unknown insertion position: {}",
+                &value["未知插入位置: ".len()..]
+            ),
+            value if value.contains(" 未知插入位置: ") => {
+                let (key, position) = value.split_once(" 未知插入位置: ").unwrap();
+                format!(
+                    "{key}: {}",
+                    current()
+                        .text("未知插入位置: {position}")
+                        .replace("{position}", position)
+                )
+            }
+            value if value.starts_with("未知配置键 '") => {
+                let key = value
+                    .trim_start_matches("未知配置键 '")
+                    .trim_end_matches('\'');
+                format!("Unknown configuration key '{key}'")
+            }
+            value if value.starts_with("unsupported language ") => value.to_owned(),
+            _ => message.to_owned(),
+        },
+        Language::ZhCn => match message {
+            "expected a boolean (true/false/1/0)" => "需要布尔值（true/false/1/0）".into(),
+            "subdirs_depth must be an integer >= 0" => {
+                "subdirs_depth 必须是大于或等于 0 的整数".into()
+            }
+            "editor_timeout must be a finite number greater than 0" => {
+                "editor_timeout 必须是大于 0 的有限数值".into()
+            }
+            "editor_timeout is out of range" => "editor_timeout 超出范围".into(),
+            "sort_by must be one of default, name, path, mtime, ctime, size" => {
+                "sort_by 必须是以下值之一: default, name, path, mtime, ctime, size".into()
+            }
+            value
+                if value.ends_with(
+                    " contains an unsupported legacy value; update it with config set",
+                ) =>
+            {
+                let key = value.trim_end_matches(
+                    " contains an unsupported legacy value; update it with config set",
+                );
+                format!("{key} 包含不支持的旧配置值；请使用 config set 更新")
+            }
+            value if value.starts_with("unsupported language ") => value.to_owned(),
+            _ => message.to_owned(),
+        },
+    }
+}
+
+fn localized_pipeline_error(error: &PipelineError) -> String {
+    match error {
+        PipelineError::NoFiles => match current() {
+            Language::ZhCn => "没有可处理的文件（路径不存在或剪贴板为空）".into(),
+            Language::EnUs => {
+                "No files to process (paths do not exist or the clipboard is empty)".into()
+            }
+        },
+        PipelineError::NoFilesAfterExclude => match current() {
+            Language::ZhCn => "应用排除规则后没有可处理的文件".into(),
+            Language::EnUs => "No files remain after applying exclusion rules".into(),
+        },
+        PipelineError::NonUtf8Path => match current() {
+            Language::ZhCn => "路径包含不能无损表示的非 UTF-8 名称，未执行任何移动".into(),
+            Language::EnUs => {
+                "A path contains a non-UTF-8 name that cannot be represented losslessly; no files were moved".into()
+            }
+        },
+        PipelineError::AbsoluteRequiresFull => match current() {
+            Language::ZhCn => "--absolute 仅适用于 full 路径类型".into(),
+            Language::EnUs => "--absolute requires the full path type".into(),
+        },
+        PipelineError::EditFile(onomedit_core::edit_file::EditFileError::LineCount {
+            actual,
+            expected,
+        }) => match current() {
+            Language::ZhCn => format!("临时文件行数 {actual} 与文件数 {expected} 不一致，已中止（防止错位改名）"),
+            Language::EnUs => format!("The edit file has {actual} lines for {expected} files; operation cancelled to prevent mismatched renames"),
+        },
+        PipelineError::DuplicateTarget(error) => {
+            let mut message = match current() {
+                Language::ZhCn => "检测到目标重名，已中止（未执行任何重命名）:\n".to_owned(),
+                Language::EnUs => "Duplicate targets detected; operation cancelled before any rename:\n".to_owned(),
+            };
+            for (target, sources) in &error.conflicts {
+                match current() {
+                    Language::ZhCn => message.push_str(&format!("  目标: {}\n", target.display())),
+                    Language::EnUs => message.push_str(&format!("  Target: {}\n", target.display())),
+                }
+                for source in sources {
+                    message.push_str(&format!("    <- {}\n", source.display()));
+                }
+            }
+            message.pop();
+            message
+        }
+        PipelineError::Absolute(message) => localized_absolute_error(message, current()),
+        PipelineError::EditFile(onomedit_core::edit_file::EditFileError::Io(error))
+        | PipelineError::Io(error) => error.to_string(),
+    }
+}
+
+fn localized_absolute_error(message: &str, language: Language) -> String {
+    let translate = |text: &str| {
+        if language == Language::ZhCn {
+            return text.to_owned();
+        }
+        CLI_TRANSLATIONS
+            .iter()
+            .find_map(|(source, translated)| (*source == text).then_some((*translated).to_owned()))
+            .unwrap_or_else(|| text.to_owned())
+    };
+    let Some(rest) = message.strip_prefix("第 ") else {
+        return translate(message);
+    };
+    let Some((line, rest)) = rest.split_once(" 行: ") else {
+        return translate(message);
+    };
+    let Some((paths, reason)) = rest.rsplit_once(": ") else {
+        return translate(message);
+    };
+    let Some((old, new)) = paths.split_once(" -> ") else {
+        return translate(message);
+    };
+    language
+        .text("第 {line} 行: {old} -> {new}: {reason}")
+        .replace("{line}", line)
+        .replace("{old}", old)
+        .replace("{new}", new)
+        .replace("{reason}", &translate(reason))
+}
+
+fn editor_error_text(error: &editor::EditorError) -> String {
+    match (current(), error) {
+        (Language::ZhCn, editor::EditorError::EmptyCommand) => {
+            "编辑器命令为空，请先配置（config set-editor / config set editor）".into()
+        }
+        (Language::EnUs, editor::EditorError::EmptyCommand) => {
+            "The editor command is empty; configure it first (config set-editor / config set editor)".into()
+        }
+        (Language::ZhCn, editor::EditorError::UnclosedQuote) => "编辑器命令中的引号未闭合".into(),
+        (Language::EnUs, editor::EditorError::UnclosedQuote) => "The editor command contains an unclosed quote".into(),
+        (Language::ZhCn, editor::EditorError::NotFound(command)) => {
+            format!(
+                "找不到可执行文件: {}，请检查 PATH 或配置编辑器完整路径",
+                python_quote(command)
+            )
+        }
+        (Language::EnUs, editor::EditorError::NotFound(command)) => {
+            format!(
+                "Executable not found: {}; check PATH or configure the full editor path",
+                python_quote(command)
+            )
+        }
+        (Language::ZhCn, editor::EditorError::Launch { command, source }) => {
+            format!("无法启动编辑器 {command:?}: {source}")
+        }
+        (Language::EnUs, editor::EditorError::Launch { command, source }) => {
+            format!("Could not launch editor {command:?}: {source}")
+        }
+        (Language::ZhCn, editor::EditorError::Signature(error)) => {
+            format!("无法检查临时文件: {error}")
+        }
+        (Language::EnUs, editor::EditorError::Signature(error)) => {
+            format!("Could not inspect the edit file: {error}")
+        }
+        (Language::ZhCn, editor::EditorError::Exit(status)) => {
+            format!("编辑器异常退出: {status}")
+        }
+        (Language::EnUs, editor::EditorError::Exit(status)) => {
+            format!("Editor exited unsuccessfully: {status}")
+        }
+        (Language::ZhCn, editor::EditorError::Timeout) => "等待编辑器超时，操作已中止".into(),
+        (Language::EnUs, editor::EditorError::Timeout) => "Editor wait timed out; operation cancelled".into(),
+    }
+}
+
+fn localized_editor_status(message: &str) -> &str {
+    if current() == Language::ZhCn {
+        return message;
+    }
+    match message {
+        "编辑器已启动（多标签模式），等待文件保存…" => {
+            "Editor started in multi-tab mode; waiting for the file to be saved…"
+        }
+        "检测到单实例/标签式编辑器，等待文件保存…" => {
+            "Detected a single-instance/tabbed editor; waiting for the file to be saved…"
+        }
+        "等待编辑器超时，操作已中止" => "Editor wait timed out; operation cancelled",
+        "等待保存超时，已中止" => "Save wait timed out; operation cancelled",
+        "检测到启动器型编辑器，等待文件保存（超时后放弃）…" => {
+            "Detected a launcher-style editor; waiting for the file to be saved (will give up on timeout)…"
+        }
+        _ => message,
+    }
+}
+
 fn help_text_en(topic: Option<&str>) -> Option<&'static str> {
     Some(match topic {
         None => {
@@ -681,11 +1041,14 @@ Examples:
             r#"usage: onomedit completion {bash,zsh,pwsh,fish,psc}
 
 Write a completion script to stdout and redirect it to your shell's completion directory.
+Supported shells: bash, zsh, pwsh, fish, and psc.
 
 Examples:
   onomedit completion bash > ~/.local/share/bash-completion/completions/onomedit
   onomedit completion zsh > ~/.zfunc/_onomedit
-  onomedit completion pwsh > "$HOME\Documents\PowerShell\onomedit.ps1""#
+  onomedit completion pwsh > "$HOME\Documents\PowerShell\onomedit.ps1"
+  onomedit completion fish > ~/.config/fish/completions/onomedit.fish
+  onomedit completion psc > "$HOME\Documents\PowerShell\onomedit.psc.ps1""#
         }
         Some("config") => {
             r#"usage: onomedit config <action> ...
@@ -727,16 +1090,26 @@ options:
   --absolute     Edit absolute paths for this run (requires full)
   --multi-tab    Poll a multi-tab editor for saves
   --timeout      Editor wait timeout in seconds
-  --sort-by      Temporary rename order
-  --reverse      Reverse the rename order
+  --sort-by      Temporary rename order: default, name, path, mtime, ctime, size
+  --reverse      Reverse the rename order, or sort in descending order with --sort-by
   -r, --recursive  Insert ** before the final segment of globs without a standalone **
   --depth N      Override the configured depth and expand matched directories
                  The built-in default is 0, which keeps the directory itself.
                  Depth N replaces the directory with entries at levels 1 through N.
-  --exclude      Temporarily exclude path types"#
+  --exclude      Temporarily exclude path types: f/file files, d/dir directories,
+                  l/link symbolic links, r/readonly read-only, h/hidden, s/system;
+                  exclusions are added to the configured exclude.* values.
+
+Examples:
+  onomedit rename a.txt b.txt
+  onomedit rename *.jpg --dry-run
+  onomedit rename "photos/*.jpg" -r --dry-run
+  onomedit rename --no-editor --path-type name
+  onomedit rename *.txt --exclude h d --dry-run
+  find /some/dir -maxdepth 1 | onomedit rename"#
         }
         Some("restore") => {
-            "usage: onomedit restore [--all] [--partial] [--yes]\n\nRestore the latest rename, all history, or entries selected in an editor.\nDefault and --all modes show the entry count and ask for [y/N] confirmation; --yes skips confirmation."
+            "usage: onomedit restore [--all] [--partial] [--yes]\n\nRestore the latest rename, all history, or entries selected in an editor.\nDefault and --all modes show the entry count and ask for [y/N] confirmation; --yes skips confirmation.\n\nExamples:\n  onomedit restore\n  onomedit restore --all\n  onomedit restore --all --yes\n  onomedit restore --partial"
         }
         Some("version") => "usage: onomedit version\n\nShow the version.",
         Some(_) => return None,
@@ -795,7 +1168,7 @@ fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
                     0
                 }
                 Err(error) => {
-                    localized_error(&error);
+                    localized_config_error(&error);
                     1
                 }
             }
@@ -809,7 +1182,7 @@ fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
                 0
             }
             Err(error) => {
-                localized_error(&error);
+                localized_config_error(&error);
                 1
             }
         },
@@ -818,56 +1191,215 @@ fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
 
 fn compatible_config_set_error(key: &str, raw: &str, error: &config::ConfigError) -> String {
     let value = raw.trim();
+    let english = current() == Language::EnUs;
+    if matches!(error, config::ConfigError::UnknownKey(_)) {
+        return if english {
+            format!("Unknown configuration key '{key}'")
+        } else {
+            format!("未知配置键 '{key}'")
+        };
+    }
     if key == "subdirs_depth" && value.parse::<i64>().is_err() {
-        return format!(
-            "invalid literal for int() with base 10: {}",
-            python_quote(value)
-        );
+        return if english {
+            format!(
+                "Configuration value {key} must be an integer: {}",
+                python_quote(raw)
+            )
+        } else {
+            format!("配置项 {key} 需要整数值: {}", python_quote(raw))
+        };
     }
     if key == "editor_timeout" && value.parse::<f64>().is_err() {
-        return format!("could not convert string to float: {}", python_quote(value));
+        return if english {
+            format!(
+                "Configuration value {key} must be a number: {}",
+                python_quote(raw)
+            )
+        } else {
+            format!("配置项 {key} 需要数值: {}", python_quote(raw))
+        };
     }
-    if matches!(key, "auto_rules" | "shell_props") {
-        if let config::ConfigError::Json(json_error) = error {
-            let message = json_error.to_string();
-            if message.starts_with("key must be a string") {
-                let line = json_error.line();
-                let column = json_error.column();
-                let character = json_character_offset(raw, line, column);
-                return format!(
-                    "Expecting property name enclosed in double quotes: line {line} column {column} (char {character})"
-                );
-            }
-            if message.starts_with("EOF while parsing") {
-                let (line, column, character) = json_end_position(raw);
-                return format!("Expecting value: line {line} column {column} (char {character})");
-            }
-            if message.starts_with("trailing comma") || message.starts_with("expected value") {
-                let line = json_error.line();
-                let column = json_error.column();
-                let character = json_character_offset(raw, line, column);
-                return format!("Expecting value: line {line} column {column} (char {character})");
-            }
+    if matches!(key, "auto_rules" | "shell_props")
+        && serde_json::from_str::<serde_json::Value>(raw).is_err()
+    {
+        return if english {
+            format!(
+                "Configuration value {key} must be valid JSON: {}",
+                python_quote(raw)
+            )
+        } else {
+            format!("配置项 {key} 需要有效 JSON: {}", python_quote(raw))
+        };
+    }
+    if key == "auto_rules" {
+        if let Some(message) = localized_rule_validation_error(raw, english) {
+            return message;
         }
     }
-    error.to_string()
+    if key == "language"
+        && matches!(error, config::ConfigError::InvalidValue(message) if message.starts_with("unsupported language "))
+    {
+        return if english {
+            format!(
+                "unsupported language {}; choose from: zh-CN, en-US",
+                python_quote(value)
+            )
+        } else {
+            format!("不支持的语言 {}；可选: zh-CN, en-US", python_quote(value))
+        };
+    }
+    if matches!(error, config::ConfigError::InvalidValue(message) if message == "需要布尔值（true/false/1/0）")
+    {
+        return if english {
+            format!(
+                "expected a boolean (true/false/1/0): {}",
+                python_quote(value)
+            )
+        } else {
+            format!("需要布尔值（true/false/1/0）: {}", python_quote(value))
+        };
+    }
+    if key == "path_type" && !PathType::ALL.contains(&value) {
+        return if english {
+            format!(
+                "path_type {} is not supported; choose from: full, name, stem, ext",
+                python_quote(value)
+            )
+        } else {
+            format!(
+                "path_type {} 不受支持；可选值: full, name, stem, ext",
+                python_quote(value)
+            )
+        };
+    }
+    if key == "sort_by" && !collection::SORT_BY_CHOICES.contains(&value) {
+        return if english {
+            format!(
+                "sort_by {} is not supported; choose from: default, name, path, mtime, ctime, size",
+                python_quote(value)
+            )
+        } else {
+            format!(
+                "sort_by {} 不受支持；可选值: default, name, path, mtime, ctime, size",
+                python_quote(value)
+            )
+        };
+    }
+    if key == "subdirs_depth" && value.parse::<i64>().is_ok_and(|depth| depth < 0) {
+        return if english {
+            "subdirs_depth must be an integer >= 0".into()
+        } else {
+            "subdirs_depth 必须是大于或等于 0 的整数".into()
+        };
+    }
+    if key == "editor_timeout" && value.parse::<f64>().is_ok_and(|seconds| seconds <= 0.0) {
+        return if english {
+            "editor_timeout must be a finite number greater than 0".into()
+        } else {
+            "editor_timeout 必须是大于 0 的有限数值".into()
+        };
+    }
+    match error {
+        config::ConfigError::InvalidValue(message) => {
+            let (english_text, chinese_text) = match message.as_str() {
+                "需要布尔值（true/false/1/0）" => (
+                    "expected a boolean (true/false/1/0)",
+                    "需要布尔值（true/false/1/0）",
+                ),
+                "sort_by must be one of default, name, path, mtime, ctime, size" => (
+                    "sort_by must be one of default, name, path, mtime, ctime, size",
+                    "sort_by 必须是以下值之一: default, name, path, mtime, ctime, size",
+                ),
+                "editor_timeout must be a finite number greater than 0" => (
+                    "editor_timeout must be a finite number greater than 0",
+                    "editor_timeout 必须是大于 0 的有限数值",
+                ),
+                "editor_timeout is out of range" => {
+                    ("editor_timeout is out of range", "editor_timeout 超出范围")
+                }
+                other if other.starts_with("unsupported legacy value for key ") => {
+                    let key = other
+                        .trim_start_matches("unsupported legacy value for key ")
+                        .trim_matches('\'');
+                    return if english {
+                        format!(
+                            "{key} contains an unsupported legacy value; update it with config set"
+                        )
+                    } else {
+                        format!("{key} 包含不支持的旧配置值；请使用 config set 更新")
+                    };
+                }
+                _ => {
+                    if let config::ConfigError::InvalidValue(message) = error {
+                        return localize_config_validation_message(message);
+                    }
+                    return error.to_string();
+                }
+            };
+            if english { english_text } else { chinese_text }.to_owned()
+        }
+        _ => error.to_string(),
+    }
 }
 
-fn json_character_offset(raw: &str, line: usize, column: usize) -> usize {
-    raw.split_inclusive('\n')
-        .take(line.saturating_sub(1))
-        .map(|segment| segment.chars().count())
-        .sum::<usize>()
-        + column.saturating_sub(1)
-}
-
-fn json_end_position(raw: &str) -> (usize, usize, usize) {
-    let line = raw.chars().filter(|ch| *ch == '\n').count() + 1;
-    let column = raw
-        .rsplit('\n')
-        .next()
-        .map_or(1, |last| last.chars().count() + 1);
-    (line, column, raw.chars().count())
+fn localized_rule_validation_error(raw: &str, english: bool) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let rules = value.as_array()?;
+    for rule in rules {
+        let fields = rule.as_object()?;
+        let scope = fields
+            .get("scope")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("name");
+        let reason = if !PathType::ALL.contains(&scope) {
+            Some(if english {
+                format!("Unknown rule scope: {scope}")
+            } else {
+                format!("未知作用字段: {scope}")
+            })
+        } else {
+            let kind = fields
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("replace");
+            if ![
+                "replace",
+                "replace_icase",
+                "regex",
+                "convert",
+                "insert",
+                "env",
+            ]
+            .contains(&kind)
+            {
+                Some(if english {
+                    format!("Unknown rule kind: {kind}")
+                } else {
+                    format!("未知规则种类: {kind}")
+                })
+            } else {
+                let insert_at = fields
+                    .get("insert_at")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("start");
+                (!matches!(insert_at, "start" | "end")).then(|| {
+                    if english {
+                        format!("Unknown insertion position: {insert_at}")
+                    } else {
+                        format!("未知插入位置: {insert_at}")
+                    }
+                })
+            }
+        };
+        if let Some(reason) = reason {
+            return Some(if english {
+                format!("auto_rules contains an invalid rule: {reason}; original JSON: {raw}")
+            } else {
+                format!("auto_rules 包含无效规则: {reason}; 原始 JSON: {raw}")
+            });
+        }
+    }
+    None
 }
 
 fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
@@ -909,7 +1441,7 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
     }
 
     if let Err(error) = config::validate(&settings) {
-        localized_error(&error);
+        localized_config_error(&error);
         return 2;
     }
 
@@ -947,7 +1479,7 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
     let outcome = (|| {
         let session = pipeline
             .prepare(&paths)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| localized_pipeline_error(&error))?;
         if settings.open_editor {
             if settings.editor.trim().is_empty() {
                 return Err(match current() {
@@ -972,10 +1504,10 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
                 signature,
                 settings.multi_tab,
                 config::editor_timeout(settings.editor_timeout)
-                    .map_err(|error| error.to_string())?,
-                |message| output_line!("{message}"),
+                    .map_err(|error| localize_config_validation_message(&error.to_string()))?,
+                |message| output_line!("{}", localized_editor_status(message)),
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| editor_error_text(&error))?;
         }
         pipeline
             .complete(
@@ -983,7 +1515,7 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
                 args.dry_run,
                 Some(RenameLogger::new(config::log_dir())),
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| localized_pipeline_error(&error))
     })();
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -1235,10 +1767,11 @@ fn edit_restore_lines(
         &path,
         signature,
         settings.multi_tab,
-        config::editor_timeout(settings.editor_timeout).map_err(|error| error.to_string())?,
-        |message| output_line!("{message}"),
+        config::editor_timeout(settings.editor_timeout)
+            .map_err(|error| localize_config_validation_message(&error.to_string()))?,
+        |message| output_line!("{}", localized_editor_status(message)),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| editor_error_text(&error))?;
     let contents =
         onomedit_core::edit_file::read_utf8_text(&path).map_err(|error| error.to_string())?;
     let lines: Vec<String> = contents.lines().map(str::to_owned).collect();
@@ -1377,6 +1910,52 @@ mod tests {
         assert!(Cli::try_parse_from(["onomedit", "rename", "a", "--path-type", "bad"]).is_err());
         assert!(Cli::try_parse_from(["onomedit", "completion", "bad"]).is_err());
         assert!(Cli::try_parse_from(["onomedit", "--help"]).is_err());
+    }
+
+    #[test]
+    fn core_business_errors_localize_templates_and_preserve_paths_and_counts() {
+        set_current(Language::EnUs);
+        let line_count =
+            PipelineError::EditFile(onomedit_core::edit_file::EditFileError::LineCount {
+                actual: 3,
+                expected: 2,
+            });
+        assert_eq!(
+            localized_pipeline_error(&line_count),
+            "The edit file has 3 lines for 2 files; operation cancelled to prevent mismatched renames"
+        );
+        let target = PathBuf::from("C:/Temp/target.txt");
+        let source = PathBuf::from("C:/Temp/source.txt");
+        let duplicate =
+            PipelineError::DuplicateTarget(onomedit_core::model::DuplicateTargetError {
+                conflicts: vec![(target, vec![source])],
+            });
+        let message = localized_pipeline_error(&duplicate);
+        assert!(message.starts_with(
+            "Duplicate targets detected; operation cancelled before any rename:\n  Target: C:/Temp/target.txt\n"
+        ));
+        assert!(message.contains("C:/Temp/source.txt"));
+        set_current(Language::ZhCn);
+    }
+
+    #[test]
+    fn absolute_errors_localize_templates_and_windows_namespace_reason() {
+        set_current(Language::EnUs);
+        let error = PipelineError::Absolute(
+            r#"第 4 行: "C:\source.txt" -> "\\?\C:\bad.txt": 路径使用了 Windows 设备或扩展命名空间"#.into(),
+        );
+
+        assert_eq!(
+            localized_absolute_error(
+                match &error {
+                    PipelineError::Absolute(message) => message,
+                    _ => unreachable!(),
+                },
+                Language::EnUs,
+            ),
+            r#"Line 4: "C:\source.txt" -> "\\?\C:\bad.txt": Path uses a Windows device or extended namespace"#
+        );
+        set_current(Language::ZhCn);
     }
 
     #[test]
