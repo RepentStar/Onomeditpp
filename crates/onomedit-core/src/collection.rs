@@ -44,8 +44,13 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
             path.exists()
         }
     };
+    let is_directory = |path: &Path| path.is_dir() && !(absolute && is_link(path));
     for raw in raw_paths {
         if has_magic(raw) {
+            let recursive_glob = recursive
+                || Path::new(raw)
+                    .components()
+                    .any(|part| part.as_os_str() == "**");
             let mut pattern = normalize_glob(raw);
             if recursive
                 && !Path::new(raw)
@@ -64,14 +69,20 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
                 // Match explicit starting directories, then use `**/*` for descendants.
                 if !base.is_empty() {
                     if let Ok(matches) = glob_with(base, options) {
-                        output.extend(matches.filter_map(Result::ok).filter(|path| exists(path)));
+                        output.extend(matches.filter_map(Result::ok).filter(|path| {
+                            exists(path) && (!recursive_glob || !is_directory(path))
+                        }));
                     }
                 }
                 let end = pattern.trim_end_matches(std::path::is_separator).len();
                 pattern.insert_str(end, "/*");
             }
             if let Ok(matches) = glob_with(&pattern, options) {
-                output.extend(matches.filter_map(Result::ok).filter(|path| exists(path)));
+                output.extend(
+                    matches
+                        .filter_map(Result::ok)
+                        .filter(|path| exists(path) && (!recursive_glob || !is_directory(path))),
+                );
             }
         } else {
             let path = PathBuf::from(raw);
@@ -487,6 +498,63 @@ mod tests {
     }
 
     #[test]
+    fn recursive_globs_exclude_directories_but_keep_non_recursive_and_explicit_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let matching_dir = root.join("report-folder.docx");
+        fs::create_dir_all(&matching_dir).unwrap();
+        let root_file = root.join("report-root.docx");
+        let nested_file = matching_dir.join("report-nested.docx");
+        fs::write(&root_file, "content").unwrap();
+        fs::write(&nested_file, "content").unwrap();
+
+        let cases = [("report*.docx", true), ("**/report*.docx", false)];
+        for (pattern, recursive) in cases {
+            let paths = collect_paths(
+                &[root.join(pattern).to_string_lossy().into_owned()],
+                recursive,
+            );
+            assert_eq!(
+                paths.iter().cloned().collect::<HashSet<_>>(),
+                HashSet::from([root_file.clone(), nested_file.clone()])
+            );
+            assert_eq!(paths.len(), 2);
+        }
+
+        let ordinary_glob = collect_paths(&[root.join("*").to_string_lossy().into_owned()], false);
+        assert!(ordinary_glob.contains(&matching_dir));
+        assert!(
+            collect_paths(&[matching_dir.to_string_lossy().into_owned()], true)
+                .contains(&matching_dir)
+        );
+    }
+
+    #[test]
+    fn absolute_recursive_globs_preserve_directory_symlink_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let real_dir = root.join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let file = real_dir.join("file.txt");
+        fs::write(&file, "content").unwrap();
+        let link = root.join("linked-dir");
+        #[cfg(unix)]
+        let result = std::os::unix::fs::symlink(&real_dir, &link);
+        #[cfg(windows)]
+        let result = std::os::windows::fs::symlink_dir(&real_dir, &link);
+        if let Err(error) = result {
+            eprintln!("directory symlink unavailable: {error}");
+            return;
+        }
+
+        let paths =
+            collect_absolute_paths(&[root.join("**").to_string_lossy().into_owned()], false);
+        assert!(paths.contains(&link));
+        assert!(paths.contains(&file));
+        assert!(!paths.contains(&real_dir));
+    }
+
+    #[test]
     fn globstars_recurse_only_as_whole_segments() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -494,14 +562,14 @@ mod tests {
         for name in ["root.txt", "sub/one.txt", "sub/deep/two.txt"] {
             fs::write(root.join(name), "content").unwrap();
         }
-        let descendants = &["sub", "sub/deep", "sub/deep/two.txt", "sub/one.txt"];
+        let files = &["sub/deep/two.txt", "sub/one.txt"];
         let cases: &[(&str, bool, &[&str])] = &[
             ("**.txt", false, &["root.txt"]),
             ("**/sub/*.txt", true, &["sub/one.txt"]),
-            ("sub/**", false, descendants),
-            ("sub/**/**", false, descendants),
-            ("s?b/**/", false, &["sub", "sub/deep"]),
-            ("s?b/*/", true, &["sub/deep"]),
+            ("sub/**", false, files),
+            ("sub/**/**", false, files),
+            ("s?b/**/", false, &[]),
+            ("s?b/*/", true, &[]),
             #[cfg(windows)]
             (r"sub\**\*.txt", false, &["sub/one.txt", "sub/deep/two.txt"]),
         ];

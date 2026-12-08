@@ -739,30 +739,23 @@ fn rename_globs_and_depth_select_the_expected_paths() {
         (&["./**/*.txt"], all_text),
         (&["./**.txt"], &["root.txt"]),
         (&["-r", "*.txt"], all_text),
+        (&["--recursive", "*.txt"], all_text),
         (&["-r", "./sub/*.txt"], &["sub/one.txt", "sub/deep/two.txt"]),
         (&["-r", "./**/sub/*.txt"], &["sub/one.txt"]),
         (&["./**/*.txt", "--depth", "0"], all_text),
         (&["-r", "./sub"], &["sub"]),
         (&["./sub", "--depth", "1"], direct_children),
-        (
-            &["./sub/**"],
-            &["sub", "sub/one.txt", "sub/deep", "sub/deep/two.txt"],
-        ),
+        (&["./sub/**"], &["sub/one.txt", "sub/deep/two.txt"]),
         (
             &["**"],
-            &[
-                "root.txt",
-                "notes.md",
-                "sub",
-                "sub/one.txt",
-                "sub/deep",
-                "sub/deep/two.txt",
-            ],
+            &["root.txt", "notes.md", "sub/one.txt", "sub/deep/two.txt"],
         ),
     ];
     for &(args, paths) in cases {
         check(args, paths);
     }
+    assert!(root.join("sub").is_dir());
+    assert!(root.join("sub/deep").is_dir());
 
     for (key, value) in [("subdirs_depth", "2"), ("expand_subdirs", "false")] {
         assert!(
