@@ -4,8 +4,8 @@
       "name": "version",
       "args": ["version"],
       "exit_code": 0,
-      "stdout": "onomedit R0.1.4\n",
-      "stdout_windows": "onomedit R0.1.4\r\n",
+      "stdout": "onomedit R0.2.0\n",
+      "stdout_windows": "onomedit R0.2.0\r\n",
       "stderr": ""
     },
     {
