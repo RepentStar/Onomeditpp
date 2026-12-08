@@ -115,7 +115,8 @@ pub fn launch_and_wait(
             command: editor_command.into(),
             source,
         })?;
-    if multi_tab || uses_save_polling(&executable) {
+    let foreground_process_editor = is_foreground_process_editor(&executable);
+    if !foreground_process_editor && (multi_tab || uses_save_polling(&executable)) {
         if multi_tab {
             on_status("编辑器已启动（多标签模式），等待文件保存…");
         } else {
@@ -148,7 +149,10 @@ pub fn launch_and_wait(
             if !status.success() {
                 return Err(EditorError::Exit(status));
             }
-            if started.elapsed() < QUICK_EXIT && signature(edit_path)? == original_signature {
+            if !foreground_process_editor
+                && started.elapsed() < QUICK_EXIT
+                && signature(edit_path)? == original_signature
+            {
                 on_status("检测到启动器型编辑器，等待文件保存（超时后放弃）…");
                 return poll_save(
                     edit_path,
@@ -177,6 +181,15 @@ fn uses_save_polling(executable: &Path) -> bool {
         .to_string_lossy()
         .to_ascii_lowercase();
     SAVE_POLL_EDITORS.contains(&name.as_str())
+}
+
+fn is_foreground_process_editor(executable: &Path) -> bool {
+    let name = executable
+        .file_stem()
+        .unwrap_or(executable.as_os_str())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    matches!(name.as_str(), "nvim" | "vim")
 }
 
 fn poll_save(
@@ -394,6 +407,30 @@ mod tests {
             assert!(
                 !uses_save_polling(Path::new(editor)),
                 "{editor} should wait for its process"
+            );
+        }
+    }
+
+    #[test]
+    fn vim_and_neovim_are_foreground_process_editors() {
+        for editor in [
+            "nvim",
+            "nvim.exe",
+            "Nvim.EXE",
+            Path::new("Editors").join("nvim").to_str().unwrap(),
+            Path::new("Editors").join("VIM.EXE").to_str().unwrap(),
+            "/usr/bin/nvim",
+            "/usr/bin/vim",
+        ] {
+            assert!(
+                is_foreground_process_editor(Path::new(editor)),
+                "{editor} should wait for its foreground process"
+            );
+        }
+        for editor in ["nano", "emacsclient", "code.exe"] {
+            assert!(
+                !is_foreground_process_editor(Path::new(editor)),
+                "{editor} should not be classified as a foreground terminal editor"
             );
         }
     }

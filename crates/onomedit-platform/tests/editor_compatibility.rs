@@ -159,6 +159,49 @@ fn launcher_and_save_polling_share_the_original_timeout() {
 }
 
 #[test]
+fn vim_and_neovim_use_process_exit_even_after_quick_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let executable = root.path().join("Nvim.EXE");
+    fs::copy(test_editor(), &executable).expect("copy fake editor as Neovim");
+
+    for (mode, multi_tab, expected_content) in [
+        ("exit", false, "original"),
+        ("exit", true, "original"),
+        ("set", false, "edited\n"),
+    ] {
+        let edit_path = root.path().join(format!("{mode}-{multi_tab}.txt"));
+        fs::write(&edit_path, "original").unwrap();
+        let before = onomedit_core::edit_file::signature(&edit_path).unwrap();
+        let command = if mode == "set" {
+            format!(
+                "{} set 1 edited",
+                command_arg(&executable.to_string_lossy())
+            )
+        } else {
+            format!("{} exit", command_arg(&executable.to_string_lossy()))
+        };
+
+        onomedit_platform::editor::launch_and_wait(
+            &command,
+            &edit_path,
+            before,
+            multi_tab,
+            // Keep the deadline below QUICK_EXIT while allowing the fake
+            // process to start under the load of the full workspace suite.
+            Duration::from_millis(1500),
+            |_| {},
+        )
+        .unwrap_or_else(|error| panic!("{mode} multi_tab={multi_tab}: {error}"));
+
+        assert_eq!(
+            fs::read_to_string(&edit_path).unwrap(),
+            expected_content,
+            "{mode} multi_tab={multi_tab}"
+        );
+    }
+}
+
+#[test]
 fn save_first_observed_after_the_deadline_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("edit.txt");
