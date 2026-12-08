@@ -152,16 +152,14 @@
       "expected": {
         "items": [
           "album/first 01.txt",
-          "album/sub",
           "album/sub/deep",
           "album/sub/second.txt"
         ],
-        "edit_lines": ["first 01.txt", "sub", "deep", "second.txt"],
+        "edit_lines": ["first 01.txt", "deep", "second.txt"],
         "pairs": [
           {"old": "album/first 01.txt", "new": "album/item_01.txt"},
-          {"old": "album/sub", "new": "album/item_02"},
-          {"old": "album/sub/deep", "new": "album/sub/item_03"},
-          {"old": "album/sub/second.txt", "new": "album/sub/item_04.txt"}
+          {"old": "album/sub/deep", "new": "album/sub/item_02"},
+          {"old": "album/sub/second.txt", "new": "album/sub/item_03.txt"}
         ]
       }
     },

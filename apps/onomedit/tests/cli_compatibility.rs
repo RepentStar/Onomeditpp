@@ -768,7 +768,7 @@ fn rename_globs_and_depth_select_the_expected_paths() {
     check(&["./sub", "--depth", "1"], direct_children);
     check(
         &["./sub", "--depth", "2"],
-        &["sub/one.txt", "sub/deep", "sub/deep/two.txt"],
+        &["sub/one.txt", "sub/deep/two.txt"],
     );
     check(&["./sub"], &["sub"]);
 }

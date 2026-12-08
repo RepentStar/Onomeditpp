@@ -272,8 +272,10 @@ impl OnomeditApp {
         } else {
             items
         };
+        let items = collection::apply_excludes(items, &self.config.exclude);
+        let items = collection::dedupe_items(items);
         self.shown_paths = collection::sort_items(
-            collection::apply_excludes(collection::dedupe_items(items), &self.config.exclude),
+            collection::filter_overlapping_directories(items),
             &self.config.sort_by,
             self.config.sort_reverse,
         )
@@ -1259,6 +1261,33 @@ mod tests {
             close_at: None,
             alert: None,
         }
+    }
+
+    #[test]
+    fn refresh_paths_filters_directories_with_selected_descendants() {
+        let root = tempfile::tempdir().unwrap();
+        let album = root.path().join("album");
+        fs::create_dir_all(album.join("trip/raw")).unwrap();
+        for relative in ["cover.jpg", "trip/day1.jpg", "trip/raw/image.tif"] {
+            fs::write(album.join(relative), relative).unwrap();
+        }
+        let mut app = test_app();
+        app.raw_paths = vec![album.clone()];
+        app.expand_subdirs = true;
+        app.depth = 2;
+
+        app.refresh_paths();
+
+        assert_eq!(
+            app.shown_paths
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from([
+                album.join("cover.jpg"),
+                album.join("trip").join("day1.jpg"),
+                album.join("trip").join("raw"),
+            ])
+        );
     }
 
     #[test]

@@ -203,6 +203,65 @@ pub fn dedupe_items(items: Vec<PathItem>) -> Vec<PathItem> {
         .collect()
 }
 
+pub fn filter_overlapping_directories(items: Vec<PathItem>) -> Vec<PathItem> {
+    let identities: Vec<_> = items
+        .iter()
+        .map(|item| candidate_path_keys(item.full()))
+        .collect();
+    let lexical_directories: HashSet<_> = identities
+        .iter()
+        .zip(&items)
+        .filter(|(_, item)| item.is_dir())
+        .map(|(keys, _)| keys.0.clone())
+        .collect();
+    let resolved_directories: HashSet<_> = identities
+        .iter()
+        .zip(&items)
+        .filter(|(_, item)| item.is_dir())
+        .map(|(keys, _)| keys.1.clone())
+        .collect();
+    let mut lexical_overlaps = HashSet::new();
+    let mut resolved_overlaps = HashSet::new();
+    for (lexical, resolved) in &identities {
+        lexical_overlaps.extend(
+            Path::new(lexical)
+                .ancestors()
+                .skip(1)
+                .map(path_key)
+                .filter(|ancestor| lexical_directories.contains(ancestor)),
+        );
+        resolved_overlaps.extend(
+            Path::new(resolved)
+                .ancestors()
+                .skip(1)
+                .map(path_key)
+                .filter(|ancestor| resolved_directories.contains(ancestor)),
+        );
+    }
+    items
+        .into_iter()
+        .zip(identities)
+        .filter(|(item, (lexical, resolved))| {
+            !item.is_dir()
+                || !lexical_overlaps.contains(lexical) && !resolved_overlaps.contains(resolved)
+        })
+        .map(|(item, _)| item)
+        .collect()
+}
+
+fn candidate_path_keys(path: &Path) -> (String, String) {
+    let lexical = PathBuf::from(path_key(path));
+    let resolved_entry = match lexical.file_name() {
+        Some(name) => lexical
+            .parent()
+            .and_then(|parent| fs::canonicalize(parent).ok())
+            .unwrap_or_else(|| lexical.parent().unwrap_or_else(|| Path::new("")).to_owned())
+            .join(name),
+        None => lexical.clone(),
+    };
+    (path_key(&lexical), path_key(&resolved_entry))
+}
+
 pub fn path_key(path: &Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_owned()
@@ -650,5 +709,95 @@ mod tests {
         assert!(!depth_one.iter().any(|item| item.name() == "b.txt"));
         let duplicate = PathItem::new(dir.path().join("a.txt"));
         assert_eq!(dedupe_items(vec![duplicate.clone(), duplicate]).len(), 1);
+    }
+
+    #[test]
+    fn overlapping_directory_filter_uses_component_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("foo");
+        let child = parent.join("bar");
+        let sibling = dir.path().join("foobar");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let file = child.join("image.tif");
+        fs::write(&file, "image").unwrap();
+        let items = vec![
+            PathItem::new(&parent),
+            PathItem::new(&child),
+            PathItem::new(&file),
+            PathItem::new(&sibling),
+        ];
+
+        let filtered = filter_overlapping_directories(items);
+
+        assert_eq!(
+            filtered.iter().map(PathItem::full).collect::<Vec<_>>(),
+            [&file, &sibling]
+        );
+    }
+
+    #[test]
+    fn overlapping_directory_filter_keeps_boundary_and_independent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let boundary = dir.path().join("boundary");
+        let independent = dir.path().join("independent");
+        fs::create_dir(&boundary).unwrap();
+        fs::create_dir(&independent).unwrap();
+        fs::write(boundary.join("not-selected.txt"), "content").unwrap();
+        let items = vec![PathItem::new(&boundary), PathItem::new(&independent)];
+
+        assert_eq!(filter_overlapping_directories(items.clone()), items);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn overlapping_directory_filter_recognizes_symlink_parent_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let child = real.join("child.txt");
+        fs::write(&child, "content").unwrap();
+        let alias = dir.path().join("alias");
+        #[cfg(unix)]
+        let result = std::os::unix::fs::symlink(&real, &alias);
+        #[cfg(windows)]
+        let result = std::os::windows::fs::symlink_dir(&real, &alias);
+        if result.is_err() {
+            eprintln!("directory symlink unavailable: {:?}", result.err());
+            return;
+        }
+
+        let real_directory = PathItem::new(&real);
+        let aliased_child = PathItem::new(alias.join("child.txt"));
+        assert_eq!(
+            filter_overlapping_directories(vec![real_directory, aliased_child.clone(),]),
+            [aliased_child]
+        );
+
+        let alias_directory = PathItem::new(&alias);
+        let real_child = PathItem::new(&child);
+        assert_eq!(
+            filter_overlapping_directories(vec![alias_directory.clone(), real_child.clone()]),
+            [alias_directory, real_child]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlapping_directory_filter_uses_case_insensitive_windows_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("Parent");
+        let child = parent.join("Child");
+        fs::create_dir_all(&child).unwrap();
+        let lowercase_child = PathBuf::from(format!(
+            "{}\\child",
+            parent.to_string_lossy().to_lowercase()
+        ));
+        let items = vec![PathItem::new(&parent), PathItem::new(&lowercase_child)];
+
+        let filtered = filter_overlapping_directories(items);
+
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].full(), lowercase_child);
     }
 }

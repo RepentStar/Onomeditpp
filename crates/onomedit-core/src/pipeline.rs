@@ -175,6 +175,7 @@ impl RenamePipeline {
         } else {
             items = collection::dedupe_items(items);
         }
+        items = collection::filter_overlapping_directories(items);
         items = collection::sort_items(items, &self.config.sort_by, self.config.sort_reverse);
         if items.is_empty() {
             return Err(PipelineError::NoFilesAfterExclude);
@@ -1997,5 +1998,118 @@ mod tests {
         let result = pipeline.prepare(&[dir.path().to_string_lossy().into_owned()]);
         assert!(matches!(result, Err(PipelineError::NonUtf8Path)));
         assert_eq!(fs::read(&child).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn prepare_filters_directories_with_selected_descendants_at_each_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path().join("album");
+        fs::create_dir_all(album.join("trip/raw")).unwrap();
+        for relative in ["cover.jpg", "trip/day1.jpg", "trip/raw/image.tif"] {
+            fs::write(album.join(relative), relative).unwrap();
+        }
+        let expected = [
+            vec!["album"],
+            vec!["album/trip", "album/cover.jpg"],
+            vec!["album/trip/raw", "album/trip/day1.jpg", "album/cover.jpg"],
+            vec![
+                "album/cover.jpg",
+                "album/trip/day1.jpg",
+                "album/trip/raw/image.tif",
+            ],
+        ];
+
+        for (depth, expected) in expected.iter().enumerate() {
+            let pipeline = RenamePipeline::new(Config {
+                open_editor: false,
+                expand_subdirs: true,
+                subdirs_depth: depth as i32,
+                ..Config::default()
+            });
+            let session = pipeline
+                .prepare(&[album.to_string_lossy().into_owned()])
+                .unwrap();
+            let actual: HashSet<_> = session
+                .items
+                .iter()
+                .map(|item| {
+                    item.full()
+                        .strip_prefix(dir.path())
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                expected.iter().map(|path| path.to_string()).collect()
+            );
+        }
+    }
+
+    #[test]
+    fn excluded_descendant_does_not_suppress_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let child = root.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("excluded.txt"), "content").unwrap();
+        let mut config = Config {
+            open_editor: false,
+            expand_subdirs: true,
+            subdirs_depth: 2,
+            ..Config::default()
+        };
+        config.exclude.files = true;
+
+        let session = RenamePipeline::new(config)
+            .prepare(&[root.to_string_lossy().into_owned()])
+            .unwrap();
+
+        assert_eq!(session.items.len(), 1);
+        assert_eq!(session.items[0].full(), child);
+    }
+
+    #[test]
+    fn execution_plan_keeps_children_when_parent_directory_is_filtered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("album");
+        let child = root.join("trip");
+        fs::create_dir_all(&child).unwrap();
+        let cover = root.join("cover.txt");
+        let photo = child.join("photo.txt");
+        fs::write(&cover, "cover").unwrap();
+        fs::write(&photo, "photo").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            expand_subdirs: true,
+            subdirs_depth: 2,
+            auto_rules: vec![Rule {
+                scope: PathType::Stem,
+                kind: "replace".into(),
+                find: "photo".into(),
+                replace: "renamed-photo".into(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        });
+
+        let outcome = pipeline
+            .run_direct(
+                &[
+                    root.to_string_lossy().into_owned(),
+                    child.to_string_lossy().into_owned(),
+                ],
+                false,
+                None,
+            )
+            .unwrap();
+
+        let old_paths: HashSet<_> = outcome.pairs.iter().map(|pair| pair.old.clone()).collect();
+        assert_eq!(old_paths, HashSet::from([cover, photo.clone()]));
+        let renamed = child.join("renamed-photo.txt");
+        assert_eq!(outcome.result.success, [(photo.clone(), renamed.clone())]);
+        assert!(child.is_dir() && !photo.exists());
+        assert_eq!(fs::read(renamed).unwrap(), b"photo");
     }
 }
