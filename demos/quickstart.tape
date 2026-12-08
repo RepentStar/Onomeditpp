@@ -41,17 +41,19 @@ Sleep 600ms
 Enter
 Sleep 4000ms
 
-Type ":%s/photo-a/旅行-001/"
-Sleep 400ms
-Enter
+# 用块编辑把三行统一成相同的初始名称，再递增末尾编号。
+Type "gg0"
+Ctrl+Q
+Type "jj6lc"
+Type "旅行-000"
+Escape
 Sleep 800ms
-Type ":%s/photo-b/旅行-002/"
-Sleep 400ms
-Enter
-Sleep 800ms
-Type ":%s/photo-c/旅行-003/"
-Sleep 400ms
-Enter
+Type "gg0lll"
+Ctrl+Q
+Type "jj2l"
+Type "g"
+Ctrl+A
+Escape
 Sleep 1500ms
 
 Type ":wq"

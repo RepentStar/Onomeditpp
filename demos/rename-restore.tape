@@ -33,9 +33,12 @@ Sleep 600ms
 Enter
 Sleep 4000ms
 
-Type ":%s/draft/final/"
-Sleep 500ms
-Enter
+# 块选中三行共有的 draft 前缀，一次替换为 final。
+Type "gg0"
+Ctrl+Q
+Type "jj4lc"
+Type "final"
+Escape
 Sleep 1200ms
 
 Type ":wq"

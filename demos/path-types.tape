@@ -33,9 +33,14 @@ Sleep 600ms
 Enter
 Sleep 4000ms
 
-Type ":%s/.gz/.zip/"
+Type "ggcc"
 Sleep 500ms
-Enter
+Type ".zip"
+Escape
+Sleep 400ms
+Type "jcc"
+Type ".zip"
+Escape
 Sleep 1200ms
 
 Type ":wq"
