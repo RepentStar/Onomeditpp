@@ -211,6 +211,35 @@ impl RenameLogger {
         read_pairs(&self.history_path)
     }
 
+    pub fn clear_history(&self) -> io::Result<()> {
+        let _operation = self.lock_operation()?;
+        for name in [
+            "last.log",
+            "history.log",
+            "history.1.log",
+            "history.2.log",
+            "history.3.log",
+            "history.4.log",
+            "history.5.log",
+            "error.log",
+            "identity.jsonl",
+            "undo.json",
+        ] {
+            let path = self.log_dir.join(name);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{}: {error}", path.display()),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn read_checked(&self, all: bool) -> io::Result<Vec<(PathBuf, PathBuf)>> {
         read_pairs_checked(if all {
             &self.history_path
@@ -1125,5 +1154,65 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(identities, [entry_identity(&b).unwrap()]);
         assert!(logger.log_dir.join("history.1.log").exists());
+    }
+
+    #[test]
+    fn clear_history_removes_only_history_targets_and_preserves_lock_and_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        let targets = [
+            "last.log",
+            "history.log",
+            "history.1.log",
+            "history.2.log",
+            "history.3.log",
+            "history.4.log",
+            "history.5.log",
+            "error.log",
+            "identity.jsonl",
+            "undo.json",
+        ];
+        for name in targets {
+            fs::write(logger.log_dir.join(name), "data").unwrap();
+        }
+        let lock = logger.log_dir.join("operation.lock");
+        fs::write(&lock, "lock-data").unwrap();
+        fs::write(logger.log_dir.join("unrelated.txt"), "keep").unwrap();
+
+        logger.clear_history().unwrap();
+
+        for name in targets {
+            assert!(!logger.log_dir.join(name).exists(), "{name} remains");
+        }
+        assert_eq!(fs::read(&lock).unwrap(), b"lock-data");
+        assert_eq!(
+            fs::read(logger.log_dir.join("unrelated.txt")).unwrap(),
+            b"keep"
+        );
+        assert!(logger.log_dir.is_dir());
+    }
+
+    #[test]
+    fn clear_history_succeeds_when_targets_are_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        logger.clear_history().unwrap();
+        assert!(logger.log_dir.is_dir());
+        assert!(logger.log_dir.join("operation.lock").is_file());
+    }
+
+    #[test]
+    fn clear_history_error_names_failing_target_path() {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::create_dir(logger.log_dir.join("last.log")).unwrap();
+        let error = logger.clear_history().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&logger.last_path.display().to_string())
+        );
     }
 }

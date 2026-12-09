@@ -81,6 +81,8 @@ enum Command {
     History {
         #[arg(long)]
         all: bool,
+        #[command(subcommand)]
+        action: Option<HistoryAction>,
     },
     /// 启动图形界面
     #[command(disable_help_flag = true)]
@@ -93,6 +95,16 @@ enum Command {
     Completion {
         #[arg(value_parser = completion::SHELLS)]
         shell: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HistoryAction {
+    /// 清空重命名历史
+    #[command(disable_help_flag = true)]
+    Clear {
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -242,7 +254,10 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
         Command::Rename(args) if args.help => command_help(Some("rename")),
         Command::Rename(args) => command_rename(args, settings),
         Command::Restore { all, partial, yes } => command_restore(all, partial, yes, &settings),
-        Command::History { all } => command_history(all),
+        Command::History { all, action } => match action {
+            Some(HistoryAction::Clear { yes }) => command_history_clear(yes),
+            None => command_history(all),
+        },
         Command::Gui => {
             if gui_available {
                 launch_gui()
@@ -684,15 +699,20 @@ positional arguments:
         }
         Some("history") => {
             r#"usage: onomedit history [--all]
+       onomedit history clear [--yes]
 
-显示重命名记录（旧路径<-->新路径）；--all 显示全部历史。
+显示重命名记录；clear 清空重命名历史。
 
 options:
   --all  查看全部历史
+  clear  清空历史
+  --yes  跳过清空确认
 
 示例:
   onomedit history
-  onomedit history --all"#
+  onomedit history --all
+  onomedit history clear
+  onomedit history clear --yes"#
         }
         Some("rename") => {
             r#"usage: onomedit rename [--dry-run] [--no-editor]
@@ -1070,7 +1090,7 @@ Examples:
             "usage: onomedit help [topic]\n\ntopic  Command name (for example rename or restore)"
         }
         Some("history") => {
-            "usage: onomedit history [--all]\n\nShow rename records; --all shows all history."
+            "usage: onomedit history [--all]\n       onomedit history clear [--yes]\n\nShow rename records; clear removes rename history.\n\nOptions:\n  --all  Show all history\n  clear  Clear history\n  --yes  Skip clear confirmation\n\nExamples:\n  onomedit history\n  onomedit history --all\n  onomedit history clear\n  onomedit history clear --yes"
         }
         Some("rename") => {
             r#"usage: onomedit rename [--dry-run] [--no-editor]
@@ -1823,6 +1843,45 @@ fn command_history(all: bool) -> i32 {
         }
     }
     0
+}
+
+fn command_history_clear(yes: bool) -> i32 {
+    if !yes {
+        match current() {
+            Language::ZhCn => print!("确认清空历史? [y/N] "),
+            Language::EnUs => print!("Clear history? [y/N] "),
+        }
+        if let Err(error) = io::stdout().flush() {
+            localized_error(&error);
+            return 1;
+        }
+        let mut response = String::new();
+        if let Err(error) = io::stdin().read_line(&mut response) {
+            localized_error(&error);
+            return 1;
+        }
+        if !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            match current() {
+                Language::ZhCn => output_line!("已取消清空历史"),
+                Language::EnUs => output_line!("History clear cancelled"),
+            }
+            return 0;
+        }
+    }
+    let logger = RenameLogger::new(config::log_dir());
+    match logger.clear_history() {
+        Ok(()) => {
+            match current() {
+                Language::ZhCn => output_line!("历史记录已清空"),
+                Language::EnUs => output_line!("History cleared"),
+            }
+            0
+        }
+        Err(error) => {
+            localized_error(&error);
+            1
+        }
+    }
 }
 
 fn pipe_hint() -> &'static str {

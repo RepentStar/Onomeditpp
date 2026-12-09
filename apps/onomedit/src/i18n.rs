@@ -135,6 +135,11 @@ impl Language {
 }
 
 pub const CLI_TRANSLATIONS: &[(&str, &str)] = &[
+    ("确认清空历史? [y/N]", "Clear history? [y/N]"),
+    ("已取消清空历史", "History clear cancelled"),
+    ("历史记录已清空", "History cleared"),
+    ("清空历史", "Clear history"),
+    ("跳过清空确认", "Skip clear confirmation"),
     (
         "没有可处理的文件（路径不存在或剪贴板为空）",
         "No files to process (paths do not exist or the clipboard is empty)",

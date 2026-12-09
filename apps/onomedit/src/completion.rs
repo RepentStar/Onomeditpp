@@ -26,7 +26,10 @@ _onomedit()
             ;;
 
         history)
-            comps="--all"
+            case "$prev" in
+                clear) comps="--yes" ;;
+                *) comps="--all clear" ;;
+            esac
             ;;
 
         help)
@@ -104,7 +107,11 @@ _onomedit() {
             _arguments -s '--all[恢复全部历史]' '--partial[编辑器筛选日志行]' '--yes[跳过恢复确认]'
             ;;
         history)
-            _arguments -s '--all[查看全部历史]'
+            if [[ "$words[3]" == clear ]]; then
+                _arguments -s '--yes[跳过清空确认]'
+            else
+                _arguments -s '--all[查看全部历史]' '1:操作:(clear)'
+            fi
             ;;
         config)
             _arguments -s                 'set:设置配置项'                 'set-editor:设置编辑器'                 'reset:重置默认配置'
@@ -174,7 +181,10 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
                   '--timeout','--depth','--sort-by','--exclude','--path-type'
           }
           'restore' { $candidates = '--all','--partial','--yes' }
-          'history' { $candidates = '--all' }
+          'history' {
+              if ($tokens.Count -gt 2 -and $tokens[2] -eq 'clear') { $candidates = '--yes' }
+              else { $candidates = '--all','clear' }
+          }
           'config'  { $candidates = 'set','set-editor','reset' }
           'completion' { $candidates = 'bash','zsh','pwsh','fish','psc' }
           'help'    { $candidates = '@@COMMANDS@@'.Split(' ') }
@@ -217,6 +227,8 @@ complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l partial -d '
 complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l yes -d '--yes'
 
 complete -c onomedit -f -n '__fish_seen_subcommand_from history' -l all -d '--all'
+complete -c onomedit -f -n '__fish_seen_subcommand_from history; and not __fish_seen_subcommand_from clear' -a 'clear' -d '清空历史'
+complete -c onomedit -f -n '__fish_seen_subcommand_from history; and __fish_seen_subcommand_from clear' -l yes -d '跳过清空确认'
 
 
 complete -c onomedit -f -n '__fish_seen_subcommand_from config' -a 'set set-editor reset'
@@ -320,7 +332,13 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
         ''           { $candidates = $commands }
         'rename'     { $candidates = $renameOpts }
         'restore'    { $candidates = @(@{ name='--all'; tip='恢复全部历史' }, @{ name='--partial'; tip='用编辑器筛选日志行' }, @{ name='--yes'; tip='跳过恢复确认' }) }
-        'history'    { $candidates = @(@{ name='--all'; tip='查看全部历史' }) }
+        'history'    {
+            if ($tokens.Count -gt 2 -and $tokens[2] -eq 'clear') {
+                $candidates = @(@{ name='--yes'; tip='跳过清空确认' })
+            } else {
+                $candidates = @(@{ name='--all'; tip='查看全部历史' }, @{ name='clear'; tip='清空历史' })
+            }
+        }
         'config'     { $candidates = @(@{ name='set'; tip='设置配置项' }, @{ name='set-editor'; tip='设置编辑器' }, @{ name='reset'; tip='重置默认配置' }) }
         'completion' { $candidates = @(
             @{ name='bash'; tip='生成 bash 补全' }
@@ -524,6 +542,9 @@ pub fn generate(shell: &str) -> Option<String> {
         ("类型", "type"),
         ("键", "key"),
         ("查看全部历史", "View all history"),
+        ("跳过清空确认", "Skip clear confirmation"),
+        ("清空历史", "Clear history"),
+        ("操作", "action"),
         ("恢复全部历史", "Restore all history"),
         ("编辑器筛选日志行", "Select log entries in the editor"),
         ("跳过恢复确认", "Skip restore confirmation"),
@@ -597,6 +618,7 @@ mod tests {
                 assert!(script.contains(command), "{shell} omitted {command}");
             }
             assert!(script.contains("--yes"), "{shell} omitted --yes");
+            assert!(script.contains("clear"), "{shell} omitted history clear");
             assert!(!script.as_bytes().windows(2).any(|bytes| bytes == b"\r\n"));
             if shell == "fish" {
                 assert!(script.contains("-l recursive"));
@@ -612,6 +634,20 @@ mod tests {
             }
         }
         let bash = generate("bash").unwrap();
+        assert!(bash.contains(
+            "history)\n            case \"$prev\" in\n                clear) comps=\"--yes\""
+        ));
+        let zsh = generate("zsh").unwrap();
+        assert!(zsh.contains("1:操作:(clear)"));
+        assert!(zsh.contains("--yes[跳过清空确认]"));
+        let pwsh = generate("pwsh").unwrap();
+        assert!(pwsh.contains("$tokens[2] -eq 'clear'"));
+        let fish = generate("fish").unwrap();
+        assert!(fish.contains("-a 'clear' -d '"));
+        assert!(fish.contains("__fish_seen_subcommand_from clear' -l yes"));
+        let psc = generate("psc").unwrap();
+        assert!(psc.contains("name='clear'; tip='"));
+        assert!(psc.contains("name='--yes'; tip='"));
         for value in ["full", "name", "stem", "ext", "mtime", "readonly", "system"] {
             assert!(bash.contains(value));
         }

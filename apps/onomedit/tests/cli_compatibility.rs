@@ -193,6 +193,73 @@ fn localized_config(root: &Path, language: &str, extra: serde_json::Value) -> Pa
 }
 
 #[test]
+fn history_clear_confirms_cancels_handles_eof_and_supports_yes() {
+    for (language, prompt, cancelled, success) in [
+        (
+            "zh-CN",
+            "确认清空历史? [y/N]",
+            "已取消清空历史",
+            "历史记录已清空",
+        ),
+        (
+            "en-US",
+            "Clear history? [y/N]",
+            "History clear cancelled",
+            "History cleared",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = localized_config(root.path(), language, serde_json::json!({}));
+        let log_dir = config_dir.join("log");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join("last.log"), "old<-->new\n").unwrap();
+
+        let cancelled_output = run(&["history", "clear"], root.path(), Some("n\n"));
+        assert_eq!(cancelled_output.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&cancelled_output.stdout).contains(prompt));
+        assert!(String::from_utf8_lossy(&cancelled_output.stdout).contains(cancelled));
+        assert!(log_dir.join("last.log").exists());
+
+        let eof_output = run(&["history", "clear"], root.path(), None);
+        assert_eq!(eof_output.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&eof_output.stdout).contains(cancelled));
+        assert!(log_dir.join("last.log").exists());
+
+        let yes_output = run(&["history", "clear", "--yes"], root.path(), None);
+        assert_eq!(yes_output.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&yes_output.stdout).contains(success));
+        assert!(!log_dir.join("last.log").exists());
+    }
+}
+
+#[test]
+fn history_and_history_all_keep_existing_behavior() {
+    let root = tempfile::tempdir().unwrap();
+    let config_dir = localized_config(root.path(), "en-US", serde_json::json!({}));
+    let log_dir = config_dir.join("log");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(log_dir.join("last.log"), "recent<-->rename\n").unwrap();
+    fs::write(
+        log_dir.join("history.log"),
+        "older<-->rename\nrecent<-->rename\n",
+    )
+    .unwrap();
+
+    let recent = run(&["history"], root.path(), None);
+    let all = run(&["history", "--all"], root.path(), None);
+    assert_eq!(
+        String::from_utf8_lossy(&recent.stdout).trim(),
+        "recent<-->rename"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&all.stdout)
+            .replace("\r\n", "\n")
+            .trim(),
+        "older<-->rename\nrecent<-->rename"
+    );
+}
+
+#[test]
 fn localized_parser_errors_cover_compatibility_and_clap_fallback_without_rewriting_values() {
     for (language, usage, error, unknown, missing, choice) in [
         (
