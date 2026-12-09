@@ -226,7 +226,7 @@ complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l all -d '--al
 complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l partial -d '--partial'
 complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l yes -d '--yes'
 
-complete -c onomedit -f -n '__fish_seen_subcommand_from history' -l all -d '--all'
+complete -c onomedit -f -n '__fish_seen_subcommand_from history; and not __fish_seen_subcommand_from clear' -l all -d '--all'
 complete -c onomedit -f -n '__fish_seen_subcommand_from history; and not __fish_seen_subcommand_from clear' -a 'clear' -d '清空历史'
 complete -c onomedit -f -n '__fish_seen_subcommand_from history; and __fish_seen_subcommand_from clear' -l yes -d '跳过清空确认'
 
@@ -644,6 +644,10 @@ mod tests {
         assert!(pwsh.contains("$tokens[2] -eq 'clear'"));
         let fish = generate("fish").unwrap();
         assert!(fish.contains("-a 'clear' -d '"));
+        assert!(fish.contains(
+            "__fish_seen_subcommand_from history; and not __fish_seen_subcommand_from clear' -l all"
+        ));
+        assert!(!fish.contains("__fish_seen_subcommand_from history' -l all"));
         assert!(fish.contains("__fish_seen_subcommand_from clear' -l yes"));
         let psc = generate("psc").unwrap();
         assert!(psc.contains("name='clear'; tip='"));

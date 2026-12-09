@@ -239,8 +239,8 @@
     {
       "name": "completion_fish",
       "args": ["completion", "fish"],
-      "stdout_len": 2824,
-      "stdout_fnv1a64": "d2e2f8c2f41e605d"
+      "stdout_len": 2867,
+      "stdout_fnv1a64": "f6270c8491bd97d8"
     },
     {
       "name": "completion_psc",
