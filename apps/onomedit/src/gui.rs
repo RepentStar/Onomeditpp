@@ -1046,19 +1046,32 @@ impl OnomeditApp {
         }
     }
 
-    fn show_clear_history_confirmation(&mut self, ui: &mut egui::Ui) {
+    fn show_clear_history_confirmation(
+        &mut self,
+        ui: &mut egui::Ui,
+        logger: &RenameLogger,
+    ) -> (egui::Rect, egui::Rect) {
         let language = self.language();
         ui.heading(language.text("清空历史"));
         ui.label(language.text("确认清空历史记录及撤销数据？此操作无法撤销。"));
-        ui.horizontal(|ui| {
-            if ui.button(language.text("确认清空历史")).clicked() {
-                let logger = RenameLogger::new(config::log_dir());
-                self.confirm_clear_history(&logger);
-            }
-            if ui.button(language.text("取消")).clicked() {
-                self.cancel_clear_history();
-            }
-        });
+        let (confirm_rect, cancel_rect, confirm, cancel) = ui
+            .horizontal(|ui| {
+                let confirm = ui.button(language.text("确认清空历史"));
+                let cancel = ui.button(language.text("取消"));
+                (
+                    confirm.rect,
+                    cancel.rect,
+                    confirm.clicked(),
+                    cancel.clicked(),
+                )
+            })
+            .inner;
+        if confirm {
+            self.confirm_clear_history(logger);
+        } else if cancel {
+            self.cancel_clear_history();
+        }
+        (confirm_rect, cancel_rect)
     }
 
     fn open_settings(&mut self, path: &Path) {
@@ -1121,7 +1134,10 @@ impl eframe::App for OnomeditApp {
                 View::Main => self.show_main(context, ui),
                 View::Confirm(_) => self.show_confirmation(context, ui),
                 View::Settings(_) => self.show_settings(ui),
-                View::ClearHistoryConfirm => self.show_clear_history_confirmation(ui),
+                View::ClearHistoryConfirm => {
+                    let logger = RenameLogger::new(config::log_dir());
+                    self.show_clear_history_confirmation(ui, &logger);
+                }
                 View::RestoreConfirm(ref snapshot) => {
                     let snapshot = snapshot.clone();
                     ui.heading(self.language().text("恢复上次"));
@@ -1370,6 +1386,99 @@ mod tests {
                 .unwrap()
                 .contains(blocked_path.to_str().unwrap())
         );
+    }
+
+    fn render_clear_history_confirmation(
+        context: &egui::Context,
+        app: &mut OnomeditApp,
+        logger: &RenameLogger,
+        input: egui::RawInput,
+    ) -> (egui::Rect, egui::Rect) {
+        let mut rects = None;
+        let _ = context.run(input, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                rects = Some(app.show_clear_history_confirmation(ui, logger));
+            });
+        });
+        rects.unwrap()
+    }
+
+    fn click_egui_button(
+        context: &egui::Context,
+        app: &mut OnomeditApp,
+        logger: &RenameLogger,
+        rect: egui::Rect,
+    ) {
+        let position = rect.center();
+        let _ = render_clear_history_confirmation(
+            context,
+            app,
+            logger,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let _ = render_clear_history_confirmation(
+            context,
+            app,
+            logger,
+            egui::RawInput {
+                events: vec![egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn rendered_clear_history_confirm_button_clears_logger_and_returns_to_main() {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::write(&logger.history_path, "history").unwrap();
+        let mut app = test_app();
+        app.view = View::ClearHistoryConfirm;
+        let context = egui::Context::default();
+        let (confirm_rect, _) =
+            render_clear_history_confirmation(&context, &mut app, &logger, Default::default());
+
+        click_egui_button(&context, &mut app, &logger, confirm_rect);
+
+        assert!(!logger.history_path.exists());
+        assert!(matches!(app.view, View::Main));
+        assert_eq!(app.status, "历史记录已清空");
+    }
+
+    #[test]
+    fn rendered_clear_history_cancel_button_preserves_logger_and_returns_to_main() {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::write(&logger.history_path, "history").unwrap();
+        let mut app = test_app();
+        app.view = View::ClearHistoryConfirm;
+        let context = egui::Context::default();
+        let (_, cancel_rect) =
+            render_clear_history_confirmation(&context, &mut app, &logger, Default::default());
+
+        click_egui_button(&context, &mut app, &logger, cancel_rect);
+
+        assert_eq!(fs::read(&logger.history_path).unwrap(), b"history");
+        assert!(matches!(app.view, View::Main));
+        assert_eq!(app.status, "已取消清空历史");
     }
 
     #[test]
