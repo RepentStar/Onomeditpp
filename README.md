@@ -484,6 +484,7 @@ onomedit config set auto_rules '[]'           # 清空规则
 | [`rename [paths...] [选项]`](#rename完整参数参考) | 批量重命名                 |
 | `restore [--all] [--partial] [--yes]`             | 按日志恢复                 |
 | `history [--all]`                                 | 查看日志                   |
+| `history clear [--yes]`                           | 清除历史日志与恢复数据     |
 | `gui`                                             | 启动图形界面               |
 | `version`                                         | 显示版本                   |
 | `completion shell`                                | 生成 shell 补全脚本        |
@@ -581,6 +582,19 @@ onomedit history --all    # 当前历史日志中的全部记录
 ```
 
 输出格式：`C:\旧名称.txt<-->C:\新名称.txt`
+
+### `history clear [--yes]`
+
+清除日志目录中的 `last.log`、`history.log`、`history.1.log` 至 `history.5.log`、`error.log`、身份侧车 `identity.jsonl` 和撤销状态 `undo.json`
+
+```powershell
+onomedit history clear       # 显示清除范围并请求确认
+onomedit history clear --yes  # 跳过确认
+```
+
+输入 `y` 或 `yes`（不区分大小写）确认执行，其他输入时取消
+
+清除会永久移除历史与撤销数据
 
 ### `gui`
 
