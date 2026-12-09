@@ -199,6 +199,7 @@ enum View {
     Confirm(ConfirmationState),
     Settings(SettingsDraft),
     RestoreConfirm(RestoreSnapshot),
+    ClearHistoryConfirm,
 }
 
 struct OnomeditApp {
@@ -479,6 +480,27 @@ impl OnomeditApp {
         }
     }
 
+    fn request_clear_history(&mut self) {
+        if !self.busy {
+            self.view = View::ClearHistoryConfirm;
+        }
+    }
+
+    fn cancel_clear_history(&mut self) {
+        self.view = View::Main;
+        self.status = self.language().text("已取消清空历史").to_owned();
+    }
+
+    fn confirm_clear_history(&mut self, logger: &RenameLogger) {
+        match logger.clear_history() {
+            Ok(()) => {
+                self.view = View::Main;
+                self.status = self.language().text("历史记录已清空").to_owned();
+            }
+            Err(error) => self.show_failure(error.to_string()),
+        }
+    }
+
     fn execute_restore(&mut self, context: &egui::Context, snapshot: RestoreSnapshot) {
         if self.busy {
             return;
@@ -622,6 +644,9 @@ impl OnomeditApp {
             ui.separator();
             if ui.button(language.text("恢复上次")).clicked() {
                 self.restore_last();
+            }
+            if ui.button(language.text("清空历史")).clicked() {
+                self.request_clear_history();
             }
             if ui.button(language.text("设置…")).clicked() {
                 self.open_settings(&config::config_path());
@@ -1021,6 +1046,21 @@ impl OnomeditApp {
         }
     }
 
+    fn show_clear_history_confirmation(&mut self, ui: &mut egui::Ui) {
+        let language = self.language();
+        ui.heading(language.text("清空历史"));
+        ui.label(language.text("确认清空历史记录及撤销数据？此操作无法撤销。"));
+        ui.horizontal(|ui| {
+            if ui.button(language.text("确认清空历史")).clicked() {
+                let logger = RenameLogger::new(config::log_dir());
+                self.confirm_clear_history(&logger);
+            }
+            if ui.button(language.text("取消")).clicked() {
+                self.cancel_clear_history();
+            }
+        });
+    }
+
     fn open_settings(&mut self, path: &Path) {
         match config::try_load_from(path) {
             Ok(current) => self.view = View::Settings(SettingsDraft::new(&current)),
@@ -1081,6 +1121,7 @@ impl eframe::App for OnomeditApp {
                 View::Main => self.show_main(context, ui),
                 View::Confirm(_) => self.show_confirmation(context, ui),
                 View::Settings(_) => self.show_settings(ui),
+                View::ClearHistoryConfirm => self.show_clear_history_confirmation(ui),
                 View::RestoreConfirm(ref snapshot) => {
                     let snapshot = snapshot.clone();
                     ui.heading(self.language().text("恢复上次"));
@@ -1287,6 +1328,47 @@ mod tests {
                 album.join("trip").join("day1.jpg"),
                 album.join("trip").join("raw"),
             ])
+        );
+    }
+
+    #[test]
+    fn cancelling_clear_history_confirmation_leaves_logger_state_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::write(&logger.history_path, "history").unwrap();
+        let mut app = test_app();
+        app.busy = false;
+        app.request_clear_history();
+        assert!(matches!(app.view, View::ClearHistoryConfirm));
+        app.cancel_clear_history();
+
+        assert!(matches!(app.view, View::Main));
+        assert_eq!(fs::read(&logger.history_path).unwrap(), b"history");
+    }
+
+    #[test]
+    fn confirming_clear_history_uses_logger_and_reports_success_or_path_error() {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::write(&logger.history_path, "history").unwrap();
+        let mut app = test_app();
+        app.confirm_clear_history(&logger);
+        assert!(app.status.contains("历史记录已清空"));
+        assert!(!logger.history_path.exists());
+
+        let blocked_logger = RenameLogger::new(root.path().join("blocked"));
+        fs::create_dir_all(&blocked_logger.log_dir).unwrap();
+        fs::create_dir(&blocked_logger.history_path).unwrap();
+        let blocked_path = blocked_logger.history_path.clone();
+        app.confirm_clear_history(&blocked_logger);
+        assert!(app.status.contains(blocked_path.to_str().unwrap()));
+        assert!(
+            app.alert
+                .as_ref()
+                .unwrap()
+                .contains(blocked_path.to_str().unwrap())
         );
     }
 

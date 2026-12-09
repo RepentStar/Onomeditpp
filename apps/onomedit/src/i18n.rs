@@ -136,6 +136,11 @@ impl Language {
 
 pub const CLI_TRANSLATIONS: &[(&str, &str)] = &[
     ("确认清空历史? [y/N]", "Clear history? [y/N]"),
+    ("确认清空历史", "Confirm clear history"),
+    (
+        "确认清空历史记录及撤销数据？此操作无法撤销。",
+        "Clear rename history and undo data? This cannot be undone.",
+    ),
     ("已取消清空历史", "History clear cancelled"),
     ("历史记录已清空", "History cleared"),
     ("清空历史", "Clear history"),
