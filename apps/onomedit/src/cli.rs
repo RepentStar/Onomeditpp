@@ -1848,8 +1848,12 @@ fn command_history(all: bool) -> i32 {
 fn command_history_clear(yes: bool) -> i32 {
     if !yes {
         match current() {
-            Language::ZhCn => print!("确认清空历史? [y/N] "),
-            Language::EnUs => print!("Clear history? [y/N] "),
+            Language::ZhCn => print!(
+                "将清除当前及轮转历史日志、错误日志、身份侧车和撤销/恢复数据。确认继续? [y/N] "
+            ),
+            Language::EnUs => print!(
+                "This clears current and rotated history logs, error logs, the identity sidecar, and undo/restore data. Continue? [y/N] "
+            ),
         }
         if let Err(error) = io::stdout().flush() {
             localized_error(&error);

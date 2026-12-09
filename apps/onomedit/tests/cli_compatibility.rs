@@ -197,13 +197,13 @@ fn history_clear_confirms_cancels_handles_eof_and_supports_yes() {
     for (language, prompt, cancelled, success) in [
         (
             "zh-CN",
-            "确认清空历史? [y/N]",
+            "将清除当前及轮转历史日志、错误日志、身份侧车和撤销/恢复数据。确认继续? [y/N]",
             "已取消清空历史",
             "历史记录已清空",
         ),
         (
             "en-US",
-            "Clear history? [y/N]",
+            "This clears current and rotated history logs, error logs, the identity sidecar, and undo/restore data. Continue? [y/N]",
             "History clear cancelled",
             "History cleared",
         ),

@@ -135,7 +135,10 @@ impl Language {
 }
 
 pub const CLI_TRANSLATIONS: &[(&str, &str)] = &[
-    ("确认清空历史? [y/N]", "Clear history? [y/N]"),
+    (
+        "将清除当前及轮转历史日志、错误日志、身份侧车和撤销/恢复数据。确认继续? [y/N]",
+        "This clears current and rotated history logs, error logs, the identity sidecar, and undo/restore data. Continue? [y/N]",
+    ),
     ("确认清空历史", "Confirm clear history"),
     (
         "确认清空历史记录及撤销数据？此操作无法撤销。",
