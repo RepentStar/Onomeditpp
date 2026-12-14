@@ -68,6 +68,12 @@ onomedit rename "*.jpg"
 
 ![快速上手：在编辑器中逐行改名并预览](demos/quickstart.gif)
 
+### 用 Vim 技巧批量改名
+
+临时文件就是普通文本，查找替换、块编辑、宏都可以直接用。下面用宏把 `photo 1` 这类名称改成 `旅行-01`：录制一次修改，再对剩下的行重放
+
+![用 Vim 宏批量改名](demos/vim-macro.gif)
+
 ### 第一次使用 GUI
 
 ```powershell
@@ -113,6 +119,10 @@ onomedit config set exit_after false
 `stem` 和 `ext` 以最后一个扩展名为界，填写扩展名时通常要带 `.`。用 `full` 改名并移动时，程序会按需创建目标目录
 
 ![路径类型：只编辑扩展名](demos/path-types.gif)
+
+`full` 模式还能直接移动文件：在行首写入相对目录，文件会移到该目录，目录不存在时自动创建。加上 `--absolute` 后编辑器给出绝对路径，可以把文件移到任意位置
+
+![移动文件：相对目录与 absolute 模式](demos/move-paths.gif)
 
 用 `--path-type` 临时指定模式
 
@@ -160,6 +170,8 @@ onomedit rename './**/*.txt' --depth 0 --dry-run
 ```
 
 默认 `stem` 模式保留 `.docx` 扩展名，每个文件仍在原目录中改名。通配符请加引号，避免被 shell 提前展开。确认预览后，去掉 `--dry-run` 执行
+
+![递归匹配：一次收集各层子目录中的匹配项](demos/recursive.gif)
 
 > [!IMPORTANT]
 > **匹配**和**展开**是两回事，Onomedit 先进行匹配，再对匹配好的目标进行展开
@@ -393,7 +405,11 @@ ${date(mtime, "yyyyMMdd")}-${upper(stem)}
 
 可使用 `stem`、`name`、`ext`、`parent`、`index`、`count`、`now`、`mtime` 等变量，以及 `seq`、`date`、`lower`、`upper`、`replace`、`pad`、`random_digits`、`uuid`、`clipboard` 等函数。编号按编辑器行顺序分配，可用 `--sort-by` 调整顺序
 
+![模板占位符：按修改日期和原名生成新名称](demos/placeholders.gif)
+
 模板采用严格语法，任一表达式有误都会中止批次。含模板的批次必须先预览并确认，`--dry-run` 只显示计划；确认后沿用计划中已生成的日期、随机值、剪贴板和编号，不会重新计算
+
+![排序决定编号顺序，模板计划冻结后确认执行](demos/sort-seq.gif)
 
 需要输出字面量 `${...}` 时写 `$${...}`。旧 `<n>`、`<d>` 等写法按普通文本处理，`enable_envvars` 不再控制新模板
 
@@ -564,6 +580,8 @@ onomedit restore --partial    # 编辑当前会话，保留想恢复的行
 
 `--partial` 会打开包含 `旧路径<-->新路径` 的临时文件。删除不想恢复的整行，保留想恢复的行，然后保存退出。未选择项留在当前会话，删除全部行时直接结束且不改变撤销状态。程序会核对每行仍与原日志记录完全一致。编辑器筛选本身已提供事前选择，因此该模式不再请求 `[y/N]` 确认。旧日志没有身份数据时会显示提示并按路径恢复
 
+![选择性恢复：在编辑器里删掉不想恢复的行](demos/restore-partial.gif)
+
 `--all` 从新到旧逐会话执行，每项成功或确认无变化后立即更新撤销状态。当前会话有失败或状态写入错误时，本次恢复在该会话结束后停止，修复后可重试剩余项。`--all` 与 `--partial` 同时出现时优先执行 `--partial`，只筛选当前会话。恢复目标被占用时会沿用安全冲突处理并可能添加序号
 记录按一个会话处理
 
@@ -719,6 +737,8 @@ onomedit config set safety.sanitize false
 - `a → b`、`b → a` 等交换、链和环：使用内部临时名称分两阶段完成
 - 单个操作系统错误：记录失败并继续其他项目，命令最终返回非零状态
 - 全路径模式目标父目录不存在：自动创建目录后重试
+
+![冲突处理：重名目标整批中止，占用目标自动编号](demos/conflict-safety.gif)
 
 ### 编辑器中的注意事项
 

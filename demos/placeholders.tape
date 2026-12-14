@@ -7,9 +7,9 @@ Require onomedit
 
 Set Shell pwsh
 Set FontFamily "Cascadia Mono"
-Set FontSize 18
-Set Width 1000
-Set Height 460
+Set FontSize 16
+Set Width 1200
+Set Height 480
 Set Padding 16
 Set WindowBar Rings
 Set BorderRadius 10
@@ -33,7 +33,7 @@ Sleep 600ms
 Enter
 Sleep 4000ms
 
-Type ":%s/.*/IMG-<d>yyyyMMdd;-<n>1;3;1;/"
+Type ':%s/.*/${date(mtime, "yyyyMMdd")}-${upper(stem)}/'
 Sleep 800ms
 Enter
 Sleep 1500ms

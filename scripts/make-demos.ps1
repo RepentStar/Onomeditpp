@@ -3,7 +3,7 @@
 # 调用 vhs 录制到 demos/ 目录，结束后清理沙箱。
 [CmdletBinding()]
 param(
-    [string]$Executable = (Join-Path $PSScriptRoot "..\target\release\onomedit.exe"),
+    [string]$Executable,
     [string[]]$Demo
 )
 
@@ -11,29 +11,47 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $tapeDir = Join-Path $repoRoot "demos"
-$exe = $Executable
-if (Test-Path -LiteralPath $Executable) {
-    $exe = (Resolve-Path -LiteralPath $Executable).Path
-}
 
 if (-not (Get-Command vhs -ErrorAction SilentlyContinue)) {
     throw "未找到 vhs，请先安装后重试"
 }
 
-if (-not (Test-Path -LiteralPath $exe)) {
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        throw "未找到 CLI 入口 $exe，且未安装 cargo，请先安装 Rust 工具链"
+# 优先使用显式指定的程序，其次是 PATH 中的全局 onomedit，最后才回退到仓库构建产物。
+$exe = $null
+if ($Executable) {
+    if (-not (Test-Path -LiteralPath $Executable)) {
+        throw "未找到指定的 CLI 入口 $Executable"
     }
-    Write-Host "未找到 CLI 入口 $exe，执行 cargo build 生成..."
-    Push-Location $repoRoot
-    try {
-        cargo build --locked --release --bin onomedit
-    }
-    finally {
-        Pop-Location
-    }
-    $exe = (Resolve-Path -LiteralPath (Join-Path $repoRoot "target\release\onomedit.exe")).Path
+    $exe = (Resolve-Path -LiteralPath $Executable).Path
 }
+else {
+    $command = Get-Command onomedit -ErrorAction SilentlyContinue
+    if ($command -and $command.Source) {
+        $exe = $command.Source
+    }
+}
+
+if (-not $exe) {
+    $built = Join-Path $repoRoot "target\release\onomedit.exe"
+    if (Test-Path -LiteralPath $built) {
+        $exe = (Resolve-Path -LiteralPath $built).Path
+    }
+    elseif (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw "未找到 onomedit（PATH 与 target\release 均无），且未安装 cargo，请先安装 Rust 工具链"
+    }
+    else {
+        Write-Host "未找到 onomedit，执行 cargo build 生成..."
+        Push-Location $repoRoot
+        try {
+            cargo build --locked --release --bin onomedit
+        }
+        finally {
+            Pop-Location
+        }
+        $exe = (Resolve-Path -LiteralPath $built).Path
+    }
+}
+Write-Host "使用 CLI 入口: $exe"
 
 # 每个演示的沙箱准备脚本，参数为演示目录。
 $demos = [ordered]@{
@@ -67,6 +85,53 @@ $demos = [ordered]@{
         Setup = {
             param($dir)
             New-Item -Path (Join-Path $dir "a.tar.gz"), (Join-Path $dir "b.tar.gz") -ItemType File | Out-Null
+        }
+    }
+    "vim-macro" = @{
+        Tape  = "vim-macro.tape"
+        Setup = {
+            param($dir)
+            New-Item -Path (Join-Path $dir "photo 1.jpg"), (Join-Path $dir "photo 2.jpg"), (Join-Path $dir "photo 3.jpg") -ItemType File | Out-Null
+        }
+    }
+    "sort-seq" = @{
+        Tape  = "sort-seq.tape"
+        Setup = {
+            param($dir)
+            # 按 c、a、b 的顺序创建，让修改时间顺序与名称顺序不同。
+            foreach ($name in "c.jpg", "a.jpg", "b.jpg") {
+                New-Item -Path (Join-Path $dir $name) -ItemType File | Out-Null
+                Start-Sleep -Milliseconds 1100
+            }
+        }
+    }
+    "conflict-safety" = @{
+        Tape  = "conflict-safety.tape"
+        Setup = {
+            param($dir)
+            New-Item -Path (Join-Path $dir "a.txt"), (Join-Path $dir "b.txt"), (Join-Path $dir "c.txt") -ItemType File | Out-Null
+        }
+    }
+    "move-paths" = @{
+        Tape  = "move-paths.tape"
+        Setup = {
+            param($dir)
+            New-Item -Path (Join-Path $dir "a.jpg"), (Join-Path $dir "b.jpg"), (Join-Path $dir "c.jpg") -ItemType File | Out-Null
+        }
+    }
+    "restore-partial" = @{
+        Tape  = "restore-partial.tape"
+        Setup = {
+            param($dir)
+            New-Item -Path (Join-Path $dir "note-1.txt"), (Join-Path $dir "note-2.txt"), (Join-Path $dir "note-3.txt") -ItemType File | Out-Null
+        }
+    }
+    recursive = @{
+        Tape  = "recursive.tape"
+        Setup = {
+            param($dir)
+            New-Item -ItemType Directory -Path (Join-Path $dir "sub"), (Join-Path $dir "sub\deep") -Force | Out-Null
+            New-Item -Path (Join-Path $dir "c.jpg"), (Join-Path $dir "sub\a.jpg"), (Join-Path $dir "sub\deep\b.jpg") -ItemType File | Out-Null
         }
     }
 }
