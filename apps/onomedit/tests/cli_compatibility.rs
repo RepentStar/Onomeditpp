@@ -1435,6 +1435,118 @@ fn rust_cli_rename_history_restore_workflow() {
 }
 
 #[test]
+fn template_cli_dry_run_and_noninteractive_gates_keep_sources_unchanged() {
+    for piped_paths in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = localized_config(
+            root.path(),
+            "en-US",
+            serde_json::json!({
+                "open_editor": false,
+                "expand_subdirs": false,
+                "exclude": {"hidden": false, "system": false, "symlinks": false},
+                "auto_rules": [{"scope":"stem", "kind":"insert", "insert":"${seq(width=2)}-", "insert_at":"start"}]
+            }),
+        );
+        let source = root.path().join("a.txt");
+        let target = root.path().join("01-a.txt");
+        fs::write(&source, "payload").unwrap();
+
+        let output = if piped_paths {
+            run(
+                &["rename", "--dry-run"],
+                root.path(),
+                Some(&format!("{}\n", source.display())),
+            )
+        } else {
+            run(
+                &[
+                    "rename",
+                    source.to_str().unwrap(),
+                    "--no-editor",
+                    "--dry-run",
+                ],
+                root.path(),
+                None,
+            )
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Frozen template plan") && stdout.contains("01-a.txt"),
+            "{stdout}"
+        );
+        assert!(source.exists() && !target.exists());
+
+        let output = if piped_paths {
+            run(
+                &["rename"],
+                root.path(),
+                Some(&format!("{}\n", source.display())),
+            )
+        } else {
+            run(
+                &["rename", source.to_str().unwrap(), "--no-editor"],
+                root.path(),
+                None,
+            )
+        };
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("use --dry-run"), "{stderr}");
+        assert!(source.exists() && !target.exists());
+        assert!(config_dir.join("config.json").exists());
+    }
+}
+
+#[test]
+fn template_cli_never_treats_piped_stdin_as_confirmation() {
+    let tools = tempfile::tempdir().unwrap();
+    let editor = tools
+        .path()
+        .join(format!("template_editor{}", std::env::consts::EXE_SUFFIX));
+    let rustc = Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&editor)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/partial_editor.rs"
+        ))
+        .status()
+        .unwrap();
+    assert!(rustc.success());
+    for answer in ["\n", "no\n", "yes\n"] {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("a.txt");
+        let target = root.path().join("A-new.txt");
+        fs::write(&source, "payload").unwrap();
+        localized_config(
+            root.path(),
+            "en-US",
+            serde_json::json!({
+                "open_editor": true,
+                "editor": format!("\"{}\" template", editor.display()),
+                "expand_subdirs": false,
+                "exclude": {"hidden": false, "system": false, "symlinks": false}
+            }),
+        );
+        let output = run(
+            &["rename", source.to_str().unwrap()],
+            root.path(),
+            Some(answer),
+        );
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("require terminal confirmation"));
+        assert!(source.exists() && !target.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"payload");
+    }
+}
+
+#[test]
 fn consecutive_cli_restores_step_back_through_sessions_then_report_empty() {
     let directory = tempfile::tempdir().unwrap();
     let config_root = directory.path().join("config");

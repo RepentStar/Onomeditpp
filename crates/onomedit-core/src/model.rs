@@ -86,6 +86,8 @@ pub enum PipelineError {
     AbsoluteRequiresFull,
     #[error("{0}")]
     Absolute(String),
+    #[error("{0}")]
+    Template(String),
     #[error(transparent)]
     EditFile(#[from] EditFileError),
     #[error(transparent)]

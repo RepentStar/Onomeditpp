@@ -1,0 +1,50 @@
+{
+  "context": {
+    "now": [2026, 12, 14, 13, 5, 9, 123],
+    "clipboard": "${uuid()}",
+    "projects": [
+      {"value": "IMG-001", "stem": "IMG-001", "name": "IMG-001.jpg", "ext": ".jpg", "path": "C:\\photos\\IMG-001.jpg", "parent": "photos", "size": 2048, "index": 1, "count": 2},
+      {"value": "IMG-002", "stem": "IMG-002", "name": "IMG-002.jpg", "ext": ".jpg", "path": "C:\\photos\\IMG-002.jpg", "parent": "photos", "size": 4096, "index": 2, "count": 2}
+    ]
+  },
+  "cases": [
+    {"id": "date-insertion", "lines": ["IMG-${date(now, \"yyyy-MM-dd\")}-001", "IMG-${date(now, \"yyyy-MM-dd\")}-002"], "expected": ["IMG-2026-12-14-001", "IMG-2026-12-14-002"]},
+    {"id": "sequences-reuse", "lines": ["${seq(width=3)}-${stem}-${seq(width=3)}", "${seq(width=3)}-${stem}-${seq(width=3)}"], "expected": ["001-IMG-001-001", "002-IMG-002-002"]},
+    {"id": "sparse-sequence", "lines": ["plain", "${seq(width=2)}-${stem}"], "expected": ["plain", "01-IMG-002"]},
+    {"id": "independent-sequences", "lines": ["${seq(name=\"a\",width=2)}-${seq(name=\"b\",start=10,step=5,width=3)}", "${seq(name=\"a\",width=2)}-${seq(name=\"b\",start=10,step=5,width=3)}"], "expected": ["01-010", "02-015"]},
+    {"id": "descending-sequence", "lines": ["${seq(start=10,step=-2)}", "${seq(start=10,step=-2)}"], "expected": ["10", "8"]},
+    {"id": "escape-no-template", "lines": ["$${uuid()}", "价格$$100"], "expected": ["${uuid()}", "价格$100"]},
+    {"id": "nonrecursive-clipboard", "lines": ["${clipboard()}", "x-${clipboard()}"], "expected": ["${uuid()}", "x-${uuid()}"]},
+    {"id": "variables-and-nesting", "lines": ["${parent}-${lower(stem)}${ext}", "${upper(replace(stem, \"-\", \"_\"))}"], "expected": ["photos-img-001.jpg", "IMG_002"]},
+    {"id": "position-and-count", "lines": ["${pad(index,width=3)}/${count}", "${pad(index,3)}:${size}"], "expected": ["001/2", "002:4096"]},
+    {"id": "date-tokens", "lines": ["${date(now,\"yyyyMMdd-HHmmss-fff\")}", "${date(now,\"yy-M-d_h-m-s\")}"], "expected": ["20261214-130509-123", "26-12-14_1-5-9"]},
+    {"id": "metadata-dates", "lines": ["${date(mtime,\"yyyy\")}", "${date(ctime,\"MM-dd\")}"], "expected": ["2026", "12-14"]},
+    {"id": "escaped-dollars-only", "lines": ["$$100", "$${date(now,\"yyyy\")}"], "expected": ["$100", "${date(now,\"yyyy\")}"]},
+    {"id": "text-functions", "lines": ["${capitalize(\"hELLO\")}-${title(\"hello WORLD\")}", "${trim(\"  x  \")}-${replace(\"iMg IMG\",\"img\",\"photo\",ignore_case=true)}"], "expected": ["HELLO-Hello World", "x-photo photo"]},
+    {"id": "padding", "lines": ["${pad(\"x\",4,fill=\"_\",align=\"right\")}", "${pad(\"x\",4,fill=\"_\",align=\"center\")}"], "expected": ["x___", "_x__"]},
+    {"id": "width-and-url", "lines": ["${halfwidth(fullwidth(\"A 1!\"))}", "${urldecode(\"%E4%B8%AD%E6%96%87%20x\")}"], "expected": ["A 1!", "中文 x"]},
+    {"id": "named-required-arguments", "lines": ["${lower(value=stem)}-${date(value=mtime,format=\"yyyy\")}", "${replace(value=stem,find=\"IMG\",replacement=\"pic\")}-${pad(value=index,width=3)}"], "expected": ["img-001-2026", "pic-002-002"]},
+    {"id": "context-derived-arguments", "lines": ["${pad(value=index,width=count)}:${replace(value=stem,find=\"IMG\",replacement=parent)}", "${pad(value=index,width=count)}:${replace(value=stem,find=\"IMG\",replacement=parent)}"], "expected": ["01:photos-001", "02:photos-002"]},
+    {"id": "nested-settings", "lines": ["${pad(\"x\",width=3,fill=lower(\"A\"))}", "${date(now,lower(\"YYYY\"))}"], "expected": ["aax", "2026"]},
+    {"id": "unicode-transformations", "lines": ["${upper(\"straße ﬃ ı\")}-${lower(\"ΟΣ\")}-${capitalize(\"ßETA\")}", "${title(\"élAN mIX\")}-${replace(\"İstanbul I i\",\"i\",\"x\",ignore_case=true)}"], "expected": ["STRASSE FFI I-ος-SSETA", "Élan Mix-xstanbul x x"]},
+    {"id": "large-decimal-integers", "lines": ["${9223372036854775808}", "${pad(9223372036854775808,width=20)}"], "expected": ["9223372036854775808", "09223372036854775808"]},
+    {"id": "sequence-beyond-i64", "lines": ["${seq(start=9223372036854775807)}", "${seq(start=9223372036854775807)}"], "expected": ["9223372036854775807", "9223372036854775808"]},
+    {"id": "negative-sequence-beyond-i64", "lines": ["${seq(start=-9223372036854775808,step=-1)}", "${seq(start=-9223372036854775808,step=-1)}"], "expected": ["-9223372036854775808", "-9223372036854775809"]}
+  ],
+  "compile_errors": [
+    {"id": "unknown-function", "lines": ["ok", "${unknown()}"], "row": 2, "column_start": 1, "column_end": 12},
+    {"id": "non-ascii-identifier", "lines": ["ok", "${lower(名)}"], "row": 2, "column_start": 9, "column_end": 9},
+    {"id": "missing-brace", "lines": ["ok", "${date(now,\"yyyy\")"], "row": 2, "column_start": 1, "column_end": 19},
+    {"id": "type-error", "lines": ["ok", "${lower(index)}"], "row": 2, "column_start": 1, "column_end": 15},
+    {"id": "boolean-output", "lines": ["${uuid()}", "${true}"], "row": 2, "column_start": 1, "column_end": 7},
+    {"id": "datetime-output", "lines": ["${uuid()}", "${now}"], "row": 2, "column_start": 1, "column_end": 6},
+    {"id": "bad-date-token", "lines": ["${uuid()}", "${date(now,\"YYYY\")}"], "row": 2, "column_start": 1, "column_end": 19},
+    {"id": "zero-sequence-step", "lines": ["${uuid()}", "${seq(step=0)}"], "row": 2, "column_start": 1, "column_end": 14},
+    {"id": "huge-pad", "lines": ["ok", "${pad(index,width=1000000000)}"], "row": 2, "column_start": 1, "column_end": 30},
+    {"id": "invalid-random-length", "lines": ["${uuid()}", "${random_digits(length=0)}"], "row": 2, "column_start": 1, "column_end": 26},
+    {"id": "positional-sequence-mismatch", "lines": ["${seq(\"x\",1,2,1)}", "${seq(\"x\",2,2,1)}"], "row": 2, "column_start": 1, "column_end": 17},
+    {"id": "duplicate-argument", "lines": ["ok", "${seq(width=2,width=3)}"], "row": 2, "column_start": 22, "column_end": 22},
+    {"id": "positional-after-named", "lines": ["ok", "${pad(index,width=3,\"0\")}"], "row": 2, "column_start": 21, "column_end": 21},
+    {"id": "context-sequence-mismatch", "lines": ["${seq(name=parent,start=index)}", "${seq(name=parent,start=index)}"], "row": 2, "column_start": 1, "column_end": 31}
+  ]
+}

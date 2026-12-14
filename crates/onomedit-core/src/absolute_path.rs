@@ -117,7 +117,7 @@ fn windows_root(text: &str) -> io::Result<usize> {
     Ok(end)
 }
 
-pub(crate) fn target(path: &Path, final_name: bool) -> io::Result<PathBuf> {
+pub(crate) fn target_structure(path: &Path) -> io::Result<PathBuf> {
     let text = check_text(path)?;
     #[cfg(windows)]
     let rest = &text[windows_root(text)?..];
@@ -142,6 +142,22 @@ pub(crate) fn target(path: &Path, final_name: bool) -> io::Result<PathBuf> {
         if rest.contains(':') {
             return Err(invalid("路径包含 Windows 备用数据流分隔符"));
         }
+    }
+    Ok(path.components().collect())
+}
+
+pub(crate) fn target(path: &Path, final_name: bool) -> io::Result<PathBuf> {
+    let normalized = target_structure(path)?;
+    let text = check_text(path)?;
+    #[cfg(windows)]
+    let rest = &text[windows_root(text)?..];
+    #[cfg(not(windows))]
+    let rest = text;
+    #[cfg(windows)]
+    {
+        let (parent, name) = rest
+            .rsplit_once(std::path::is_separator)
+            .expect("root separator");
         for part in parent
             .split(std::path::is_separator)
             .filter(|part| !matches!(*part, "" | "."))
@@ -154,7 +170,7 @@ pub(crate) fn target(path: &Path, final_name: bool) -> io::Result<PathBuf> {
     }
     #[cfg(not(windows))]
     let _ = final_name;
-    Ok(path.components().collect())
+    Ok(normalized)
 }
 
 pub(crate) fn lexical(path: &Path) -> PathBuf {
@@ -248,7 +264,7 @@ pub(crate) struct DirectoryIdentity {
     directory: Identity,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Parent {
     pub resolved: PathBuf,
     pub existing: Vec<(PathBuf, DirectoryIdentity)>,
@@ -342,6 +358,7 @@ impl Parent {
     }
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct Source {
     pub path: PathBuf,
     pub parent: Parent,

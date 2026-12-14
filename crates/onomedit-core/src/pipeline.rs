@@ -15,8 +15,9 @@ use crate::journal::{
 use crate::native_move::{Identity, entry_identity, occupied, rename_no_replace};
 use crate::path::{PathItem, PathType};
 use crate::rules;
-use crate::safe_name::{sanitize_name, unique_path};
-use crate::template::{EnvContext, EnvVars};
+use crate::safe_name::{numbered_path, sanitize_name, unique_path};
+use crate::template::{BatchContext, ProjectContext, RandomSource, compile_batch};
+use chrono::{DateTime, FixedOffset, Local};
 
 pub use crate::model::{DuplicateTargetError, PipelineError, RenamePair, RenameResult};
 
@@ -35,6 +36,33 @@ pub struct PipelineOutcome {
     pub preview: Option<Vec<PreviewRow>>,
     pub dry_run: bool,
     pub temp_path: PathBuf,
+    pub pending_template: Option<TemplatePlan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateDisplayRow {
+    pub original: String,
+    pub edited: String,
+    pub requested_target: PathBuf,
+    pub actual_target: PathBuf,
+    pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplatePlan {
+    pub rows: Vec<TemplateDisplayRow>,
+    pub pairs: Vec<RenamePair>,
+    pub source_identities: IdentitySnapshot,
+    pub project_contexts: Vec<ProjectContext>,
+    pub batch_context: BatchContext,
+    pub results: Vec<String>,
+    target_parent_identities: Vec<(PathBuf, Option<Identity>)>,
+    absolute_sources: Option<Vec<Source>>,
+}
+
+pub enum PlanOutcome {
+    Ordinary(Vec<RenamePair>),
+    Template(TemplatePlan),
 }
 
 pub struct PlanSession {
@@ -42,12 +70,21 @@ pub struct PlanSession {
     edit_file: Option<EditFile>,
     absolute_sources: Option<Vec<Source>>,
     source_identities: Option<HashMap<PathBuf, Identity>>,
+    batch_now: DateTime<FixedOffset>,
+    metadata: Vec<(DateTime<FixedOffset>, DateTime<FixedOffset>, i64)>,
+    clipboard_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct IdentitySnapshot(HashMap<PathBuf, Identity>);
 
 impl IdentitySnapshot {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     pub fn for_pairs(&self, pairs: &[RenamePair]) -> Self {
         Self(
             pairs
@@ -196,6 +233,25 @@ impl RenamePipeline {
                     .collect::<io::Result<HashMap<_, _>>>()?,
             )
         };
+        let batch_now = Local::now().fixed_offset();
+        let metadata = items
+            .iter()
+            .map(|item| {
+                let metadata = fs::symlink_metadata(item.full())?;
+                let modified = metadata
+                    .modified()
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                let created = metadata
+                    .created()
+                    .or_else(|_| metadata.modified())
+                    .unwrap_or(modified);
+                Ok((
+                    DateTime::<Local>::from(modified).fixed_offset(),
+                    DateTime::<Local>::from(created).fixed_offset(),
+                    metadata.len().min(i64::MAX as u64) as i64,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let temp_dir = (!self.config.temp_dir.is_empty()).then(|| Path::new(&self.config.temp_dir));
         let edit_file = if self.absolute && !self.config.open_editor {
             None
@@ -217,10 +273,20 @@ impl RenamePipeline {
             edit_file,
             absolute_sources,
             source_identities,
+            batch_now,
+            metadata,
+            clipboard_text: self.clipboard_text.clone(),
         })
     }
 
     pub fn finish_plan(&self, session: &PlanSession) -> Result<Vec<RenamePair>, PipelineError> {
+        match self.finish_plan_outcome(session)? {
+            PlanOutcome::Ordinary(pairs) => Ok(pairs),
+            PlanOutcome::Template(plan) => Ok(plan.pairs),
+        }
+    }
+
+    pub fn finish_plan_outcome(&self, session: &PlanSession) -> Result<PlanOutcome, PipelineError> {
         let absolute = session.absolute_sources.is_some();
         let path_type = if absolute {
             PathType::Full
@@ -236,16 +302,109 @@ impl RenamePipeline {
                 .map(|item| item.serialize(PathType::Full))
                 .collect()
         };
+        let edited_lines = if self.config.apply_rules && self.config.enable_auto_rules {
+            lines
+                .iter()
+                .enumerate()
+                .map(|(index, line)| -> Result<String, PipelineError> {
+                    let item = &session.items[index];
+                    let mut full = item.with_field(path_type, line);
+                    for rule in &self.config.auto_rules {
+                        let current = PathItem::with_directory_hint(&full, item.is_dir());
+                        let value = rules::apply(&current.field(rule.scope), rule);
+                        if absolute && rule.scope != PathType::Full {
+                            absolute_path::check_name_segment(&value).map_err(|error| {
+                                PipelineError::Absolute(absolute_path::row_error(
+                                    index + 1,
+                                    item.full(),
+                                    &full,
+                                    error,
+                                ))
+                            })?;
+                            if cfg!(windows) && value.contains(':') {
+                                return Err(PipelineError::Absolute(absolute_path::row_error(
+                                    index + 1,
+                                    item.full(),
+                                    &full,
+                                    io::Error::other("路径包含 Windows 备用数据流分隔符"),
+                                )));
+                            }
+                        }
+                        full = current.with_field(rule.scope, &value);
+                    }
+                    Ok(PathItem::with_directory_hint(full, item.is_dir()).field(path_type))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            lines.clone()
+        };
+        // An empty literal extension removes the suffix. The expression engine rejects
+        // empty outputs, so use a private literal for these non-expression rows only.
+        let compile_lines: Vec<_> = edited_lines
+            .iter()
+            .map(|line| {
+                if path_type == PathType::Ext && line.is_empty() {
+                    "\u{e000}".to_owned()
+                } else {
+                    line.clone()
+                }
+            })
+            .collect();
+        let compiled = compile_batch(&compile_lines)
+            .map_err(|error| PipelineError::Template(error.to_string()))?;
+        let original_values: Vec<_> = session
+            .items
+            .iter()
+            .map(|item| item.serialize(path_type))
+            .collect();
+        let projects = template_projects(&session.items, &original_values, &session.metadata)?;
+        let batch = BatchContext::new(session.batch_now, session.clipboard_text.clone());
+        let mut random = PipelineRandom;
+        let mut results = compiled
+            .evaluate(&projects, &batch, &mut random)
+            .map_err(|error| PipelineError::Template(error.to_string()))?;
+        if path_type == PathType::Ext {
+            for (line, result) in edited_lines.iter().zip(&mut results) {
+                if line.is_empty() {
+                    result.clear();
+                }
+            }
+        }
+        if compiled.has_expressions() {
+            let targets = template_targets(
+                self,
+                session,
+                path_type,
+                &edited_lines,
+                &results,
+                projects,
+                batch,
+            )?;
+            return Ok(PlanOutcome::Template(targets));
+        }
+        let ordinary_lines = results;
         let edited: Vec<PathBuf> = session
             .items
             .iter()
-            .zip(lines)
+            .zip(ordinary_lines)
             .map(|(item, line)| item.with_field(path_type, &line))
             .collect();
+        let mut ordinary_config = self.config.clone();
+        ordinary_config.enable_auto_rules = false;
+        let ordinary_pipeline = RenamePipeline {
+            config: ordinary_config,
+            clipboard_text: self.clipboard_text.clone(),
+            recursive: self.recursive,
+            absolute: self.absolute,
+        };
         if absolute {
-            self.plan_absolute(&session.items, &edited)
+            ordinary_pipeline
+                .plan_absolute(&session.items, &edited)
+                .map(PlanOutcome::Ordinary)
         } else {
-            Ok(self.plan(&session.items, &edited))
+            Ok(PlanOutcome::Ordinary(
+                ordinary_pipeline.plan(&session.items, &edited),
+            ))
         }
     }
 
@@ -254,7 +413,6 @@ impl RenamePipeline {
         items: &[PathItem],
         edited: &[PathBuf],
     ) -> Result<Vec<RenamePair>, PipelineError> {
-        let mut environment = EnvVars::default();
         items
             .iter()
             .zip(edited)
@@ -281,17 +439,6 @@ impl RenamePipeline {
                     }
                     let current = PathItem::with_directory_hint(&full, item.is_dir());
                     let mut name = current.name();
-                    if self.config.apply_rules && self.config.enable_envvars {
-                        let context = EnvContext {
-                            file: item.serialize(PathType::Full),
-                            clip_text: self.clipboard_text.clone(),
-                        };
-                        name = environment.expand(&name, Some(&context));
-                        absolute_path::check_name_segment(&name)?;
-                        if matches!(name.as_str(), "" | "." | "..") {
-                            return Err(io::Error::other("请填写完整的绝对路径和名称"));
-                        }
-                    }
                     if self.config.safety.sanitize {
                         name = sanitize_name(&name, "_");
                     } else if cfg!(windows) && name.contains(':') {
@@ -315,7 +462,6 @@ impl RenamePipeline {
     }
 
     pub fn plan(&self, items: &[PathItem], edited: &[PathBuf]) -> Vec<RenamePair> {
-        let mut environment = EnvVars::default();
         items
             .iter()
             .zip(edited)
@@ -329,15 +475,6 @@ impl RenamePipeline {
                             let value = rules::apply(&current.field(rule.scope), rule);
                             full = current.with_field(rule.scope, &value);
                         }
-                    }
-                    if self.config.enable_envvars {
-                        let current = PathItem::with_directory_hint(&full, item.full().is_dir());
-                        let context = EnvContext {
-                            file: item.full().to_string_lossy().into_owned(),
-                            clip_text: self.clipboard_text.clone(),
-                        };
-                        let name = environment.expand(&current.name(), Some(&context));
-                        full = current.directory().join(name);
                     }
                 }
                 if self.config.safety.sanitize {
@@ -372,7 +509,19 @@ impl RenamePipeline {
         logger: Option<RenameLogger>,
     ) -> Result<PipelineOutcome, PipelineError> {
         let temp_path = session.edit_path().to_owned();
-        let pairs = self.finish_plan(&session)?;
+        let outcome = self.finish_plan_outcome(&session)?;
+        if let PlanOutcome::Template(plan) = outcome {
+            return Ok(PipelineOutcome {
+                pairs: plan.pairs.clone(),
+                pending_template: Some(plan),
+                dry_run: true,
+                temp_path,
+                ..PipelineOutcome::default()
+            });
+        }
+        let PlanOutcome::Ordinary(pairs) = outcome else {
+            unreachable!()
+        };
         check_duplicate_targets(&pairs)?;
         let absolute_plan = session
             .absolute_sources
@@ -412,6 +561,327 @@ impl RenamePipeline {
             ..PipelineOutcome::default()
         })
     }
+}
+
+impl RenamePipeline {
+    pub fn execute_template_plan(
+        &self,
+        plan: &TemplatePlan,
+        selected_indexes: &[usize],
+        logger: Option<RenameLogger>,
+    ) -> Result<RenameResult, PipelineError> {
+        let mut indexes = selected_indexes.to_vec();
+        indexes.sort_unstable();
+        indexes.dedup();
+        if indexes.iter().any(|index| *index >= plan.pairs.len()) {
+            return Err(PipelineError::Template("模板计划选择包含无效行".into()));
+        }
+        let pairs: Vec<_> = indexes
+            .iter()
+            .map(|index| plan.pairs[*index].clone())
+            .collect();
+        check_duplicate_targets(&pairs)?;
+        let snapshot = plan.source_identities.for_pairs(&pairs);
+        for pair in &pairs {
+            let expected = snapshot
+                .0
+                .get(&pair.old)
+                .copied()
+                .ok_or_else(|| PipelineError::Template("缺少计划源身份快照".into()))?;
+            if entry_identity(&pair.old)? != Some(expected) {
+                return Err(PipelineError::Template(format!(
+                    "源项目已变化，请重新生成计划: {}",
+                    pair.old.display()
+                )));
+            }
+        }
+        if let Some(sources) = &plan.absolute_sources {
+            for source in sources {
+                if absolute_path::Parent::read(source.path.parent().expect("absolute source"))?
+                    != source.parent
+                {
+                    return Err(PipelineError::Template(format!(
+                        "source parent changed; create a new plan: {}",
+                        source.path.display()
+                    )));
+                }
+                source.check_entry(&source.path).map_err(|error| {
+                    PipelineError::Template(format!("source changed; create a new plan: {error}"))
+                })?;
+            }
+        }
+        let source_keys: HashSet<_> = pairs.iter().map(|pair| path_key(&pair.old)).collect();
+        for (parent, expected) in &plan.target_parent_identities {
+            if entry_identity(parent)? != *expected {
+                return Err(PipelineError::Template(format!(
+                    "target parent changed; create a new plan: {}",
+                    parent.display()
+                )));
+            }
+        }
+        for pair in &pairs {
+            let mut parent = pair.requested_new.parent();
+            while let Some(path) = parent {
+                if source_keys.contains(&path_key(path))
+                    && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+                {
+                    return Err(PipelineError::Template(format!(
+                        "target depends on a selected source directory: {}",
+                        path.display()
+                    )));
+                }
+                parent = path.parent();
+            }
+            if entry_identity(&pair.requested_new)?.is_some()
+                && !source_keys.contains(&path_key(&pair.requested_new))
+            {
+                return Err(PipelineError::Template(format!(
+                    "预览目标已被占用，请重新生成计划: {}",
+                    pair.requested_new.display()
+                )));
+            }
+        }
+        let checked = logger
+            .as_ref()
+            .map(|log| log.begin_checked_session(true))
+            .transpose()?;
+        let mut renamer = Renamer::with_checked_log_and_identities(checked, Some(snapshot.0));
+        renamer.exact_targets = true;
+        Ok(renamer.run(&pairs)?)
+    }
+}
+
+struct PipelineRandom;
+impl RandomSource for PipelineRandom {
+    fn random_digits(&mut self, length: usize) -> String {
+        use rand::Rng;
+        (0..length)
+            .map(|_| char::from(b'0' + rand::rng().random_range(0..10)))
+            .collect()
+    }
+    fn uuid(&mut self) -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+}
+
+fn template_projects(
+    items: &[PathItem],
+    values: &[String],
+    metadata: &[(DateTime<FixedOffset>, DateTime<FixedOffset>, i64)],
+) -> Result<Vec<ProjectContext>, PipelineError> {
+    let count = items.len() as i64;
+    items
+        .iter()
+        .zip(values)
+        .zip(metadata)
+        .enumerate()
+        .map(|(index, ((item, value), (mtime, ctime, size)))| {
+            Ok(ProjectContext::new(
+                value.clone(),
+                item.stem(),
+                item.name(),
+                item.ext(),
+                item.full().to_string_lossy().into_owned(),
+                item.directory()
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                *mtime,
+                *ctime,
+                *size,
+                index as i64 + 1,
+                count,
+            ))
+        })
+        .collect()
+}
+
+fn template_targets(
+    pipeline: &RenamePipeline,
+    session: &PlanSession,
+    path_type: PathType,
+    edited: &[String],
+    results: &[String],
+    project_contexts: Vec<ProjectContext>,
+    batch_context: BatchContext,
+) -> Result<TemplatePlan, PipelineError> {
+    let mut requested = Vec::with_capacity(results.len());
+    for (index, ((item, text), result)) in session.items.iter().zip(edited).zip(results).enumerate()
+    {
+        let target = match path_type {
+            PathType::Full => PathBuf::from(result),
+            _ => item.with_field(path_type, result),
+        };
+        if path_type == PathType::Full {
+            absolute_path::target_structure(&target).map_err(|error| {
+                PipelineError::Absolute(absolute_path::row_error(
+                    index + 1,
+                    item.full(),
+                    &target,
+                    error,
+                ))
+            })?;
+        }
+        let target = if pipeline.config.safety.sanitize {
+            if path_type == PathType::Full {
+                let mut clean = PathBuf::new();
+                for component in target.components() {
+                    use std::path::Component;
+                    match component {
+                        Component::Prefix(prefix) => clean.push(prefix.as_os_str()),
+                        Component::RootDir => clean.push(component.as_os_str()),
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            return Err(PipelineError::Template(format!(
+                                "row {}: parent path segments are not allowed",
+                                index + 1
+                            )));
+                        }
+                        Component::Normal(part) => {
+                            clean.push(sanitize_name(&part.to_string_lossy(), "_"))
+                        }
+                    }
+                }
+                clean
+            } else {
+                let filename = target.file_name().unwrap_or_default().to_string_lossy();
+                target.with_file_name(sanitize_name(&filename, "_"))
+            }
+        } else {
+            target
+        };
+        if path_type == PathType::Full {
+            absolute_path::target(&target, true).map_err(|error| {
+                PipelineError::Absolute(absolute_path::row_error(
+                    index + 1,
+                    item.full(),
+                    &target,
+                    error,
+                ))
+            })?;
+        }
+        requested.push(target);
+        let _ = text;
+    }
+    let pairs: Vec<_> = session
+        .items
+        .iter()
+        .zip(&requested)
+        .map(|(item, target)| RenamePair::new(item.full(), target))
+        .collect();
+    check_duplicate_targets(&pairs)?;
+    let mut requested_keys = HashSet::new();
+    if pairs
+        .iter()
+        .any(|pair| !requested_keys.insert(path_key(&pair.requested_new)))
+    {
+        return Err(PipelineError::Template(
+            "template rows produce duplicate targets".into(),
+        ));
+    }
+    for pair in &pairs {
+        if session.items.iter().any(|source| {
+            pair.requested_new.starts_with(source.full()) && pair.requested_new != source.full()
+        }) {
+            return Err(PipelineError::Template(format!(
+                "target depends on a selected source directory: {}",
+                pair.requested_new.display()
+            )));
+        }
+    }
+    for (index, pair) in pairs.iter().enumerate() {
+        for (other_index, other) in pairs.iter().enumerate() {
+            if index != other_index && other.requested_new.starts_with(&pair.requested_new) {
+                return Err(PipelineError::Template(format!(
+                    "one target is an ancestor of another target: {}",
+                    pair.requested_new.display()
+                )));
+            }
+        }
+    }
+    let source_keys: HashSet<_> = session
+        .items
+        .iter()
+        .map(|item| path_key(item.full()))
+        .collect();
+    let all_requested_keys: HashSet<_> = pairs
+        .iter()
+        .map(|pair| path_key(&pair.requested_new))
+        .collect();
+    let mut reserved = HashSet::new();
+    let mut rows = Vec::with_capacity(pairs.len());
+    let mut frozen_pairs = Vec::with_capacity(pairs.len());
+    for (index, ((pair, item), (text, result))) in pairs
+        .iter()
+        .zip(&session.items)
+        .zip(edited.iter().zip(results))
+        .enumerate()
+    {
+        let mut actual = pair.requested_new.clone();
+        let mut suffix = 1;
+        while {
+            let key = path_key(&actual);
+            let another_requested =
+                key != path_key(&pair.requested_new) && all_requested_keys.contains(&key);
+            let occupied_entry = entry_identity(&actual)?.is_some()
+                && (!source_keys.contains(&key) || actual != pair.requested_new);
+            another_requested || occupied_entry || reserved.contains(&key)
+        } {
+            actual = numbered_path(&pair.requested_new, suffix);
+            suffix += 1;
+        }
+        reserved.insert(path_key(&actual));
+        frozen_pairs.push(RenamePair::new(&pair.old, &actual));
+        rows.push(TemplateDisplayRow {
+            original: item.serialize(path_type),
+            edited: text.clone(),
+            requested_target: pair.requested_new.clone(),
+            actual_target: actual.clone(),
+            status: if pair.old == actual {
+                "unchanged"
+            } else if actual != pair.requested_new {
+                "numbered conflict target"
+            } else {
+                "ready"
+            }
+            .into(),
+        });
+        let _ = (index, result);
+    }
+    check_duplicate_targets(&frozen_pairs)?;
+    let source_identities = if session.absolute_sources.is_some() {
+        IdentitySnapshot(
+            session
+                .items
+                .iter()
+                .map(|item| {
+                    entry_identity(item.full())?
+                        .map(|identity| (item.full().to_owned(), identity))
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "模板源项目不存在"))
+                })
+                .collect::<io::Result<HashMap<_, _>>>()?,
+        )
+    } else {
+        session.identity_snapshot()
+    };
+    let mut parent_paths = HashSet::new();
+    let target_parent_identities = frozen_pairs
+        .iter()
+        .flat_map(|pair| pair.requested_new.ancestors().skip(1))
+        .filter(|path| parent_paths.insert(path.to_owned()))
+        .map(|path| Ok((path.to_owned(), entry_identity(path)?)))
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(TemplatePlan {
+        rows,
+        pairs: frozen_pairs,
+        source_identities,
+        project_contexts,
+        batch_context,
+        results: results.to_vec(),
+        target_parent_identities,
+        absolute_sources: session.absolute_sources.clone(),
+    })
 }
 
 pub fn preview_rows(pairs: &[RenamePair], config: &Config) -> Vec<PreviewRow> {
@@ -463,6 +933,7 @@ pub struct Renamer {
     restore_identities: Option<Vec<Option<Identity>>>,
     restore_entry_refs: Option<Vec<RestoreEntryRef>>,
     temp_sequence: usize,
+    exact_targets: bool,
 }
 
 impl Renamer {
@@ -474,6 +945,7 @@ impl Renamer {
             restore_identities: None,
             restore_entry_refs: None,
             temp_sequence: 0,
+            exact_targets: false,
         }
     }
 
@@ -485,6 +957,7 @@ impl Renamer {
             restore_identities: None,
             restore_entry_refs: None,
             temp_sequence: 0,
+            exact_targets: false,
         }
     }
 
@@ -499,6 +972,7 @@ impl Renamer {
             restore_identities: None,
             restore_entry_refs: None,
             temp_sequence: 0,
+            exact_targets: false,
         }
     }
 
@@ -606,12 +1080,18 @@ impl Renamer {
                 }
                 loop {
                     if entry_identity(&actual_new)?.is_some() {
+                        if self.exact_targets {
+                            return Err(io::Error::other("预览目标已被占用，请重新生成计划"));
+                        }
                         actual_new = unique_path(&pair.requested_new);
                     }
                     check_identity(&pair.old, identities[index])?;
                     match move_entry(&pair.old, &actual_new) {
                         Ok(()) => return Ok(()),
                         Err(error) if occupied(&error) => {
+                            if self.exact_targets {
+                                return Err(io::Error::other("预览目标已被占用，请重新生成计划"));
+                            }
                             actual_new = unique_path(&pair.requested_new);
                         }
                         Err(error) => return Err(error),
@@ -654,6 +1134,9 @@ impl Renamer {
             let mut target = requested.clone();
             let operation = loop {
                 if fs::symlink_metadata(&target).is_ok() {
+                    if self.exact_targets {
+                        break Err(io::Error::other("预览目标已被占用，请重新生成计划"));
+                    }
                     target = unique_path(requested);
                 }
                 let checked = check_identity(&temporary, identities[index]);
@@ -662,7 +1145,12 @@ impl Renamer {
                 }
                 match move_entry(&temporary, &target) {
                     Ok(()) => break Ok(()),
-                    Err(error) if occupied(&error) => target = unique_path(requested),
+                    Err(error) if occupied(&error) => {
+                        if self.exact_targets {
+                            break Err(io::Error::other("预览目标已被占用，请重新生成计划"));
+                        }
+                        target = unique_path(requested)
+                    }
                     Err(error) => break Err(error),
                 }
             };
@@ -950,6 +1438,422 @@ mod tests {
 
     fn pair(old: &Path, new: &Path) -> RenamePair {
         RenamePair::new(old, new)
+    }
+
+    #[test]
+    fn template_rows_unescape_dollars_and_freeze_results_in_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.txt");
+        fs::write(&source, "payload").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Name,
+            enable_auto_rules: false,
+            ..Config::default()
+        });
+        let mut session = pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+        let edit = session.edit_file.as_mut().unwrap();
+        fs::write(edit.path(), "$${stem}-${seq(width=2)}.txt\n").unwrap();
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!("expected a frozen template plan");
+        };
+        assert_eq!(plan.rows[0].edited, "$${stem}-${seq(width=2)}.txt");
+        assert_eq!(
+            plan.rows[0].requested_target.file_name().unwrap(),
+            "${stem}-01.txt"
+        );
+        assert_eq!(plan.rows[0].actual_target, plan.rows[0].requested_target);
+        assert!(source.exists(), "planning must not execute the rename");
+    }
+
+    #[test]
+    fn legacy_environment_setting_does_not_expand_in_ordinary_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.txt");
+        fs::write(&source, "payload").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Name,
+            enable_envvars: true,
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+        assert!(matches!(
+            pipeline.finish_plan_outcome(&session).unwrap(),
+            PlanOutcome::Ordinary(_)
+        ));
+        assert_eq!(
+            pipeline.finish_plan(&session).unwrap()[0]
+                .requested_new
+                .file_name()
+                .unwrap(),
+            "a.txt"
+        );
+    }
+
+    fn template_test_session(
+        lines: &[&str],
+        path_type: PathType,
+    ) -> (tempfile::TempDir, RenamePipeline, PlanSession) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..lines.len())
+            .map(|index| {
+                let path = dir.path().join(format!("source{index}.txt"));
+                fs::write(&path, format!("payload{index}")).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type,
+            sort_by: "name".into(),
+            expand_subdirs: false,
+            ..Config::default()
+        });
+        let session = pipeline.prepare(&paths).unwrap();
+        fs::write(session.edit_path(), format!("{}\n", lines.join("\n"))).unwrap();
+        (dir, pipeline, session)
+    }
+
+    #[test]
+    fn template_escaped_only_rows_use_ordinary_flow_after_single_unescape() {
+        let (_dir, pipeline, session) = template_test_session(&["$${uuid()}-$$"], PathType::Stem);
+        let PlanOutcome::Ordinary(pairs) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            pairs[0].requested_new.file_name().unwrap(),
+            "${uuid()}-$.txt"
+        );
+    }
+
+    #[test]
+    fn template_rules_run_once_before_expansion_and_keep_dots_in_raw_stem() {
+        let (_dir, mut pipeline, session) =
+            template_test_session(&["${replace(stem, \"source\", \"a.b\")}"], PathType::Stem);
+        pipeline.config.auto_rules = vec![Rule {
+            scope: PathType::Stem,
+            kind: "insert".into(),
+            insert: "${seq()}-".into(),
+            ..Rule::default()
+        }];
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            plan.rows[0].actual_target.file_name().unwrap(),
+            "1-a.b0.txt"
+        );
+    }
+
+    #[test]
+    fn template_value_uses_original_field_for_edited_and_rule_generated_expressions() {
+        let (_dir, mut pipeline, session) =
+            template_test_session(&["edited-${value}"], PathType::Stem);
+        let PlanOutcome::Template(edited_plan) = pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            edited_plan.rows[0]
+                .actual_target
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("edited-source0")
+        );
+
+        pipeline.config.auto_rules = vec![Rule {
+            scope: PathType::Stem,
+            kind: "insert".into(),
+            insert: "${value}-".into(),
+            ..Rule::default()
+        }];
+        let (_dir, _pipeline, session) = template_test_session(&["plain"], PathType::Stem);
+        let pipeline = RenamePipeline {
+            config: Config {
+                open_editor: false,
+                path_type: PathType::Stem,
+                sort_by: "name".into(),
+                expand_subdirs: false,
+                auto_rules: vec![Rule {
+                    scope: PathType::Stem,
+                    kind: "insert".into(),
+                    insert: "${value}-".into(),
+                    ..Rule::default()
+                }],
+                ..Config::default()
+            },
+            clipboard_text: None,
+            recursive: false,
+            absolute: false,
+        };
+        let PlanOutcome::Template(rule_plan) = pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            rule_plan.rows[0]
+                .actual_target
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("source0-plain")
+        );
+    }
+
+    #[test]
+    fn template_batch_context_and_metadata_are_frozen_before_editing() {
+        let (_dir, mut pipeline, session) =
+            template_test_session(&["${size}-${clipboard()}"], PathType::Stem);
+        pipeline.clipboard_text = Some("captured".into());
+        let session = PlanSession {
+            clipboard_text: Some("captured".into()),
+            ..session
+        };
+        pipeline.clipboard_text = Some("changed".into());
+        fs::write(session.items[0].full(), "longer replacement contents").unwrap();
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!()
+        };
+        assert!(
+            plan.rows[0]
+                .actual_target
+                .to_string_lossy()
+                .contains("8-captured")
+        );
+        assert!(
+            plan.rows[0]
+                .actual_target
+                .to_string_lossy()
+                .contains("captured")
+        );
+    }
+
+    #[test]
+    fn template_complete_never_executes_even_without_dry_run_and_freezes_suffix() {
+        for dry_run in [true, false] {
+            let (dir, pipeline, session) =
+                template_test_session(&["${upper(\"target\")}"], PathType::Stem);
+            fs::write(dir.path().join("TARGET.txt"), "occupied").unwrap();
+            let source = session.items[0].full().to_owned();
+            let outcome = pipeline.complete(session, dry_run, None).unwrap();
+            let plan = outcome.pending_template.unwrap();
+            assert_eq!(
+                plan.rows[0].actual_target,
+                dir.path().join("TARGET (1).txt")
+            );
+            assert_eq!(plan.rows[0].requested_target, dir.path().join("TARGET.txt"));
+            assert_eq!(plan.rows[0].status, "numbered conflict target");
+            assert_eq!(plan.results, ["TARGET"]);
+            assert_eq!(plan.project_contexts.len(), 1);
+            assert!(source.exists());
+            assert_eq!(
+                pipeline
+                    .execute_template_plan(&plan, &[0], None)
+                    .unwrap()
+                    .success,
+                [(source, dir.path().join("TARGET (1).txt"))]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_is_occupied_when_freezing_template_suffix() {
+        use std::os::unix::fs::symlink;
+        let (dir, pipeline, session) =
+            template_test_session(&["${upper(\"target\")}"], PathType::Stem);
+        symlink(dir.path().join("absent"), dir.path().join("TARGET.txt")).unwrap();
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            plan.rows[0].actual_target,
+            dir.path().join("TARGET (1).txt")
+        );
+        assert_eq!(plan.rows[0].status, "numbered conflict target");
+    }
+
+    #[test]
+    fn template_stale_target_or_source_aborts_entire_selected_batch() {
+        for stale_source in [true, false] {
+            let (dir, pipeline, session) =
+                template_test_session(&["${seq()}", "${seq()}"], PathType::Stem);
+            let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap()
+            else {
+                panic!()
+            };
+            if stale_source {
+                fs::rename(&plan.pairs[1].old, dir.path().join("saved")).unwrap();
+                fs::write(&plan.pairs[1].old, "replacement").unwrap();
+            } else {
+                fs::write(&plan.pairs[1].requested_new, "intruder").unwrap();
+            }
+            assert!(
+                pipeline
+                    .execute_template_plan(&plan, &[0, 1], None)
+                    .is_err()
+            );
+            assert!(plan.pairs[0].old.exists());
+            assert!(!plan.pairs[0].requested_new.exists());
+        }
+    }
+
+    #[test]
+    fn template_rejects_relative_full_path_and_source_target_directory_dependencies() {
+        let (_dir, pipeline, session) =
+            template_test_session(&["relative/${stem}"], PathType::Full);
+        assert!(pipeline.finish_plan_outcome(&session).is_err());
+        let (dir, pipeline, session) = template_test_session(&["${stem}/nested"], PathType::Full);
+        fs::write(
+            session.edit_path(),
+            format!("{}/${{stem}}/nested\n", dir.path().display()),
+        )
+        .unwrap();
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!()
+        };
+        assert_eq!(plan.rows[0].actual_target, plan.pairs[0].requested_new);
+
+        let root = tempfile::tempdir().unwrap();
+        let selected_dir = root.path().join("selected");
+        fs::create_dir(&selected_dir).unwrap();
+        fs::write(selected_dir.join("inside.txt"), "payload").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Full,
+            expand_subdirs: false,
+            exclude: crate::config::ExcludeOptions {
+                hidden: false,
+                system: false,
+                ..Default::default()
+            },
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[selected_dir.to_string_lossy().into_owned()])
+            .unwrap();
+        fs::write(
+            session.edit_path(),
+            format!("{}\\${{stem}}\\nested\n", selected_dir.display()),
+        )
+        .unwrap();
+        assert!(pipeline.finish_plan_outcome(&session).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_template_sanitizes_directory_and_file_segments_before_final_validation() {
+        let (dir, pipeline, session) = template_test_session(&["placeholder"], PathType::Full);
+        fs::write(
+            session.edit_path(),
+            format!("{}\\bad?\\bad*${{stem}}.txt\n", dir.path().display()),
+        )
+        .unwrap();
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!()
+        };
+        assert!(
+            plan.rows[0]
+                .actual_target
+                .ends_with("bad_\\bad_source0.txt")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_template_rejects_targets_with_trailing_separator_or_dot_segment() {
+        let (dir, pipeline, session) = template_test_session(&["placeholder"], PathType::Full);
+        for suffix in ["\\", "\\."] {
+            fs::write(
+                session.edit_path(),
+                format!("{}\\bad?\\${{stem}}{suffix}\n", dir.path().display()),
+            )
+            .unwrap();
+            assert!(
+                pipeline.finish_plan_outcome(&session).is_err(),
+                "{suffix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn template_selected_swap_requires_both_sources_and_executes_exact_targets() {
+        let (_dir, pipeline, session) =
+            template_test_session(&["${\"source1\"}", "${\"source0\"}"], PathType::Stem);
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!()
+        };
+        assert!(pipeline.execute_template_plan(&plan, &[0], None).is_err());
+        assert_eq!(fs::read(&plan.pairs[0].old).unwrap(), b"payload0");
+        let result = pipeline
+            .execute_template_plan(&plan, &[1, 0], None)
+            .unwrap();
+        assert_eq!(result.success.len(), 2);
+        assert!(result.failed.is_empty(), "{result:?}");
+        assert_eq!(fs::read(&plan.pairs[0].old).unwrap(), b"payload1");
+        assert_eq!(fs::read(&plan.pairs[1].old).unwrap(), b"payload0");
+    }
+
+    #[test]
+    fn template_rejects_target_parent_changes_before_any_move() {
+        let (dir, mut pipeline, session) =
+            template_test_session(&["placeholder", "placeholder"], PathType::Full);
+        pipeline.config.enable_auto_rules = false;
+        let parent = dir.path().join("output");
+        fs::create_dir(&parent).unwrap();
+        fs::write(
+            session.edit_path(),
+            format!(
+                "{}\n{}\n",
+                parent.join("${stem}").display(),
+                parent.join("${stem}").display()
+            ),
+        )
+        .unwrap();
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!()
+        };
+        fs::rename(&parent, dir.path().join("saved-output")).unwrap();
+        fs::create_dir(&parent).unwrap();
+        assert!(
+            pipeline
+                .execute_template_plan(&plan, &[0, 1], None)
+                .is_err()
+        );
+        assert!(
+            plan.pairs
+                .iter()
+                .all(|pair| pair.old.exists() && !pair.requested_new.exists())
+        );
+    }
+
+    #[test]
+    fn template_full_paths_reject_target_ancestor_dependencies() {
+        let (dir, pipeline, session) =
+            template_test_session(&["placeholder", "placeholder"], PathType::Full);
+        fs::write(
+            session.edit_path(),
+            format!(
+                "{}\n{}\n",
+                dir.path().join("${\"new\"}").display(),
+                dir.path().join("new/${stem}").display()
+            ),
+        )
+        .unwrap();
+        assert!(pipeline.finish_plan_outcome(&session).is_err());
+    }
+
+    #[test]
+    fn template_targets_that_overlap_sources_get_frozen_suffixes() {
+        let (_dir, pipeline, session) =
+            template_test_session(&["${\"source1\"}", "source1"], PathType::Stem);
+        assert!(pipeline.finish_plan_outcome(&session).is_err());
     }
 
     #[cfg(windows)]

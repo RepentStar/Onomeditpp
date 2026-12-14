@@ -20,6 +20,7 @@ fn main() {
         "add" => lines.push(lines[0].clone()),
         "duplicate" => lines[1] = lines[0].clone(),
         "alter" => lines[0].push_str("-changed"),
+        "template" => lines[0] = "${upper(stem)}-new".to_owned(),
         "separator" => lines[0] = lines[0].replace("<-->", "<->"),
         "invalid" => { fs::write(path, [0xff]).unwrap(); return; }
         _ => panic!("unknown mode"),

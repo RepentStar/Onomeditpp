@@ -13,7 +13,7 @@ use onomedit_core::journal::{RenameLogger, RestoreSnapshot};
 use onomedit_core::path::{PathItem, PathType};
 use onomedit_core::pipeline::{
     DuplicateTargetError, IdentitySnapshot, RenamePair, RenamePipeline, RenameResult, Renamer,
-    find_duplicate_targets, restore_snapshot,
+    TemplatePlan, find_duplicate_targets, restore_snapshot,
 };
 use onomedit_platform::{clipboard, editor};
 
@@ -55,6 +55,7 @@ enum WorkerEvent {
         base: PathBuf,
         config: Box<Config>,
         dry_run: bool,
+        template_plan: Option<TemplatePlan>,
     },
     Completed {
         result: RenameResult,
@@ -69,6 +70,9 @@ struct ConfirmRow {
     pair: RenamePair,
     old_display: String,
     new_display: String,
+    template_display: Option<String>,
+    requested_display: Option<String>,
+    template_status: Option<String>,
     diff: String,
     distance: usize,
     checked: bool,
@@ -80,6 +84,7 @@ struct ConfirmationState {
     config: Config,
     dry_run: bool,
     identities: IdentitySnapshot,
+    template_plan: Option<TemplatePlan>,
 }
 
 impl ConfirmationState {
@@ -89,6 +94,7 @@ impl ConfirmationState {
         config: Config,
         dry_run: bool,
         identities: IdentitySnapshot,
+        template_plan: Option<TemplatePlan>,
     ) -> Self {
         let rows = pairs
             .into_iter()
@@ -96,6 +102,12 @@ impl ConfirmationState {
             .map(|(id, pair)| {
                 let old_display = display_path(&pair.old, base);
                 let new_display = display_path(&pair.requested_new, base);
+                let template_row = template_plan.as_ref().and_then(|plan| plan.rows.get(id));
+                let template_display = template_row.map(|row| row.edited.clone());
+                let requested_display = template_row
+                    .filter(|row| row.requested_target != row.actual_target)
+                    .map(|row| display_path(&row.requested_target, base));
+                let template_status = template_row.map(|row| row.status.clone());
                 ConfirmRow {
                     id,
                     diff: if config.preview.diff {
@@ -111,6 +123,9 @@ impl ConfirmationState {
                     pair,
                     old_display,
                     new_display,
+                    template_display,
+                    requested_display,
+                    template_status,
                     checked: true,
                 }
             })
@@ -120,6 +135,7 @@ impl ConfirmationState {
             config,
             dry_run,
             identities,
+            template_plan,
         }
     }
 
@@ -133,6 +149,14 @@ impl ConfirmationState {
 
     fn selected_identities(&self) -> IdentitySnapshot {
         self.identities.for_pairs(&self.selected_pairs())
+    }
+
+    fn selected_indexes(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .filter(|row| row.checked)
+            .map(|row| row.id)
+            .collect()
     }
 }
 
@@ -384,14 +408,24 @@ impl OnomeditApp {
                     )
                     .map_err(|error| error.to_string())?;
                 }
-                let pairs = pipeline
-                    .finish_plan(&session)
+                let outcome = pipeline
+                    .finish_plan_outcome(&session)
                     .map_err(|error| error.to_string())?;
+                let (pairs, template_plan) = match outcome {
+                    onomedit_core::pipeline::PlanOutcome::Ordinary(pairs) => (pairs, None),
+                    onomedit_core::pipeline::PlanOutcome::Template(plan) => {
+                        (plan.pairs.clone(), Some(plan))
+                    }
+                };
                 let conflicts = find_duplicate_targets(&pairs);
                 if !conflicts.is_empty() {
                     return Err(DuplicateTargetError { conflicts }.to_string());
                 }
-                if !dry_run && settings.skip_confirmation {
+                if should_execute_without_confirmation(
+                    settings.skip_confirmation,
+                    dry_run,
+                    template_plan.is_some(),
+                ) {
                     let logger = RenameLogger::new(config::log_dir());
                     let result = Renamer::run_checked_with_snapshot(
                         &pairs,
@@ -417,6 +451,7 @@ impl OnomeditApp {
                             base,
                             config: Box::new(settings),
                             dry_run,
+                            template_plan,
                         },
                     );
                 }
@@ -441,6 +476,8 @@ impl OnomeditApp {
         }
         let pairs = confirmation.selected_pairs();
         let identities = confirmation.selected_identities();
+        let template_plan = confirmation.template_plan.clone();
+        let selected_indexes = confirmation.selected_indexes();
         if pairs.is_empty() {
             self.status = self.language().text("未勾选任何项目").to_owned();
             return;
@@ -451,6 +488,27 @@ impl OnomeditApp {
         let repaint = context.clone();
         std::thread::spawn(move || {
             let logger = RenameLogger::new(config::log_dir());
+            if let Some(plan) = template_plan {
+                let result = RenamePipeline::new(Config::default()).execute_template_plan(
+                    &plan,
+                    &selected_indexes,
+                    Some(logger),
+                );
+                match result {
+                    Ok(result) => send_event(
+                        &sender,
+                        &repaint,
+                        WorkerEvent::Completed {
+                            result,
+                            operation: Operation::Rename,
+                        },
+                    ),
+                    Err(error) => {
+                        send_event(&sender, &repaint, WorkerEvent::Failed(error.to_string()))
+                    }
+                }
+                return;
+            }
             match Renamer::run_checked_with_snapshot(&pairs, Some(logger), identities) {
                 Ok(result) => send_event(
                     &sender,
@@ -538,6 +596,7 @@ impl OnomeditApp {
                     base,
                     config,
                     dry_run,
+                    template_plan,
                 } => {
                     self.busy = false;
                     self.status = match (self.language(), dry_run) {
@@ -553,7 +612,12 @@ impl OnomeditApp {
                         }
                     };
                     self.view = View::Confirm(ConfirmationState::new(
-                        pairs, &base, *config, dry_run, identities,
+                        pairs,
+                        &base,
+                        *config,
+                        dry_run,
+                        identities,
+                        template_plan,
                     ));
                 }
                 WorkerEvent::Completed { result, operation } => {
@@ -782,7 +846,14 @@ impl OnomeditApp {
                     .show(ui, |ui| {
                         ui.strong(language.text("执行"));
                         ui.strong(language.text("原文件名"));
-                        ui.strong(language.text("新文件名"));
+                        if confirmation.template_plan.is_some() {
+                            ui.strong(language.text("编辑模板"));
+                            ui.strong(language.text("请求目标"));
+                            ui.strong(language.text("实际目标"));
+                            ui.strong(language.text("状态"));
+                        } else {
+                            ui.strong(language.text("新文件名"));
+                        }
                         if confirmation.config.preview.diff {
                             ui.strong(language.text("差异"));
                         }
@@ -799,8 +870,16 @@ impl OnomeditApp {
                             });
                             ui.label(&row.old_display)
                                 .on_hover_text(row.pair.old.display().to_string());
-                            ui.label(&row.new_display)
-                                .on_hover_text(row.pair.requested_new.display().to_string());
+                            if confirmation.template_plan.is_some() {
+                                ui.label(row.template_display.as_deref().unwrap_or_default());
+                                ui.label(row.requested_display.as_deref().unwrap_or_default());
+                                ui.label(&row.new_display)
+                                    .on_hover_text(row.pair.requested_new.display().to_string());
+                                ui.label(row.template_status.as_deref().unwrap_or_default());
+                            } else {
+                                ui.label(&row.new_display)
+                                    .on_hover_text(row.pair.requested_new.display().to_string());
+                            }
                             if confirmation.config.preview.diff {
                                 ui.label(&row.diff);
                             }
@@ -895,11 +974,6 @@ impl OnomeditApp {
                             &mut draft.config.open_editor,
                         );
                         setting_check(ui, language.text("应用规则"), &mut draft.config.apply_rules);
-                        setting_check(
-                            ui,
-                            language.text("环境变量替换"),
-                            &mut draft.config.enable_envvars,
-                        );
                         setting_check(
                             ui,
                             language.text("自动替换规则"),
@@ -1248,6 +1322,14 @@ fn display_path(path: &Path, base: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .into_owned()
+}
+
+fn should_execute_without_confirmation(
+    skip_confirmation: bool,
+    dry_run: bool,
+    has_template_plan: bool,
+) -> bool {
+    skip_confirmation && !dry_run && !has_template_plan
 }
 
 fn setting_text(ui: &mut egui::Ui, label: &str, value: &mut String) {
@@ -1805,6 +1887,7 @@ mod tests {
             Config::default(),
             false,
             IdentitySnapshot::default(),
+            None,
         );
         assert_eq!(state.rows[0].id, 0);
         assert_eq!(state.rows[0].old_display, "a.txt");
@@ -1813,6 +1896,298 @@ mod tests {
         assert_eq!(
             state.selected_pairs(),
             vec![pair("C:/work/c.txt", "C:/work/d.txt")]
+        );
+        assert_eq!(state.selected_indexes(), [1]);
+    }
+
+    #[test]
+    fn template_plan_cannot_use_skip_confirmation_to_execute_directly() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.txt");
+        fs::write(&source, "payload").unwrap();
+        let mut app = test_app();
+        app.config.skip_confirmation = true;
+        app.config.auto_rules = vec![onomedit_core::rules::Rule {
+            scope: PathType::Stem,
+            find: "source".into(),
+            replace: "renamed-${upper(stem)}".into(),
+            ..Default::default()
+        }];
+        app.raw_paths = vec![source.clone()];
+        app.shown_paths = vec![source.clone()];
+        app.busy = false;
+
+        app.start_plan(&egui::Context::default(), true, false);
+        wait_for_worker(&mut app);
+
+        let View::Confirm(state) = &app.view else {
+            panic!("template plan must require confirmation: {}", app.status)
+        };
+        assert!(state.template_plan.is_some());
+        assert!(!state.dry_run);
+        assert!(
+            app.close_at.is_none(),
+            "exit_after cannot bypass confirmation"
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"payload");
+        assert!(!root.path().join("renamed-SOURCE.txt").exists());
+    }
+
+    fn wait_for_worker(app: &mut OnomeditApp) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.busy && Instant::now() < deadline {
+            app.receive_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.busy, "worker timed out: {}", app.status);
+        assert!(app.alert.is_none(), "worker failed: {:?}", app.alert);
+    }
+
+    fn template_confirmation_fixture() -> (tempfile::TempDir, OnomeditApp) {
+        let root = tempfile::tempdir().unwrap();
+        let mut sources = Vec::new();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let source = root.path().join(name);
+            fs::write(&source, name).unwrap();
+            sources.push(source.to_string_lossy().into_owned());
+        }
+        let config = Config {
+            open_editor: false,
+            expand_subdirs: false,
+            ..Config::default()
+        };
+        let pipeline = RenamePipeline::new(config.clone());
+        let session = pipeline.prepare(&sources).unwrap();
+        fs::write(
+            session.edit_path(),
+            "${seq(width=2)}-${stem}\n${seq(width=2)}-${stem}\n${seq(width=2)}-${stem}\n",
+        )
+        .unwrap();
+        let onomedit_core::pipeline::PlanOutcome::Template(plan) =
+            pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!("expected template plan")
+        };
+        let mut app = test_app();
+        app.busy = false;
+        app.view = View::Confirm(ConfirmationState::new(
+            plan.pairs.clone(),
+            root.path(),
+            config,
+            false,
+            plan.source_identities.for_pairs(&plan.pairs),
+            Some(plan),
+        ));
+        (root, app)
+    }
+
+    fn render_confirmation(
+        context: &egui::Context,
+        app: &mut OnomeditApp,
+        input: egui::RawInput,
+    ) -> egui::FullOutput {
+        context.run(input, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                app.show_confirmation(context, ui);
+            });
+        })
+    }
+
+    #[test]
+    fn cancelling_template_confirmation_does_not_mutate_files() {
+        let (root, mut app) = template_confirmation_fixture();
+        let context = egui::Context::default();
+        let output = render_confirmation(&context, &mut app, Default::default());
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.job.text == "取消" => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .expect("cancel button must be rendered");
+        for pressed in [true, false] {
+            render_confirmation(
+                &context,
+                &mut app,
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(matches!(app.view, View::Main));
+        assert!(!app.busy);
+        assert!(app.close_at.is_none());
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            assert_eq!(fs::read_to_string(root.path().join(name)).unwrap(), name);
+        }
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn selected_template_indexes_keep_frozen_sequence_after_deselection() {
+        let (root, mut app) = template_confirmation_fixture();
+        let View::Confirm(state) = &mut app.view else {
+            panic!("expected confirmation")
+        };
+        state.rows[0].checked = false;
+        state.rows[1].checked = false;
+        assert_eq!(state.selected_indexes(), [2]);
+        let result = RenamePipeline::new(Config::default())
+            .execute_template_plan(
+                state.template_plan.as_ref().unwrap(),
+                &state.selected_indexes(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            result.success,
+            [(root.path().join("c.txt"), root.path().join("03-c.txt"))]
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("03-c.txt")).unwrap(),
+            "c.txt"
+        );
+        assert!(root.path().join("a.txt").exists());
+        assert!(root.path().join("b.txt").exists());
+        assert!(!root.path().join("01-c.txt").exists());
+    }
+
+    #[test]
+    fn template_confirmation_retains_frozen_plan_and_edited_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.txt");
+        fs::write(&source, "payload").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Name,
+            expand_subdirs: false,
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+        fs::write(session.edit_path(), "${upper(stem)}.txt\n").unwrap();
+        let onomedit_core::pipeline::PlanOutcome::Template(plan) =
+            pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!("expected template plan")
+        };
+        let state = ConfirmationState::new(
+            plan.pairs.clone(),
+            root.path(),
+            Config::default(),
+            false,
+            plan.source_identities.for_pairs(&plan.pairs),
+            Some(plan),
+        );
+        assert!(state.template_plan.is_some());
+        assert_eq!(
+            state.rows[0].template_display.as_deref(),
+            Some("${upper(stem)}.txt")
+        );
+        assert_eq!(state.selected_indexes(), [0]);
+    }
+
+    #[test]
+    fn rendered_template_confirmation_shows_requested_actual_and_status() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("a.txt");
+        let source2 = root.path().join("b.txt");
+        let requested = root.path().join("requested.txt");
+        let actual = root.path().join("requested (1).txt");
+        fs::write(&source, "payload").unwrap();
+        fs::write(&source2, "payload2").unwrap();
+        fs::write(&requested, "occupied").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Stem,
+            expand_subdirs: false,
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[
+                source.to_string_lossy().into_owned(),
+                source2.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+        fs::write(
+            session.edit_path(),
+            "${\"requested\"}\n${\"same_target\"}\n",
+        )
+        .unwrap();
+        let onomedit_core::pipeline::PlanOutcome::Template(plan) =
+            pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!("expected template plan")
+        };
+        let conflict = plan
+            .rows
+            .iter()
+            .find(|row| row.requested_target == requested)
+            .unwrap();
+        assert_eq!(conflict.actual_target, actual);
+        let identical = plan
+            .rows
+            .iter()
+            .find(|row| row.requested_target.file_name().unwrap() == "same_target.txt")
+            .unwrap();
+        assert_eq!(identical.requested_target, identical.actual_target);
+
+        let state = ConfirmationState::new(
+            plan.pairs.clone(),
+            root.path(),
+            Config::default(),
+            false,
+            plan.source_identities.for_pairs(&plan.pairs),
+            Some(plan),
+        );
+        let mut app = test_app();
+        app.view = View::Confirm(state);
+        let context = egui::Context::default();
+        let output = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                app.show_confirmation(context, ui);
+            });
+        });
+        let rendered: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for expected in [
+            "a.txt",
+            "${\"requested\"}",
+            "requested.txt",
+            "requested (1).txt",
+            "numbered conflict target",
+        ] {
+            assert!(
+                rendered.contains(&expected),
+                "missing {expected:?}: {rendered:?}"
+            );
+        }
+        assert_eq!(
+            rendered
+                .iter()
+                .filter(|text| **text == "same_target.txt")
+                .count(),
+            1,
+            "identical requested and actual target is displayed once: {rendered:?}"
         );
     }
 
@@ -1824,9 +2199,41 @@ mod tests {
             Config::default(),
             true,
             IdentitySnapshot::default(),
+            None,
         );
         assert!(state.dry_run);
         assert_eq!(state.selected_pairs().len(), 1);
+    }
+
+    #[test]
+    fn executing_a_dry_run_confirmation_does_not_mutate_files() {
+        let (root, mut app) = template_confirmation_fixture();
+        let View::Confirm(state) = &mut app.view else {
+            panic!("expected confirmation")
+        };
+        state.dry_run = true;
+        let context = egui::Context::default();
+        let output = render_confirmation(&context, &mut app, Default::default());
+        let rendered: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(rendered.contains(&"关闭预览"));
+        assert!(!rendered.contains(&"执行重命名"));
+        assert!(!rendered.contains(&"全选"));
+
+        app.execute_confirmation(&context);
+
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            assert_eq!(fs::read_to_string(root.path().join(name)).unwrap(), name);
+        }
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+        assert!(!app.busy);
+        assert!(app.status.contains("不会执行"));
     }
 
     #[test]
@@ -1836,6 +2243,51 @@ mod tests {
         draft.editor_timeout = "invalid".to_owned();
         assert_eq!(draft.finish().unwrap_err(), "等待超时必须是数字");
         assert_eq!(source.editor_timeout, Config::default().editor_timeout);
+    }
+
+    #[test]
+    fn settings_render_does_not_offer_legacy_envvar_toggle() {
+        for language in ALL_LANGUAGES {
+            let mut app = test_app();
+            app.config.language = language.code().into();
+            app.view = View::Settings(SettingsDraft::new(&app.config));
+            let context = egui::Context::default();
+            let output = context.run(Default::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    app.show_settings(ui);
+                });
+            });
+            let rendered: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+
+            assert!(rendered.contains(&language.text("应用规则")));
+            assert!(rendered.contains(&language.text("自动替换规则")));
+            assert!(!rendered.contains(&"环境变量替换"));
+            assert!(!rendered.contains(&"Expand variables"));
+        }
+    }
+
+    #[test]
+    fn saving_settings_preserves_legacy_envvar_values() {
+        for value in ["false", "true"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("config.json");
+            fs::write(&path, format!(r#"{{"enable_envvars":{value}}}"#)).unwrap();
+            let source = config::try_load_from(&path).unwrap();
+            let draft = SettingsDraft::new(&source);
+            config::commit_candidate_at(draft.finish().unwrap(), &path).unwrap();
+            let disk: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                disk["enable_envvars"],
+                serde_json::from_str::<serde_json::Value>(value).unwrap()
+            );
+        }
     }
 
     #[test]
@@ -1958,6 +2410,7 @@ mod tests {
             Config::default(),
             false,
             session.identity_snapshot(),
+            None,
         );
         drop(session);
         assert!(!edit.exists());

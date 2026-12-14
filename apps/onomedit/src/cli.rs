@@ -933,6 +933,7 @@ fn localized_pipeline_error(error: &PipelineError) -> String {
             message
         }
         PipelineError::Absolute(message) => localized_absolute_error(message, current()),
+        PipelineError::Template(message) => message.clone(),
         PipelineError::EditFile(onomedit_core::edit_file::EditFileError::Io(error))
         | PipelineError::Io(error) => error.to_string(),
     }
@@ -1547,7 +1548,96 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
             return 1;
         }
     };
+    if let Some(plan) = outcome.pending_template {
+        for row in &plan.rows {
+            output_line!(
+                "{}  [{}]  requested: {}  actual: {}  ({})",
+                row.original,
+                row.edited,
+                row.requested_target.display(),
+                row.actual_target.display(),
+                row.status
+            );
+        }
+        output_line!(
+            "{}",
+            match current() {
+                Language::ZhCn => "模板计划已冻结，尚未修改文件。",
+                Language::EnUs => "Frozen template plan; no files have been changed.",
+            }
+        );
+        let result = confirm_and_execute_template(
+            &pipeline,
+            &plan,
+            args.dry_run,
+            !from_pipe && io::stdin().is_terminal(),
+            io::stdin().lock(),
+            Some(RenameLogger::new(config::log_dir())),
+        );
+        return match result {
+            Ok(Some(result)) => print_result(&result, false),
+            Ok(None) => 0,
+            Err(error) => {
+                localized_error(&localized_pipeline_error(&error));
+                1
+            }
+        };
+    }
     print_outcome(outcome)
+}
+
+fn template_confirmation_answer(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn read_template_confirmation(mut input: impl std::io::BufRead, terminal: bool) -> bool {
+    if !terminal {
+        return false;
+    }
+    let mut answer = String::new();
+    matches!(input.read_line(&mut answer), Ok(count) if count > 0)
+        && template_confirmation_answer(&answer)
+}
+
+fn confirm_and_execute_template(
+    pipeline: &RenamePipeline,
+    plan: &onomedit_core::pipeline::TemplatePlan,
+    dry_run: bool,
+    terminal: bool,
+    input: impl std::io::BufRead,
+    logger: Option<RenameLogger>,
+) -> Result<Option<RenameResult>, PipelineError> {
+    if dry_run {
+        return Ok(None);
+    }
+    if !pipeline.config.open_editor && !terminal {
+        return Err(PipelineError::Template(match current() {
+            Language::ZhCn => "非交互模板执行不可用，请使用 --dry-run".into(),
+            Language::EnUs => {
+                "Noninteractive template execution is unavailable; use --dry-run".into()
+            }
+        }));
+    }
+    if !terminal {
+        return Err(PipelineError::Template(match current() {
+            Language::ZhCn => "模板计划需要终端确认；请在交互终端运行或使用 --dry-run".into(),
+            Language::EnUs => "Template plans require terminal confirmation; use an interactive terminal or --dry-run".into(),
+        }));
+    }
+    output_line!(
+        "{}",
+        match current() {
+            Language::ZhCn => "执行此计划？[y/N]",
+            Language::EnUs => "Execute this plan? [y/N]",
+        }
+    );
+    if !read_template_confirmation(input, terminal) {
+        return Ok(None);
+    }
+    let indexes: Vec<_> = (0..plan.pairs.len()).collect();
+    pipeline
+        .execute_template_plan(plan, &indexes, logger)
+        .map(Some)
 }
 
 fn print_outcome(outcome: PipelineOutcome) -> i32 {
@@ -1930,6 +2020,126 @@ fn launch_gui() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_confirmation_accepts_only_y_or_yes() {
+        for answer in ["y", "Y", " yes ", "YES"] {
+            assert!(template_confirmation_answer(answer));
+        }
+        for answer in ["", "n", "no", "yeah", "y\nmore"] {
+            assert!(!template_confirmation_answer(answer));
+        }
+        assert!(!read_template_confirmation(&b"yes\n"[..], false));
+        assert!(!read_template_confirmation(&b""[..], true));
+        assert!(!read_template_confirmation(&b"no\n"[..], true));
+        assert!(read_template_confirmation(&b" YES \n"[..], true));
+    }
+
+    #[test]
+    fn template_confirmation_rejects_eof_blank_and_nonaffirmative_input() {
+        assert!(!read_template_confirmation(&b""[..], true));
+        assert!(!read_template_confirmation(&b"\n"[..], true));
+        assert!(!read_template_confirmation(&b"no\n"[..], true));
+        assert!(!read_template_confirmation(&b"yes\n"[..], false));
+    }
+
+    #[test]
+    fn template_cli_gate_executes_frozen_plan_only_for_terminal_y_or_yes() {
+        for answer in ["y\n", " YES \n", "", "\n", "no\n", "yeah\n"] {
+            for (terminal, dry_run) in [(true, false), (false, false), (true, true)] {
+                let root = tempfile::tempdir().unwrap();
+                let source = root.path().join("a.txt");
+                std::fs::write(&source, "payload").unwrap();
+                let pipeline = RenamePipeline::new(Config {
+                    open_editor: true,
+                    expand_subdirs: false,
+                    auto_rules: vec![onomedit_core::rules::Rule {
+                        scope: PathType::Stem,
+                        kind: "insert".into(),
+                        insert: "${seq()}-".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                let outcome = pipeline
+                    .run_direct(&[source.to_string_lossy().into_owned()], false, None)
+                    .unwrap();
+                let plan = outcome.pending_template.unwrap();
+                let result = confirm_and_execute_template(
+                    &pipeline,
+                    &plan,
+                    dry_run,
+                    terminal,
+                    answer.as_bytes(),
+                    None,
+                );
+                let execute = terminal && !dry_run && matches!(answer, "y\n" | " YES \n");
+                assert_eq!(
+                    source.exists(),
+                    !execute,
+                    "{answer:?}, terminal={terminal}, dry_run={dry_run}"
+                );
+                assert_eq!(root.path().join("1-a.txt").exists(), execute);
+                assert_eq!(result.is_ok(), terminal || dry_run);
+                if terminal || dry_run {
+                    assert_eq!(result.as_ref().unwrap().is_some(), execute);
+                }
+                if execute {
+                    assert_eq!(result.unwrap().unwrap().success.len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn template_cli_no_editor_allows_interactive_confirmation_but_cancels_safely() {
+        for (answer, execute) in [
+            ("y\n", true),
+            (" YES \n", true),
+            ("", false),
+            ("\n", false),
+            ("no\n", false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("a.txt");
+            std::fs::write(&source, "payload").unwrap();
+            let occupied = root.path().join("1-a.txt");
+            let frozen_target = root.path().join("1-a (1).txt");
+            std::fs::write(&occupied, "existing").unwrap();
+            let pipeline = RenamePipeline::new(Config {
+                open_editor: false,
+                expand_subdirs: false,
+                auto_rules: vec![onomedit_core::rules::Rule {
+                    scope: PathType::Stem,
+                    kind: "insert".into(),
+                    insert: "${seq()}-".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let outcome = pipeline
+                .run_direct(&[source.to_string_lossy().into_owned()], false, None)
+                .unwrap();
+            let plan = outcome.pending_template.unwrap();
+            assert_eq!(plan.pairs[0].requested_new, frozen_target);
+            let result = confirm_and_execute_template(
+                &pipeline,
+                &plan,
+                false,
+                true,
+                answer.as_bytes(),
+                None,
+            );
+            let result = result.expect("interactive --no-editor must reach confirmation");
+            assert_eq!(result.is_some(), execute);
+            assert_eq!(source.exists(), !execute);
+            assert_eq!(frozen_target.exists(), execute);
+            assert_eq!(std::fs::read(&occupied).unwrap(), b"existing");
+            if execute {
+                assert_eq!(result.unwrap().success, [(source, frozen_target)]);
+            }
+        }
+    }
 
     #[test]
     fn recursive_flags_default_to_false_and_accept_both_spellings() {

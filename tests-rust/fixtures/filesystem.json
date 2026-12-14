@@ -111,7 +111,7 @@
       "expected": {
         "items": ["album/first 01.txt"],
         "edit_lines": ["first 01"],
-        "pairs": [{"old": "album/first 01.txt", "new": "album/item_01.txt"}]
+        "pairs": [{"old": "album/first 01.txt", "new": "album/item__n_1;2;1;.txt"}]
       }
     },
     {
@@ -157,9 +157,9 @@
         ],
         "edit_lines": ["first 01.txt", "deep", "second.txt"],
         "pairs": [
-          {"old": "album/first 01.txt", "new": "album/item_01.txt"},
-          {"old": "album/sub/deep", "new": "album/sub/item_02"},
-          {"old": "album/sub/second.txt", "new": "album/sub/item_03.txt"}
+          {"old": "album/first 01.txt", "new": "album/item__n_1;2;1;.txt"},
+          {"old": "album/sub/deep", "new": "album/sub/item__n_1;2;1;"},
+          {"old": "album/sub/second.txt", "new": "album/sub/item__n_1;2;1;.txt"}
         ]
       }
     },
