@@ -62,7 +62,7 @@ pub struct TemplatePlan {
 
 pub enum PlanOutcome {
     Ordinary(Vec<RenamePair>),
-    Template(TemplatePlan),
+    Template(Box<TemplatePlan>),
 }
 
 pub struct PlanSession {
@@ -380,7 +380,7 @@ impl RenamePipeline {
                 projects,
                 batch,
             )?;
-            return Ok(PlanOutcome::Template(targets));
+            return Ok(PlanOutcome::Template(Box::new(targets)));
         }
         let ordinary_lines = results;
         let edited: Vec<PathBuf> = session
@@ -467,14 +467,11 @@ impl RenamePipeline {
             .zip(edited)
             .map(|(item, edited)| {
                 let mut full = edited.clone();
-                if self.config.apply_rules {
-                    if self.config.enable_auto_rules {
-                        for rule in &self.config.auto_rules {
-                            let current =
-                                PathItem::with_directory_hint(&full, item.full().is_dir());
-                            let value = rules::apply(&current.field(rule.scope), rule);
-                            full = current.with_field(rule.scope, &value);
-                        }
+                if self.config.apply_rules && self.config.enable_auto_rules {
+                    for rule in &self.config.auto_rules {
+                        let current = PathItem::with_directory_hint(&full, item.full().is_dir());
+                        let value = rules::apply(&current.field(rule.scope), rule);
+                        full = current.with_field(rule.scope, &value);
                     }
                 }
                 if self.config.safety.sanitize {
@@ -513,7 +510,7 @@ impl RenamePipeline {
         if let PlanOutcome::Template(plan) = outcome {
             return Ok(PipelineOutcome {
                 pairs: plan.pairs.clone(),
-                pending_template: Some(plan),
+                pending_template: Some(*plan),
                 dry_run: true,
                 temp_path,
                 ..PipelineOutcome::default()
@@ -1712,13 +1709,16 @@ mod tests {
         let (dir, pipeline, session) = template_test_session(&["${stem}/nested"], PathType::Full);
         fs::write(
             session.edit_path(),
-            format!("{}/${{stem}}/nested\n", dir.path().display()),
+            format!("{}\n", dir.path().join("${stem}").join("nested").display()),
         )
         .unwrap();
         let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
             panic!()
         };
-        assert_eq!(plan.rows[0].actual_target, plan.pairs[0].requested_new);
+        assert_eq!(
+            plan.rows[0].actual_target,
+            dir.path().join("source0").join("nested")
+        );
 
         let root = tempfile::tempdir().unwrap();
         let selected_dir = root.path().join("selected");
@@ -1740,10 +1740,17 @@ mod tests {
             .unwrap();
         fs::write(
             session.edit_path(),
-            format!("{}\\${{stem}}\\nested\n", selected_dir.display()),
+            format!(
+                "{}\n",
+                selected_dir.join("${stem}").join("nested").display()
+            ),
         )
         .unwrap();
-        assert!(pipeline.finish_plan_outcome(&session).is_err());
+        assert!(matches!(
+            pipeline.finish_plan_outcome(&session),
+            Err(PipelineError::Template(message))
+                if message.contains("target depends on a selected source directory")
+        ));
     }
 
     #[cfg(windows)]

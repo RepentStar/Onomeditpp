@@ -50,7 +50,7 @@ fn fixture_context() -> (Vec<ProjectContext>, BatchContext) {
             .with_nanosecond(123_000_000)
             .unwrap()
     };
-    let now: DateTime<FixedOffset> = dt(14).into();
+    let now: DateTime<FixedOffset> = dt(14);
     let projects = vec![
         ProjectContext::new(
             "IMG-001",
@@ -450,7 +450,7 @@ fn python_output_and_pad_boundaries_are_65536() {
     );
     let (projects, batch) = fixture_context();
     for text in ["x".repeat(65_536), "界".repeat(65_536)] {
-        let exact = compile_batch(&[text.clone()]).unwrap();
+        let exact = compile_batch(std::slice::from_ref(&text)).unwrap();
         assert_eq!(
             exact
                 .evaluate(&projects[..1], &batch, &mut FixedRandom)

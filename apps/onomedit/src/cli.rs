@@ -886,42 +886,42 @@ fn localize_config_validation_message(message: &str) -> String {
     }
 }
 
-fn localized_pipeline_error(error: &PipelineError) -> String {
+fn localized_pipeline_error(error: &PipelineError, language: Language) -> String {
     match error {
-        PipelineError::NoFiles => match current() {
+        PipelineError::NoFiles => match language {
             Language::ZhCn => "没有可处理的文件（路径不存在或剪贴板为空）".into(),
             Language::EnUs => {
                 "No files to process (paths do not exist or the clipboard is empty)".into()
             }
         },
-        PipelineError::NoFilesAfterExclude => match current() {
+        PipelineError::NoFilesAfterExclude => match language {
             Language::ZhCn => "应用排除规则后没有可处理的文件".into(),
             Language::EnUs => "No files remain after applying exclusion rules".into(),
         },
-        PipelineError::NonUtf8Path => match current() {
+        PipelineError::NonUtf8Path => match language {
             Language::ZhCn => "路径包含不能无损表示的非 UTF-8 名称，未执行任何移动".into(),
             Language::EnUs => {
                 "A path contains a non-UTF-8 name that cannot be represented losslessly; no files were moved".into()
             }
         },
-        PipelineError::AbsoluteRequiresFull => match current() {
+        PipelineError::AbsoluteRequiresFull => match language {
             Language::ZhCn => "--absolute 仅适用于 full 路径类型".into(),
             Language::EnUs => "--absolute requires the full path type".into(),
         },
         PipelineError::EditFile(onomedit_core::edit_file::EditFileError::LineCount {
             actual,
             expected,
-        }) => match current() {
+        }) => match language {
             Language::ZhCn => format!("临时文件行数 {actual} 与文件数 {expected} 不一致，已中止（防止错位改名）"),
             Language::EnUs => format!("The edit file has {actual} lines for {expected} files; operation cancelled to prevent mismatched renames"),
         },
         PipelineError::DuplicateTarget(error) => {
-            let mut message = match current() {
+            let mut message = match language {
                 Language::ZhCn => "检测到目标重名，已中止（未执行任何重命名）:\n".to_owned(),
                 Language::EnUs => "Duplicate targets detected; operation cancelled before any rename:\n".to_owned(),
             };
             for (target, sources) in &error.conflicts {
-                match current() {
+                match language {
                     Language::ZhCn => message.push_str(&format!("  目标: {}\n", target.display())),
                     Language::EnUs => message.push_str(&format!("  Target: {}\n", target.display())),
                 }
@@ -932,7 +932,7 @@ fn localized_pipeline_error(error: &PipelineError) -> String {
             message.pop();
             message
         }
-        PipelineError::Absolute(message) => localized_absolute_error(message, current()),
+        PipelineError::Absolute(message) => localized_absolute_error(message, language),
         PipelineError::Template(message) => message.clone(),
         PipelineError::EditFile(onomedit_core::edit_file::EditFileError::Io(error))
         | PipelineError::Io(error) => error.to_string(),
@@ -1500,7 +1500,7 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
     let outcome = (|| {
         let session = pipeline
             .prepare(&paths)
-            .map_err(|error| localized_pipeline_error(&error))?;
+            .map_err(|error| localized_pipeline_error(&error, current()))?;
         if settings.open_editor {
             if settings.editor.trim().is_empty() {
                 return Err(match current() {
@@ -1536,7 +1536,7 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
                 args.dry_run,
                 Some(RenameLogger::new(config::log_dir())),
             )
-            .map_err(|error| localized_pipeline_error(&error))
+            .map_err(|error| localized_pipeline_error(&error, current()))
     })();
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -1578,7 +1578,7 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
             Ok(Some(result)) => print_result(&result, false),
             Ok(None) => 0,
             Err(error) => {
-                localized_error(&localized_pipeline_error(&error));
+                localized_error(&localized_pipeline_error(&error, current()));
                 1
             }
         };
@@ -2187,14 +2187,13 @@ mod tests {
 
     #[test]
     fn core_business_errors_localize_templates_and_preserve_paths_and_counts() {
-        set_current(Language::EnUs);
         let line_count =
             PipelineError::EditFile(onomedit_core::edit_file::EditFileError::LineCount {
                 actual: 3,
                 expected: 2,
             });
         assert_eq!(
-            localized_pipeline_error(&line_count),
+            localized_pipeline_error(&line_count, Language::EnUs),
             "The edit file has 3 lines for 2 files; operation cancelled to prevent mismatched renames"
         );
         let target = PathBuf::from("C:/Temp/target.txt");
@@ -2203,32 +2202,23 @@ mod tests {
             PipelineError::DuplicateTarget(onomedit_core::model::DuplicateTargetError {
                 conflicts: vec![(target, vec![source])],
             });
-        let message = localized_pipeline_error(&duplicate);
+        let message = localized_pipeline_error(&duplicate, Language::EnUs);
         assert!(message.starts_with(
             "Duplicate targets detected; operation cancelled before any rename:\n  Target: C:/Temp/target.txt\n"
         ));
         assert!(message.contains("C:/Temp/source.txt"));
-        set_current(Language::ZhCn);
     }
 
     #[test]
     fn absolute_errors_localize_templates_and_windows_namespace_reason() {
-        set_current(Language::EnUs);
         let error = PipelineError::Absolute(
             r#"第 4 行: "C:\source.txt" -> "\\?\C:\bad.txt": 路径使用了 Windows 设备或扩展命名空间"#.into(),
         );
 
         assert_eq!(
-            localized_absolute_error(
-                match &error {
-                    PipelineError::Absolute(message) => message,
-                    _ => unreachable!(),
-                },
-                Language::EnUs,
-            ),
+            localized_pipeline_error(&error, Language::EnUs),
             r#"Line 4: "C:\source.txt" -> "\\?\C:\bad.txt": Path uses a Windows device or extended namespace"#
         );
-        set_current(Language::ZhCn);
     }
 
     #[test]

@@ -113,12 +113,12 @@ impl CompiledBatch {
             ));
         }
         preflight_settings(&self.rows, projects, batch)?;
-        let mut seqs: HashMap<String, (BigInt, usize, BigInt, BigInt)> = HashMap::new();
+        let mut seqs = SequenceState::default();
         let mut output = Vec::with_capacity(self.rows.len());
         for (ri, parts) in self.rows.iter().enumerate() {
             let mut row = String::new();
             let mut row_chars = 0usize;
-            let mut row_seq = HashMap::new();
+            seqs.row.clear();
             for part in parts {
                 if let Part::Text(s) = part {
                     if row_chars.saturating_add(s.chars().count()) > MAX_OUTPUT
@@ -138,16 +138,8 @@ impl CompiledBatch {
                 let Part::Expr(e, start, end) = part else {
                     unreachable!()
                 };
-                let value = eval(
-                    e,
-                    &projects[ri],
-                    batch,
-                    random,
-                    &mut seqs,
-                    &mut row_seq,
-                    ri + 1,
-                )
-                .map_err(|error| TemplateError::new(ri + 1, *start, *end, error.message))?;
+                let value = eval(e, &projects[ri], batch, random, &mut seqs, ri + 1)
+                    .map_err(|error| TemplateError::new(ri + 1, *start, *end, error.message))?;
                 if row_chars.saturating_add(value.chars().count()) > MAX_OUTPUT
                     || row.len().saturating_add(value.len()) > MAX_OUTPUT * 4
                 {
@@ -577,15 +569,13 @@ fn validate(e: &Expr, row: usize) -> Result<Ty, TemplateError> {
                     bounded_usize(v, 1, 64, row, "random length")?;
                 }
             }
-            if f == "seq" {
-                if matches!(bound.get("step"), Some(Expr::Int(v)) if v.is_zero()) {
-                    return Err(TemplateError::new(
-                        row,
-                        1,
-                        1,
-                        "sequence step cannot be zero",
-                    ));
-                }
+            if f == "seq" && matches!(bound.get("step"), Some(Expr::Int(v)) if v.is_zero()) {
+                return Err(TemplateError::new(
+                    row,
+                    1,
+                    1,
+                    "sequence step cannot be zero",
+                ));
             }
             if f == "pad" {
                 if let Some(Expr::Str(s)) = bound.get("fill") {
@@ -721,16 +711,22 @@ enum Val {
     B(bool),
     D(DateTime<FixedOffset>),
 }
+
+#[derive(Default)]
+struct SequenceState {
+    batch: HashMap<String, (BigInt, usize, BigInt, BigInt)>,
+    row: HashMap<String, (BigInt, (BigInt, usize, BigInt))>,
+}
+
 fn eval(
     e: &Expr,
     p: &ProjectContext,
     b: &BatchContext,
     r: &mut dyn RandomSource,
-    seqs: &mut HashMap<String, (BigInt, usize, BigInt, BigInt)>,
-    rowseq: &mut HashMap<String, (BigInt, (BigInt, usize, BigInt))>,
+    seqs: &mut SequenceState,
     row: usize,
 ) -> Result<String, TemplateError> {
-    match value(e, p, b, r, seqs, rowseq, row)? {
+    match value(e, p, b, r, seqs, row)? {
         Val::S(s) => Ok(s),
         Val::I(i) => integer_text(&i, row),
         _ => Err(TemplateError::new(row, 1, 1, "invalid final value")),
@@ -741,8 +737,7 @@ fn value(
     p: &ProjectContext,
     b: &BatchContext,
     r: &mut dyn RandomSource,
-    seqs: &mut HashMap<String, (BigInt, usize, BigInt, BigInt)>,
-    rowseq: &mut HashMap<String, (BigInt, (BigInt, usize, BigInt))>,
+    seqs: &mut SequenceState,
     row: usize,
 ) -> Result<Val, TemplateError> {
     let fail = || TemplateError::new(row, 1, 1, "evaluation failed");
@@ -765,7 +760,7 @@ fn value(
             "ctime" => Val::D(p.ctime),
             _ => return Err(fail()),
         },
-        Expr::Call(f, args) => evaluate_call(f, args, p, b, r, seqs, rowseq, row)?,
+        Expr::Call(f, args) => evaluate_call(f, args, p, b, r, seqs, row)?,
     })
 }
 
@@ -775,8 +770,7 @@ fn evaluate_call(
     p: &ProjectContext,
     b: &BatchContext,
     random: &mut dyn RandomSource,
-    seqs: &mut HashMap<String, (BigInt, usize, BigInt, BigInt)>,
-    rowseq: &mut HashMap<String, (BigInt, (BigInt, usize, BigInt))>,
+    seqs: &mut SequenceState,
     row: usize,
 ) -> Result<Val, TemplateError> {
     let fail = || TemplateError::new(row, 1, 1, "evaluation failed");
@@ -799,8 +793,7 @@ fn evaluate_call(
             positional += 1;
             index
         };
-        *values.get_mut(index).ok_or_else(fail)? =
-            Some(value(expr, p, b, random, seqs, rowseq, row)?);
+        *values.get_mut(index).ok_or_else(fail)? = Some(value(expr, p, b, random, seqs, row)?);
     }
     validate_values(function, &values, row)?;
     let get = |index: usize| values.get(index).and_then(Option::as_ref);
@@ -847,13 +840,14 @@ fn evaluate_call(
                 _ => return Err(fail()),
             };
             let config = (start.clone(), width, step.clone());
-            let current = if let Some((value, existing)) = rowseq.get(&name) {
+            let current = if let Some((value, existing)) = seqs.row.get(&name) {
                 if existing != &config {
                     return Err(sequence_mismatch(&name, row));
                 }
                 value.clone()
             } else {
-                let next = if let Some((old_start, old_width, old_step, next)) = seqs.get_mut(&name)
+                let next = if let Some((old_start, old_width, old_step, next)) =
+                    seqs.batch.get_mut(&name)
                 {
                     if (&*old_start, *old_width, &*old_step) != (&start, width, &step) {
                         return Err(sequence_mismatch(&name, row));
@@ -862,13 +856,13 @@ fn evaluate_call(
                     *next = &value + &step;
                     value
                 } else {
-                    seqs.insert(
+                    seqs.batch.insert(
                         name.clone(),
                         (start.clone(), width, step.clone(), &start + &step),
                     );
                     start.clone()
                 };
-                rowseq.insert(name.clone(), (next.clone(), config));
+                seqs.row.insert(name.clone(), (next.clone(), config));
                 next
             };
             let mut text = integer_text(&current, row)?;
@@ -1044,15 +1038,13 @@ fn validate_values(
             bounded_usize(width, 0, MAX_WIDTH, row, "width")?;
         }
     }
-    if function == "seq" {
-        if matches!(value(3), Some(Val::I(step)) if step.is_zero()) {
-            return Err(TemplateError::new(
-                row,
-                1,
-                1,
-                "sequence step cannot be zero",
-            ));
-        }
+    if function == "seq" && matches!(value(3), Some(Val::I(step)) if step.is_zero()) {
+        return Err(TemplateError::new(
+            row,
+            1,
+            1,
+            "sequence step cannot be zero",
+        ));
     }
     if function == "random_digits" {
         if let Some(Val::I(length)) = value(0) {
@@ -1101,7 +1093,7 @@ fn preflight_settings(
 ) -> Result<(), TemplateError> {
     let mut sequences = HashMap::new();
     let mut random = NoRandom;
-    let mut seqs = HashMap::new();
+    let mut seqs = SequenceState::default();
     for (row, parts) in rows.iter().enumerate() {
         for part in parts {
             if let Part::Expr(expression, start, end) = part {
@@ -1128,7 +1120,7 @@ fn preflight_node(
     row: usize,
     sequences: &mut HashMap<String, (BigInt, usize, BigInt)>,
     random: &mut dyn RandomSource,
-    seqs: &mut HashMap<String, (BigInt, usize, BigInt, BigInt)>,
+    seqs: &mut SequenceState,
 ) -> Result<(), TemplateError> {
     let Expr::Call(function, args) = expression else {
         return Ok(());
@@ -1195,7 +1187,7 @@ fn known_value(
     batch: &BatchContext,
     row: usize,
     random: &mut dyn RandomSource,
-    seqs: &mut HashMap<String, (BigInt, usize, BigInt, BigInt)>,
+    seqs: &mut SequenceState,
 ) -> Result<Option<Val>, TemplateError> {
     match expression {
         Expr::Call(function, args)
@@ -1204,7 +1196,7 @@ fn known_value(
             for (_, child) in args {
                 let _ = known_value(child, project, batch, row, random, seqs)?;
             }
-            Ok(None)
+            return Ok(None);
         }
         Expr::Call(_, args) => {
             for (_, child) in args {
@@ -1212,38 +1204,10 @@ fn known_value(
                     return Ok(None);
                 }
             }
-            value(
-                expression,
-                project,
-                batch,
-                random,
-                seqs,
-                &mut HashMap::new(),
-                row,
-            )
-            .map(Some)
         }
-        Expr::Var(_) => value(
-            expression,
-            project,
-            batch,
-            random,
-            seqs,
-            &mut HashMap::new(),
-            row,
-        )
-        .map(Some),
-        Expr::Str(_) | Expr::Int(_) | Expr::Bool(_) => value(
-            expression,
-            project,
-            batch,
-            random,
-            seqs,
-            &mut HashMap::new(),
-            row,
-        )
-        .map(Some),
+        _ => {}
     }
+    value(expression, project, batch, random, seqs, row).map(Some)
 }
 
 fn value_at(values: &[Option<Val>], index: usize) -> Option<&Val> {

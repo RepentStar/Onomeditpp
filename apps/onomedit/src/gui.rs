@@ -55,7 +55,7 @@ enum WorkerEvent {
         base: PathBuf,
         config: Box<Config>,
         dry_run: bool,
-        template_plan: Option<TemplatePlan>,
+        template_plan: Option<Box<TemplatePlan>>,
     },
     Completed {
         result: RenameResult,
@@ -84,7 +84,7 @@ struct ConfirmationState {
     config: Config,
     dry_run: bool,
     identities: IdentitySnapshot,
-    template_plan: Option<TemplatePlan>,
+    template_plan: Option<Box<TemplatePlan>>,
 }
 
 impl ConfirmationState {
@@ -94,7 +94,7 @@ impl ConfirmationState {
         config: Config,
         dry_run: bool,
         identities: IdentitySnapshot,
-        template_plan: Option<TemplatePlan>,
+        template_plan: Option<Box<TemplatePlan>>,
     ) -> Self {
         let rows = pairs
             .into_iter()
