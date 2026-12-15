@@ -557,7 +557,10 @@ pub fn generate(shell: &str) -> Option<String> {
         ("生成 pwsh 补全", "Generate pwsh completions"),
         ("生成 fish 补全", "Generate fish completions"),
         ("生成 psc 补全", "Generate psc completions"),
-        ("相对当前位置的完整路径", "Full path relative to the current location"),
+        (
+            "相对当前位置的完整路径",
+            "Full path relative to the current location",
+        ),
         ("完整文件名", "File name"),
         ("不含扩展名", "File name without extension"),
         ("仅扩展名", "Extension only"),

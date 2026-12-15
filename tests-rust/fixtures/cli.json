@@ -245,8 +245,8 @@
     {
       "name": "completion_psc",
       "args": ["completion", "psc"],
-      "stdout_len": 5725,
-      "stdout_fnv1a64": "0556cb3af4fc367a"
+      "stdout_len": 5746,
+      "stdout_fnv1a64": "3cc77401ddd8e226"
     }
   ],
   "error_snapshots": [
