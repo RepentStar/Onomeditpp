@@ -16,6 +16,3 @@ target/
 .vscode/
 .idea/
 .worktrees/
-
-# docs
-docs/

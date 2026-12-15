@@ -1,0 +1,50 @@
+# 配置参考
+
+[返回 README](../README.md)
+
+配置命令见[`config`](commands.md#config)
+
+## 配置文件位置
+
+- Windows：`%APPDATA%\Onomedit\config.json`
+- macOS：`~/Library/Application Support/Onomedit/config.json`
+- Linux/其他：`${XDG_CONFIG_HOME:-~/.config}/Onomedit/config.json`
+
+日志位于同目录的 `log` 文件夹。配置缺失时会创建默认文件；JSON 损坏时，原文件会先备份为 `config.json.bak`，然后恢复默认
+
+## 全部配置键
+
+| 键 | 默认值 | 说明 |
+| -- | ------ | ---- |
+| `version` | `1` | 配置格式版本，通常不要手工修改 |
+| `editor` | 自动探测 | 主编辑器命令 |
+| `editor_alt` | `""` | 备用编辑器配置；当前主流程尚未自动回退使用 |
+| `editor_timeout` | `120.0` | 编辑器等待秒数，超时中止操作 |
+| `multi_tab` | `false` | 多标签轮询模式 |
+| `open_editor` | `true` | 是否打开编辑器；CLI 更推荐单次用 `--no-editor` |
+| `apply_rules` | `true` | 自动规则处理开关 |
+| `path_type` | `stem` | `full/name/stem/ext` |
+| `sort_by` | `default` | `default/name/path/mtime/ctime/size` |
+| `sort_reverse` | `false` | 持久反转排序 |
+| `enable_envvars` | `true` | 旧配置兼容字段；模板占位符不读取此项 |
+| `enable_auto_rules` | `true` | `auto_rules` 开关 |
+| `expand_subdirs` | `true` | 是否展开输入目录 |
+| `subdirs_depth` | `0` | 匹配后的目录展开层级，`0` 保留目录本身 |
+| `exclude.files` | `false` | 排除普通文件 |
+| `exclude.dirs` | `false` | 排除目录 |
+| `exclude.symlinks` | `true` | 排除符号链接 |
+| `exclude.readonly` | `false` | 排除只读项 |
+| `exclude.hidden` | `true` | 排除隐藏项 |
+| `exclude.system` | `true` | 排除系统项 |
+| `preview.diff` | `false` | dry-run/确认列表显示增删差异 |
+| `preview.distance` | `false` | 显示 Levenshtein 编辑距离 |
+| `safety.sanitize` | `true` | 清理非法字符、保留名和尾随点/空格 |
+| `exit_after` | `true` | GUI 完成后自动退出 |
+| `skip_confirmation` | `true` | GUI 普通批次编辑后直接执行；模板批次始终确认 |
+| `shell_props` | `[]` | 预留 Shell 属性列表；当前重命名界面未展示这些列 |
+| `auto_rules` | `[]` | 自动规则 JSON 数组 |
+| `temp_dir` | `""` | 临时文件目录；空值使用系统临时目录 |
+
+## 编辑器探测
+
+首次探测编辑器时，优先读取 `EDITOR` 环境变量。未设置时，Windows 依次尝试记事本、VS Code；macOS 依次尝试 TextEdit、Sublime Text、VS Code、Vim；Linux 依次尝试 nano、vi、Kate
