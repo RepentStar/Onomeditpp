@@ -269,7 +269,7 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
     # 值型选项 -> 取值候选（带 tip）
     $valueMap = @{
         '--path-type' = @(
-            @{ name='full'; tip='完整路径' },
+            @{ name='full'; tip='相对当前位置的完整路径' },
             @{ name='name'; tip='完整文件名' },
             @{ name='stem'; tip='不含扩展名' },
             @{ name='ext'; tip='仅扩展名' }
@@ -557,7 +557,7 @@ pub fn generate(shell: &str) -> Option<String> {
         ("生成 pwsh 补全", "Generate pwsh completions"),
         ("生成 fish 补全", "Generate fish completions"),
         ("生成 psc 补全", "Generate psc completions"),
-        ("完整路径", "Full path"),
+        ("相对当前位置的完整路径", "Full path relative to the current location"),
         ("完整文件名", "File name"),
         ("不含扩展名", "File name without extension"),
         ("仅扩展名", "Extension only"),
@@ -666,6 +666,6 @@ mod tests {
         assert!(!psc.contains("Register-ArgumentCompleter -Native"));
         assert!(psc.contains("tip='生成 shell 补全脚本'"));
         assert!(psc.contains("tip='编辑器模式批量重命名'"));
-        assert!(psc.contains("tip='完整路径'"));
+        assert!(psc.contains("tip='相对当前位置的完整路径'"));
     }
 }
