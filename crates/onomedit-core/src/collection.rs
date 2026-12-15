@@ -233,20 +233,22 @@ fn filter_gitignored_with_discovery(
         };
         // Cache only exact probe directories, never unchecked descendants: a child
         // directory can be the root of a separate nested working tree.
-        let Some(root) = roots
-            .entry(probe.clone())
-            .or_insert_with(|| discover(&probe))
-        else {
+        let Some((root, prefix)) = roots.entry(probe).or_insert_with_key(|probe| {
+            let root = discover(probe)?;
+            let prefix = git_relative_directory(probe, &root)?;
+            Some((root, prefix))
+        }) else {
             continue;
         };
-        let Ok(relative) = absolute.strip_prefix(&root) else {
-            continue;
-        };
-        let relative = if relative.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            relative.to_owned()
-        };
+        let mut relative = prefix.clone();
+        if !item.is_dir()
+            && let Some(name) = absolute.file_name()
+        {
+            relative.push(name);
+        }
+        if relative.as_os_str().is_empty() {
+            relative.push(".");
+        }
         let key = path_key(root);
         batches
             .entry(key)
@@ -268,6 +270,19 @@ fn filter_gitignored_with_discovery(
         .enumerate()
         .filter_map(|(index, item)| (!ignored.contains(&index)).then_some(item))
         .collect()
+}
+
+fn git_relative_directory(probe: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = probe.strip_prefix(root) {
+        return Some(relative.to_owned());
+    }
+    // Git for Windows can expand 8.3 names or remove a verbatim prefix.
+    // Resolve only directories, keeping file names (including symlinks) intact.
+    fs::canonicalize(probe)
+        .ok()?
+        .strip_prefix(fs::canonicalize(root).ok()?)
+        .ok()
+        .map(Path::to_owned)
 }
 
 fn git_working_tree(probe: &Path) -> Option<PathBuf> {
@@ -705,6 +720,24 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         git(root.path(), &["init", "-q"]);
         root
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gitignore_filter_handles_a_different_spelling_of_the_worktree() {
+        let repo = git_repo();
+        fs::write(repo.path().join(".gitignore"), "sub/*.log\nignored/\n").unwrap();
+        fs::create_dir(repo.path().join("sub")).unwrap();
+        fs::create_dir(repo.path().join("ignored")).unwrap();
+        // The verbatim prefix differs from Git's spelling even on volumes without 8.3 names.
+        let alias = fs::canonicalize(repo.path()).unwrap();
+        let kept = PathItem::new(alias.join("sub/keep.txt"));
+        let items = vec![
+            PathItem::new(alias.join("sub/drop.log")),
+            kept.clone(),
+            PathItem::new(alias.join("ignored")),
+        ];
+        assert_eq!(filter_gitignored(items), [kept]);
     }
 
     #[test]

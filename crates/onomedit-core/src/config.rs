@@ -1,5 +1,5 @@
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -324,7 +324,7 @@ pub fn save_to(config: &Config, path: &Path) -> Result<(), ConfigError> {
     save_unlocked(config, path)
 }
 
-fn lock_config(path: &Path) -> Result<File, ConfigError> {
+fn lock_config(path: &Path) -> Result<crate::native_move::LockedFile, ConfigError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -338,8 +338,7 @@ fn lock_config(path: &Path) -> Result<File, ConfigError> {
         crate::native_move::log_options(&mut options);
         let attempt = options.open(&lock_path).and_then(|file| {
             crate::native_move::check_log_file(&file)?;
-            crate::native_move::lock_log(&file)?;
-            Ok(file)
+            crate::native_move::lock_log(file)
         });
         match attempt {
             Ok(file) => return Ok(file),

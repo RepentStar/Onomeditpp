@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::native_move::{Identity, check_log_file, entry_identity, lock_log, log_options};
+use crate::native_move::{
+    Identity, LockedFile, check_log_file, entry_identity, lock_log, log_options,
+};
 
 pub const SEPARATOR: &str = "<-->";
 pub const ROTATE_BYTES: u64 = 1024 * 1024;
@@ -326,7 +328,7 @@ impl RenameLogger {
         })
     }
 
-    pub(crate) fn lock_operation(&self) -> io::Result<File> {
+    pub(crate) fn lock_operation(&self) -> io::Result<LockedFile> {
         if let Ok(metadata) = fs::symlink_metadata(&self.log_dir) {
             if !metadata.is_dir() || crate::native_move::is_redirect(&metadata) {
                 return Err(io::Error::other(
@@ -336,8 +338,7 @@ impl RenameLogger {
         }
         fs::create_dir_all(&self.log_dir)?;
         let lock = open_log(&self.log_dir.join("operation.lock"), false)?;
-        lock_log(&lock)?;
-        Ok(lock)
+        lock_log(lock)
     }
 
     fn read_undo_bytes(&self) -> io::Result<Option<Vec<u8>>> {
@@ -580,7 +581,7 @@ impl RenameLogger {
     pub(crate) fn begin_locked_session(
         &self,
         reset: bool,
-        operation: File,
+        operation: LockedFile,
     ) -> io::Result<CheckedSession> {
         match fs::symlink_metadata(&self.log_dir) {
             Ok(directory) if !directory.is_dir() || crate::native_move::is_redirect(&directory) => {
@@ -594,8 +595,7 @@ impl RenameLogger {
             }
             Err(error) => return Err(error),
         }
-        let mut last = open_log(&self.last_path, false)?;
-        lock_log(&last)?;
+        let mut last = lock_log(open_log(&self.last_path, false)?)?;
         let error = Some(open_log(&self.error_path, true)?);
         let mut history = open_log(&self.history_path, true)?;
         // Validate the sidecar before resetting logs. When creating one, mark
@@ -638,10 +638,10 @@ impl RenameLogger {
         }
         if reset {
             self.prepare_new_session()?;
-            last.set_len(0)?;
+            last.file.set_len(0)?;
             self.finish_new_session()?;
         } else {
-            last.seek(SeekFrom::End(0))?;
+            last.file.seek(SeekFrom::End(0))?;
         }
         Ok(CheckedSession {
             _operation: operation,
@@ -656,7 +656,7 @@ impl RenameLogger {
 
     pub(crate) fn begin_restore_locked_session(
         &self,
-        operation: File,
+        operation: LockedFile,
     ) -> io::Result<CheckedSession> {
         let state = self.read_undo_state()?;
         Ok(CheckedSession {
@@ -692,13 +692,14 @@ impl RenameLogger {
 }
 
 pub(crate) struct CheckedSession {
-    _operation: File,
-    last: Option<File>,
+    last: Option<LockedFile>,
     history: Option<File>,
     error: Option<File>,
     error_path: PathBuf,
     identity: Option<File>,
     restore: Option<RestoreLog>,
+    // Release the operation lock only after all session files have closed.
+    _operation: LockedFile,
 }
 
 struct RestoreLog {
@@ -710,7 +711,9 @@ struct RestoreLog {
 impl CheckedSession {
     #[cfg(test)]
     pub(crate) fn make_last_read_only_for_test(&mut self) {
-        self.last = Some(File::open(self.error_path.with_file_name("last.log")).unwrap());
+        self.last = None;
+        let file = File::open(self.error_path.with_file_name("last.log")).unwrap();
+        self.last = Some(lock_log(file).unwrap());
     }
 
     #[cfg(test)]
@@ -747,7 +750,7 @@ impl CheckedSession {
         let line = record_line(old, actual)?;
         let mut errors = Vec::new();
         for (name, file) in [
-            ("last.log", self.last.as_mut()),
+            ("last.log", self.last.as_mut().map(|last| &mut last.file)),
             ("history.log", self.history.as_mut()),
         ] {
             if let Some(file) = file
@@ -959,6 +962,23 @@ fn parse_pairs_checked(bytes: &[u8]) -> io::Result<Vec<(PathBuf, PathBuf)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn session_unlocks_even_when_descriptors_are_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RenameLogger::new(dir.path());
+        let session = log.begin_checked_session(true).unwrap();
+        // Duplicates share the same flock as descriptors inherited across fork.
+        let _operation = session._operation.file.try_clone().unwrap();
+        let _last = session.last.as_ref().unwrap().file.try_clone().unwrap();
+        assert!(matches!(
+            log.lock_operation(),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(session);
+        log.begin_checked_session(false).unwrap();
+    }
 
     #[test]
     fn journal_round_trip_uses_last_separator() {

@@ -141,16 +141,31 @@ pub(crate) fn log_options(options: &mut OpenOptions) {
     }
 }
 
-pub(crate) fn lock_log(_file: &File) -> io::Result<()> {
+pub(crate) struct LockedFile {
+    pub(crate) file: File,
+}
+
+pub(crate) fn lock_log(file: File) -> io::Result<LockedFile> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         // SAFETY: the borrowed file keeps the descriptor open throughout the call.
-        if unsafe { libc::flock(_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error());
         }
     }
-    Ok(())
+    Ok(LockedFile { file })
+}
+
+#[cfg(unix)]
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // A concurrent fork can share the open file description until exec.
+        // Closing our descriptor alone would leave the child holding the lock.
+        // SAFETY: the file remains open until after this destructor returns.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 pub(crate) fn check_support() -> io::Result<()> {
