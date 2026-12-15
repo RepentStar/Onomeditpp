@@ -1,16 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <title>Onomedit</title>
   <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
-      <stop stop-color="#463A80"/>
-      <stop offset="1" stop-color="#24203F"/>
+    <linearGradient id="tile" x1="34" y1="24" x2="220" y2="232" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#27304D"/>
+      <stop offset="1" stop-color="#141824"/>
     </linearGradient>
   </defs>
-  <rect x="3" y="3" width="58" height="58" rx="15" fill="url(#tile)"/>
-  <rect x="3.5" y="3.5" width="57" height="57" rx="14.5" fill="none" stroke="#F0EEFF" stroke-opacity=".16"/>
-  <g fill="none" stroke-linecap="round">
-    <path d="M17 19h23M17 45h19" stroke="#C7BEEA" stroke-width="4.5"/>
-    <path d="M17 32h18" stroke="#F8F6FF" stroke-width="5"/>
-    <path d="M47 25v14m-4-14h8m-8 14h8" stroke="#8CEACB" stroke-width="4"/>
-  </g>
+  <rect x="8" y="8" width="240" height="240" rx="58" fill="url(#tile)"/>
+  <rect x="9" y="9" width="238" height="238" rx="57" fill="none" stroke="#F4F2FF" stroke-opacity=".12" stroke-width="2"/>
+  <path d="M154 62H102L62 102V154L102 194H154L174 174" fill="none" stroke="#EEEDF6" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M194 154V102L154 62" fill="none" stroke="#77D3BE" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
