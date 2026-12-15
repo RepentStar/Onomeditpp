@@ -6,12 +6,12 @@
 
 以 `C:\照片\a.tar.gz` 为例，路径类型决定临时文件展示哪一部分，以及保存后改动的范围
 
-| 模式 | 编辑器显示 | 改为 | 最终路径 |
-| ---- | ---------- | ---- | -------- |
-| `stem`（默认） | `a.tar` | `archive` | `C:\照片\archive.gz` |
-| `name` | `a.tar.gz` | `archive.zip` | `C:\照片\archive.zip` |
-| `ext` | `.gz` | `.zip` | `C:\照片\a.tar.zip` |
-| `full` | `C:\照片\a.tar.gz` | `C:\归档\archive.gz` | `C:\归档\archive.gz` |
+| 模式           | 编辑器显示         | 改为                 | 最终路径              |
+| -------------- | ------------------ | -------------------- | --------------------- |
+| `stem`（默认） | `a.tar`            | `archive`            | `C:\照片\archive.gz`  |
+| `name`         | `a.tar.gz`         | `archive.zip`        | `C:\照片\archive.zip` |
+| `ext`          | `.gz`              | `.zip`               | `C:\照片\a.tar.zip`   |
+| `full`         | `C:\照片\a.tar.gz` | `C:\归档\archive.gz` | `C:\归档\archive.gz`  |
 
 `stem` 和 `ext` 以最后一个扩展名为界，填写扩展名时通常要带 `.`。用 `full` 改名并移动时，程序会按需创建目标目录
 
@@ -125,7 +125,7 @@ Get-ChildItem -File -Name *.jpg | onomedit rename
 运行 `onomedit rename --help` 查看命令帮助
 
 ```text
-onomedit rename [--dry-run] [--no-editor]
+onomedit rename [--dry-run] [--no-editor] [--no-gitignore]
                 [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]
                 [--timeout 秒] [--sort-by 键] [--reverse]
                 [-r | --recursive] [--depth N] [--exclude 类型 [类型 ...]]
@@ -163,6 +163,17 @@ onomedit config set preview.distance true
 ```powershell
 onomedit rename "*.txt" --no-editor --dry-run
 ```
+
+### `--no-gitignore`
+
+本次 CLI 操作关闭 Git 忽略过滤。默认配置 `respect_gitignore = true` 时，显式路径、glob 匹配和目录展开后的候选项都会按所属仓库的忽略规则过滤
+
+```powershell
+onomedit rename . --depth 2 --no-gitignore --no-editor --dry-run
+onomedit config set respect_gitignore false
+```
+
+配置项也适用于 GUI 中添加文件夹后的展开列表；`exclude.*` 继续按配置生效。更多说明见 [Git 忽略规则](commands.md#rename-与-git-忽略规则)
 
 ### `--path-type {full,name,stem,ext}`
 
@@ -208,14 +219,14 @@ onomedit rename "*.jpg" --timeout 30.5
 
 决定临时文件的行顺序，也决定 `${seq()}` 编号顺序
 
-| 键 | 顺序 | 示例 |
-| -- | ---- | ---- |
-| `default` | 保持收集顺序 | `onomedit rename a.txt b.txt --sort-by default` |
-| `name` | 文件名，不区分大小写 | `onomedit rename . --depth 1 --sort-by name` |
-| `path` | 完整路径 | `onomedit rename . --depth 2 --sort-by path` |
-| `mtime` | 修改时间，旧到新 | `onomedit rename . --depth 1 --sort-by mtime` |
-| `ctime` | 创建时间，旧到新 | `onomedit rename . --depth 1 --sort-by ctime` |
-| `size` | 文件大小，小到大；目录按系统统计值 | `onomedit rename . --depth 1 --sort-by size` |
+| 键        | 顺序                               | 示例                                            |
+| --------- | ---------------------------------- | ----------------------------------------------- |
+| `default` | 保持收集顺序                       | `onomedit rename a.txt b.txt --sort-by default` |
+| `name`    | 文件名，不区分大小写               | `onomedit rename . --depth 1 --sort-by name`    |
+| `path`    | 完整路径                           | `onomedit rename . --depth 2 --sort-by path`    |
+| `mtime`   | 修改时间，旧到新                   | `onomedit rename . --depth 1 --sort-by mtime`   |
+| `ctime`   | 创建时间，旧到新                   | `onomedit rename . --depth 1 --sort-by ctime`   |
+| `size`    | 文件大小，小到大；目录按系统统计值 | `onomedit rename . --depth 1 --sort-by size`    |
 
 持久设置：
 
@@ -252,14 +263,14 @@ onomedit rename .\素材 --depth 5 --dry-run
 
 在已有 `exclude.*` 配置上追加本次排除项；未列出的类型保持原值。参数可接多个值，也可重复出现
 
-| 短名 | 全名 | 排除对象 | 示例 |
-| ---- | ---- | -------- | ---- |
-| `f` | `file` | 普通文件 | `onomedit rename . --depth 1 --exclude f` |
-| `d` | `dir` | 目录 | `onomedit rename . --depth 2 --exclude d` |
-| `l` | `link` | 符号链接 | `onomedit rename . --depth 2 --exclude l` |
-| `r` | `readonly` | 只读项 | `onomedit rename . --depth 1 --exclude r` |
-| `h` | `hidden` | 隐藏项 | `onomedit rename . --depth 2 --exclude h` |
-| `s` | `system` | 系统项 | `onomedit rename . --depth 2 --exclude s` |
+| 短名 | 全名       | 排除对象 | 示例                                      |
+| ---- | ---------- | -------- | ----------------------------------------- |
+| `f`  | `file`     | 普通文件 | `onomedit rename . --depth 1 --exclude f` |
+| `d`  | `dir`      | 目录     | `onomedit rename . --depth 2 --exclude d` |
+| `l`  | `link`     | 符号链接 | `onomedit rename . --depth 2 --exclude l` |
+| `r`  | `readonly` | 只读项   | `onomedit rename . --depth 1 --exclude r` |
+| `h`  | `hidden`   | 隐藏项   | `onomedit rename . --depth 2 --exclude h` |
+| `s`  | `system`   | 系统项   | `onomedit rename . --depth 2 --exclude s` |
 
 ```powershell
 onomedit rename .\素材 --depth 2 --exclude h s --dry-run

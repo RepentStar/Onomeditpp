@@ -2,17 +2,17 @@
 
 [返回 README](../README.md)
 
-| 子命令 | 用途 |
-| ------ | ---- |
-| `help [topic]` | 查看总帮助或某个子命令帮助 |
-| `config [操作]` | 查看、修改或重置配置 |
-| [`rename [paths...] [选项]`](usage.md#rename完整参数参考) | 批量重命名 |
-| `restore [--all] [--partial] [--yes]` | 按日志恢复 |
-| `history [--all]` | 查看日志 |
-| `history clear [--yes]` | 清除历史日志与恢复数据 |
-| `gui` | 启动图形界面 |
-| `version` | 显示版本 |
-| `completion shell` | 生成 shell 补全脚本 |
+| 子命令                                                    | 用途                       |
+| --------------------------------------------------------- | -------------------------- |
+| `help [topic]`                                            | 查看总帮助或某个子命令帮助 |
+| `config [操作]`                                           | 查看、修改或重置配置       |
+| [`rename [paths...] [选项]`](usage.md#rename完整参数参考) | 批量重命名                 |
+| `restore [--all] [--partial] [--yes]`                     | 按日志恢复                 |
+| `history [--all]`                                         | 查看日志                   |
+| `history clear [--yes]`                                   | 清除历史日志与恢复数据     |
+| `gui`                                                     | 启动图形界面               |
+| `version`                                                 | 显示版本                   |
+| `completion shell`                                        | 生成 shell 补全脚本        |
 
 ## `help [topic]`
 
@@ -77,6 +77,19 @@ onomedit config reset
 ```
 
 覆盖现有配置并恢复默认。下次加载时会重新探测空的编辑器设置；重要规则建议提前备份
+
+## `rename` 与 Git 忽略规则
+
+`respect_gitignore` 默认开启。CLI 显式路径、glob 匹配结果和 `--depth` 展开结果，以及 GUI 添加文件夹后的展开列表，都按候选路径所属仓库的 Git 忽略规则过滤。Git 使用嵌套 `.gitignore`、否定规则及仓库配置；已被 Git 跟踪的文件仍可处理
+
+```powershell
+onomedit rename './**/*.txt' --no-editor --dry-run
+onomedit rename . --depth 2 --no-gitignore --no-editor --dry-run
+onomedit config set respect_gitignore false  # CLI 和 GUI 默认关闭过滤
+onomedit config set respect_gitignore true   # 恢复默认过滤
+```
+
+`--no-gitignore` 只覆盖本次 CLI 调用，其他 `exclude.*` 排除设置继续生效。GUI 使用配置中的 `respect_gitignore`；更改配置后重启 GUI。仓库外的路径保留，Git 缺失或检查失败时沿用原候选列表
 
 ## `restore [--all] [--partial] [--yes]`
 
