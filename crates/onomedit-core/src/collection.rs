@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 
 use glob::{MatchOptions, glob_with};
@@ -201,6 +201,181 @@ pub fn dedupe_items(items: Vec<PathItem>) -> Vec<PathItem> {
         .into_iter()
         .filter(|item| seen.insert(path_key(item.full())))
         .collect()
+}
+
+/// Remove candidates ignored by Git, preserving the original item order and spelling.
+///
+/// Candidates are grouped by their containing working tree so each repository is checked
+/// with one argument-safe, NUL-delimited Git invocation. Any repository discovery or check
+/// failure leaves that repository's candidates unchanged.
+pub fn filter_gitignored(items: Vec<PathItem>) -> Vec<PathItem> {
+    filter_gitignored_with_discovery(items, git_working_tree)
+}
+
+fn filter_gitignored_with_discovery(
+    items: Vec<PathItem>,
+    mut discover: impl FnMut(&Path) -> Option<PathBuf>,
+) -> Vec<PathItem> {
+    let current_dir = std::env::current_dir().unwrap_or_default();
+    let mut batches: HashMap<String, (PathBuf, Vec<(usize, PathBuf)>)> = HashMap::new();
+    let mut roots = HashMap::new();
+
+    for (index, item) in items.iter().enumerate() {
+        let absolute = if item.full().is_absolute() {
+            item.full().to_owned()
+        } else {
+            current_dir.join(item.full())
+        };
+        let probe = if item.is_dir() {
+            absolute.clone()
+        } else {
+            absolute.parent().unwrap_or(&absolute).to_owned()
+        };
+        // Cache only exact probe directories, never unchecked descendants: a child
+        // directory can be the root of a separate nested working tree.
+        let Some(root) = roots
+            .entry(probe.clone())
+            .or_insert_with(|| discover(&probe))
+        else {
+            continue;
+        };
+        let Ok(relative) = absolute.strip_prefix(&root) else {
+            continue;
+        };
+        let relative = if relative.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            relative.to_owned()
+        };
+        let key = path_key(root);
+        batches
+            .entry(key)
+            .or_insert_with(|| (root.clone(), Vec::new()))
+            .1
+            .push((index, relative));
+    }
+
+    let mut ignored = HashSet::new();
+    for (_, (root, candidates)) in batches {
+        let Some(ignored_indices) = check_gitignored(&root, &candidates) else {
+            continue;
+        };
+        ignored.extend(ignored_indices);
+    }
+
+    items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, item)| (!ignored.contains(&index)).then_some(item))
+        .collect()
+}
+
+fn git_working_tree(probe: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(probe)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = String::from_utf8(output.stdout).ok()?;
+    let root = root
+        .strip_suffix("\r\n")
+        .or_else(|| root.strip_suffix('\n'))
+        .unwrap_or(&root);
+    (!root.is_empty()).then(|| PathBuf::from(root))
+}
+
+fn check_gitignored(root: &Path, candidates: &[(usize, PathBuf)]) -> Option<Vec<usize>> {
+    let mut input = Vec::new();
+    let mut by_path = HashMap::new();
+    let mut has_pathspec_magic = false;
+    for (index, path) in candidates {
+        // Never send a replacement spelling to Git. Unsupported native encodings
+        // leave the entire batch eligible, just like an unsuccessful Git check.
+        let path = path.to_str()?;
+        has_pathspec_magic |= has_pathspec_magic_path(path);
+        let key = git_path_key(path);
+        by_path.entry(key).or_insert_with(Vec::new).push(*index);
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+
+    let run = |input: Vec<u8>, literal_pathspecs: bool| {
+        let mut command = std::process::Command::new("git");
+        if literal_pathspecs {
+            command.arg("--literal-pathspecs");
+        }
+        let mut child = command
+            .arg("-C")
+            .arg(root)
+            .args(["check-ignore", "--stdin", "-z", "--"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut stdin = child.stdin.take()?;
+        std::thread::scope(|scope| {
+            // Git may emit results before consuming all its input. Drain stdout while
+            // writing stdin so neither pipe can block the other. Always reap the child
+            // and join the writer, including when Git exits early or a pipe fails.
+            let writer = scope.spawn(move || stdin.write_all(&input));
+            let output = child.wait_with_output().ok();
+            writer.join().ok()?.ok()?;
+            output
+        })
+    };
+    let mut output = run(input, has_pathspec_magic)?;
+    if has_pathspec_magic
+        && !output.status.success()
+        && output
+            .stderr
+            .windows(b"pathspec magic not supported by this command: 'literal'".len())
+            .any(|window| window == b"pathspec magic not supported by this command: 'literal'")
+    {
+        // Older Git versions reject --literal-pathspecs for check-ignore. A ./
+        // prefix protects the original relative spelling from pathspec parsing.
+        let mut fallback_input = Vec::new();
+        for (_, path) in candidates {
+            fallback_input.extend_from_slice(b"./");
+            fallback_input.extend_from_slice(path.to_str()?.as_bytes());
+            fallback_input.push(0);
+        }
+        output = run(fallback_input, false)?;
+    }
+    if !output.status.success() && output.status.code() != Some(1) {
+        return None;
+    }
+
+    let mut ignored = Vec::new();
+    for path in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        let key = git_path_key(std::str::from_utf8(path).ok()?);
+        if let Some(indices) = by_path.get(&key) {
+            ignored.extend(indices);
+        }
+    }
+    Some(ignored)
+}
+
+fn has_pathspec_magic_path(path: &str) -> bool {
+    path.starts_with(':')
+}
+
+fn git_path_key(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let path = path.strip_prefix("./").unwrap_or(&path);
+    if cfg!(windows) {
+        path.to_ascii_lowercase()
+    } else {
+        path.into()
+    }
 }
 
 pub fn filter_overlapping_directories(items: Vec<PathItem>) -> Vec<PathItem> {
@@ -511,6 +686,217 @@ fn is_system(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("git must be installed for ignore-filter tests");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn git_repo() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q"]);
+        root
+    }
+
+    #[test]
+    fn gitignore_filter_caches_discovery_by_exact_probe_including_failures() {
+        let repo = git_repo();
+        let nested = repo.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        git(&nested, &["init", "-q"]);
+        fs::write(repo.path().join(".gitignore"), "*.log\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut items: Vec<_> = (0..10_000)
+            .map(|index| PathItem::new(repo.path().join(format!("{index}.log"))))
+            .collect();
+        let retained = vec![
+            PathItem::new(nested.join("keep.log")),
+            PathItem::new(outside.path().join("one.log")),
+            PathItem::new(outside.path().join("two.log")),
+        ];
+        items.extend(retained.clone());
+        let mut probes = HashMap::new();
+        let filtered = filter_gitignored_with_discovery(items, |probe| {
+            *probes.entry(probe.to_owned()).or_insert(0) += 1;
+            git_working_tree(probe)
+        });
+        assert_eq!(filtered, retained);
+        assert_eq!(probes.len(), 3);
+        assert!(probes.values().all(|count| *count == 1), "{probes:?}");
+    }
+
+    #[test]
+    fn gitignore_filter_large_batch_finishes_without_pipe_deadlock() {
+        const CHILD_ROOT: &str = "ONOMEDIT_R1_LARGE_BATCH_ROOT";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            // Exercise one real Git batch directly: repository discovery is unrelated
+            // to pipe backpressure, and would add thousands of subprocesses here.
+            let candidates: Vec<_> = (0..20_000)
+                .map(|index| {
+                    (
+                        index,
+                        PathBuf::from(format!("{index}-{}.log", "x".repeat(180))),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                check_gitignored(Path::new(&root), &candidates),
+                Some((0..20_000).collect())
+            );
+            return;
+        }
+
+        let repo = git_repo();
+        fs::write(repo.path().join(".gitignore"), "*.log\n").unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "collection::tests::gitignore_filter_large_batch_finishes_without_pipe_deadlock",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, repo.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "large Git batch subprocess failed: {status}"
+                );
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                // Closing the test child's pipes also releases a blocked Git process.
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("large Git batch timed out after 15s (possible pipe deadlock)");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitignore_filter_preserves_trailing_whitespace_in_repository_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repository \t");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(root.join("ignored.log"), "content").unwrap();
+        assert!(filter_gitignored(vec![PathItem::new(root.join("ignored.log"))]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitignore_filter_non_utf8_candidate_preserves_entire_batch() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let repo = git_repo();
+        fs::write(repo.path().join(".gitignore"), "*.log\n").unwrap();
+        let native = PathBuf::from(std::ffi::OsString::from_vec(b"non-utf8-\xff.log".to_vec()));
+        let candidates = vec![(0, PathBuf::from("ignored.log")), (1, native)];
+        assert_eq!(check_gitignored(repo.path(), &candidates), None);
+    }
+
+    #[test]
+    fn gitignore_filter_failed_git_batch_discards_partial_output() {
+        let repo = git_repo();
+        fs::write(repo.path().join(".gitignore"), "*.log\n").unwrap();
+        let candidates = vec![
+            (0, PathBuf::from("ignored.log")),
+            (1, PathBuf::from("../outside.log")),
+        ];
+        assert_eq!(check_gitignored(repo.path(), &candidates), None);
+    }
+
+    #[test]
+    fn gitignore_filter_honors_nested_negation_and_keeps_order_and_spelling() {
+        let repo = git_repo();
+        fs::create_dir_all(repo.path().join("nested")).unwrap();
+        let ignored = repo.path().join("ignored.log");
+        let ordinary = repo.path().join("ordinary.txt");
+        let nested_ignored = repo.path().join("nested/drop.log");
+        let nested_kept = repo.path().join("nested/keep.log");
+        let tracked = repo.path().join("tracked.log");
+        for path in [&ignored, &ordinary, &nested_ignored, &nested_kept, &tracked] {
+            fs::write(path, "content").unwrap();
+        }
+        git(repo.path(), &["add", "tracked.log"]);
+        fs::write(repo.path().join(".gitignore"), "*.log\n!nested/keep.log\n").unwrap();
+
+        let input = vec![
+            PathItem::new(&ordinary),
+            PathItem::new(&ignored),
+            PathItem::new(&nested_kept),
+            PathItem::new(&nested_ignored),
+            PathItem::new(&tracked),
+        ];
+        let filtered = filter_gitignored(input);
+
+        assert_eq!(
+            filtered.iter().map(PathItem::full).collect::<Vec<_>>(),
+            [&ordinary, &nested_kept, &tracked]
+        );
+    }
+
+    #[test]
+    fn gitignore_filter_treats_colon_prefixed_candidate_as_literal_path() {
+        let repo = git_repo();
+        fs::write(repo.path().join(".gitignore"), ":(top)ignored.log\n").unwrap();
+
+        assert_eq!(
+            check_gitignored(repo.path(), &[(0, PathBuf::from(":(top)ignored.log"))]),
+            Some(vec![0])
+        );
+    }
+
+    #[test]
+    fn gitignore_filter_detects_long_and_short_pathspec_magic_forms() {
+        assert!(has_pathspec_magic_path(":(top)name"));
+        assert!(has_pathspec_magic_path(":!name"));
+        assert!(has_pathspec_magic_path(":/name"));
+        assert!(!has_pathspec_magic_path("ordinary:name"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitignore_filter_uses_nul_delimited_paths_for_newlines() {
+        let repo = git_repo();
+        fs::write(repo.path().join(".gitignore"), "*.log\n").unwrap();
+        let newline = repo.path().join("line\nbreak.log");
+        let ordinary = repo.path().join("keep.txt");
+        fs::write(&newline, "ignored").unwrap();
+        fs::write(&ordinary, "kept").unwrap();
+
+        let filtered = filter_gitignored(vec![PathItem::new(&newline), PathItem::new(&ordinary)]);
+
+        assert_eq!(
+            filtered.iter().map(PathItem::full).collect::<Vec<_>>(),
+            [&ordinary]
+        );
+    }
+
+    #[test]
+    fn gitignore_filter_leaves_paths_outside_repositories_unchanged() {
+        let outside = tempfile::tempdir().unwrap();
+        let candidate = outside.path().join("candidate.log");
+        fs::write(&candidate, "content").unwrap();
+        let items = vec![PathItem::new(&candidate)];
+
+        assert_eq!(filter_gitignored(items.clone()), items);
+    }
 
     #[test]
     fn stream_paths_reject_invalid_utf8() {

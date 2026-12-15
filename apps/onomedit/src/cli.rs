@@ -138,6 +138,8 @@ struct RenameArgs {
     dry_run: bool,
     #[arg(long, help = "跳过编辑器（直接应用规则）")]
     no_editor: bool,
+    #[arg(long, help = "包含 Git 忽略的路径")]
+    no_gitignore: bool,
     #[arg(long, value_parser = PathType::ALL, help = "覆盖路径类型")]
     path_type: Option<String>,
     #[arg(long, help = "本次使用绝对路径编辑（仅适用于 full）")]
@@ -390,7 +392,7 @@ const COMPLETION_USAGE: &str = "usage: onomedit completion {bash,zsh,pwsh,fish,p
 const CONFIG_USAGE: &str = "usage: onomedit config <操作> ...";
 const CONFIG_SET_USAGE: &str = "usage: onomedit config set key value";
 const CONFIG_SET_EDITOR_USAGE: &str = "usage: onomedit config set-editor command [command ...]";
-const RENAME_USAGE: &str = "usage: onomedit rename [--dry-run] [--no-editor]\n                       [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]\n                       [--timeout TIMEOUT] [--sort-by KEY] [--reverse]\n                       [-r | --recursive] [--depth N] [--exclude TYPE [TYPE ...]]\n                       [paths ...]";
+const RENAME_USAGE: &str = "usage: onomedit rename [--dry-run] [--no-editor] [--no-gitignore]\n                       [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]\n                       [--timeout TIMEOUT] [--sort-by KEY] [--reverse]\n                       [-r | --recursive] [--depth N] [--exclude TYPE [TYPE ...]]\n                       [paths ...]";
 
 fn compatible_parse_error(arguments: &[OsString]) -> Option<String> {
     let args: Vec<String> = arguments
@@ -715,7 +717,7 @@ options:
   onomedit history clear --yes"#
         }
         Some("rename") => {
-            r#"usage: onomedit rename [--dry-run] [--no-editor]
+            r#"usage: onomedit rename [--dry-run] [--no-editor] [--no-gitignore]
                        [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]
                        [--timeout TIMEOUT] [--sort-by KEY] [--reverse]
                        [-r | --recursive] [--depth N] [--exclude TYPE [TYPE ...]]
@@ -731,6 +733,7 @@ positional arguments:
 options:
   --dry-run             仅预览（差异/距离），不执行
   --no-editor           跳过编辑器（直接应用规则）
+  --no-gitignore        包含 Git 忽略的路径（仅本次运行）
   --path-type {full,name,stem,ext}
                         覆盖路径类型
   --absolute            本次使用绝对路径编辑（仅适用于 full）
@@ -1094,7 +1097,7 @@ Examples:
             "usage: onomedit history [--all]\n       onomedit history clear [--yes]\n\nShow rename records; clear removes rename history.\n\nOptions:\n  --all  Show all history\n  clear  Clear history\n  --yes  Skip clear confirmation\n\nExamples:\n  onomedit history\n  onomedit history --all\n  onomedit history clear\n  onomedit history clear --yes"
         }
         Some("rename") => {
-            r#"usage: onomedit rename [--dry-run] [--no-editor]
+            r#"usage: onomedit rename [--dry-run] [--no-editor] [--no-gitignore]
                        [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]
                        [--timeout TIMEOUT] [--sort-by KEY] [--reverse]
                        [-r | --recursive] [--depth N] [--exclude TYPE [TYPE ...]]
@@ -1107,6 +1110,7 @@ Input defaults to the clipboard or piped stdin.
 options:
   --dry-run      Preview without applying
   --no-editor    Apply rules without opening the editor
+  --no-gitignore Include Git-ignored paths for this invocation
   --path-type    Override the path type
   --absolute     Edit absolute paths for this run (requires full)
   --multi-tab    Poll a multi-tab editor for saves
@@ -1424,6 +1428,9 @@ fn localized_rule_validation_error(raw: &str, english: bool) -> Option<String> {
 }
 
 fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
+    if args.no_gitignore {
+        settings.respect_gitignore = false;
+    }
     if let Some(path_type) = args.path_type {
         settings.path_type = path_type.parse::<PathType>().expect("validated path type");
         settings.legacy_values.remove("path_type");

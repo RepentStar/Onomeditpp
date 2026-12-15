@@ -18,7 +18,7 @@ _onomedit()
     else
         case "${COMP_WORDS[1]}" in
         rename)
-            comps="--dry-run --no-editor --absolute --multi-tab --reverse -r --recursive --timeout= --depth= --sort-by= --exclude= --path-type="
+            comps="--dry-run --no-editor --no-gitignore --absolute --multi-tab --reverse -r --recursive --timeout= --depth= --sort-by= --exclude= --path-type="
             ;;
 
         restore)
@@ -92,6 +92,7 @@ _onomedit() {
             _arguments -s \
                 '--dry-run[预览不执行]' \
                 '--no-editor[跳过编辑器]' \
+                '--no-gitignore[包含 Git 忽略的路径]' \
                 '--absolute[使用绝对路径编辑（仅适用于 full）]' \
                 '--multi-tab[多标签编辑器]' \
                 '--reverse[反转顺序]' \
@@ -177,7 +178,7 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
       switch ($cmd) {
           '' { $candidates = $cmds }
           'rename' {
-              $candidates = '--dry-run','--no-editor','--absolute','--multi-tab','--reverse','-r','--recursive',
+            $candidates = '--dry-run','--no-editor','--no-gitignore','--absolute','--multi-tab','--reverse','-r','--recursive',
                   '--timeout','--depth','--sort-by','--exclude','--path-type'
           }
           'restore' { $candidates = '--all','--partial','--yes' }
@@ -211,6 +212,7 @@ complete -c onomedit -f -n '__fish_use_subcommand' -a 'version'
 
 complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l dry-run -d '--dry-run'
 complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l no-editor -d '--no-editor'
+complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l no-gitignore -d '包含 Git 忽略的路径'
 complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l absolute -d '使用绝对路径编辑（仅适用于 full）'
 complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l multi-tab -d '--multi-tab'
 complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l reverse -d '--reverse'
@@ -302,6 +304,7 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
     $renameOpts = @(
         @{ name='--dry-run'; tip='预览不执行' }
         @{ name='--no-editor'; tip='跳过编辑器直接重命名' }
+        @{ name='--no-gitignore'; tip='包含 Git 忽略的路径' }
         @{ name='--absolute'; tip='使用绝对路径编辑（仅适用于 full）' }
         @{ name='--multi-tab'; tip='多标签编辑器适配' }
         @{ name='--reverse'; tip='反转排序顺序' }
@@ -385,6 +388,10 @@ pub fn generate(shell: &str) -> Option<String> {
     }
     let replacements = [
         ("跳过编辑器直接重命名", "Rename directly without an editor"),
+        (
+            "包含 Git 忽略的路径",
+            "Include Git-ignored paths for this invocation",
+        ),
         ("多标签编辑器适配", "Adapt to multi-tab editors"),
         ("编辑器等待超时（秒）", "Editor wait timeout (seconds)"),
         ("目录搜索深度（层级）", "Directory search depth (levels)"),

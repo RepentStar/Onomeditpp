@@ -1338,6 +1338,166 @@ fn rename_globs_and_depth_select_the_expected_paths() {
 }
 
 #[test]
+fn rename_respects_gitignore_for_explicit_glob_and_expanded_candidates() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let config_root = directory.path().join("config");
+    let config_path = config_root.join("Onomedit/config.json");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    let initial_config = br#"{"language":"en-US","respect_gitignore":true}"#;
+    fs::write(&config_path, initial_config).unwrap();
+    fs::create_dir_all(root.join("folder")).unwrap();
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&root)
+        .status()
+        .unwrap();
+    assert!(git.success());
+    fs::write(
+        root.join(".gitignore"),
+        "ignored*.txt\nfolder/ignored.txt\n",
+    )
+    .unwrap();
+    fs::write(root.join("ignored-explicit.txt"), "ignored").unwrap();
+    fs::write(root.join("ignored-glob.txt"), "ignored").unwrap();
+    fs::write(root.join("folder/ignored.txt"), "ignored").unwrap();
+    fs::write(root.join("folder/kept.txt"), "kept").unwrap();
+
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_onomedit-cli"));
+        command
+            .current_dir(&root)
+            .env("APPDATA", &config_root)
+            .env("XDG_CONFIG_HOME", &config_root)
+            .env("HOME", &config_root);
+        command
+    };
+    let run_from_repo = |args: &[&str]| run_command(command().args(args), None);
+
+    for args in [
+        vec!["rename", "ignored-explicit.txt", "--no-editor", "--dry-run"],
+        vec!["rename", "ignored-glob*.txt", "--no-editor", "--dry-run"],
+    ] {
+        let output = run_from_repo(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("No files remain"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    for candidate in ["ignored-explicit.txt", "ignored-glob*.txt"] {
+        let before = fs::read(&config_path).unwrap();
+        let output = run_from_repo(&[
+            "rename",
+            candidate,
+            "--no-editor",
+            "--dry-run",
+            "--no-gitignore",
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected = if candidate.contains('*') {
+            "ignored-glob.txt"
+        } else {
+            candidate
+        };
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            fs::read(&config_path).unwrap(),
+            before,
+            "--no-gitignore persisted"
+        );
+    }
+
+    let expanded = run_from_repo(&[
+        "rename",
+        "folder",
+        "--depth",
+        "1",
+        "--no-editor",
+        "--dry-run",
+    ]);
+    assert!(
+        expanded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&expanded.stderr)
+    );
+    let expanded_stdout = String::from_utf8_lossy(&expanded.stdout).replace('\\', "/");
+    assert!(
+        expanded_stdout.contains("folder/kept.txt"),
+        "{expanded_stdout}"
+    );
+    assert!(
+        !expanded_stdout.contains("folder/ignored.txt"),
+        "{expanded_stdout}"
+    );
+
+    fs::write(
+        &config_path,
+        br#"{"language":"en-US","respect_gitignore":false}"#,
+    )
+    .unwrap();
+    let retained_by_config =
+        run_from_repo(&["rename", "ignored-explicit.txt", "--no-editor", "--dry-run"]);
+    assert!(
+        retained_by_config.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retained_by_config.stderr)
+    );
+    assert!(String::from_utf8_lossy(&retained_by_config.stdout).contains("ignored-explicit.txt"));
+}
+
+#[test]
+fn no_gitignore_is_in_rename_help_and_all_shell_completions() {
+    for language in ["zh-CN", "en-US"] {
+        let root = tempfile::tempdir().unwrap();
+        localized_config(root.path(), language, serde_json::json!({}));
+        let help = run(&["help", "rename"], root.path(), None);
+        assert!(String::from_utf8_lossy(&help.stdout).contains("--no-gitignore"));
+
+        for shell in ["bash", "zsh", "pwsh", "fish", "psc"] {
+            let output = run(&["completion", shell], root.path(), None);
+            let script = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(script.contains("no-gitignore"), "{shell}: {script}");
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    localized_config(root.path(), "en-US", serde_json::json!({}));
+    let parsed = run(
+        &[
+            "rename",
+            "candidate.txt",
+            "--no-gitignore",
+            "--no-editor",
+            "--dry-run",
+        ],
+        root.path(),
+        None,
+    );
+    assert!(!String::from_utf8_lossy(&parsed.stderr).contains("unrecognized arguments"));
+}
+
+#[test]
 fn rust_cli_rename_history_restore_workflow() {
     let directory = tempfile::tempdir().unwrap();
     let config_root = directory.path().join("config");

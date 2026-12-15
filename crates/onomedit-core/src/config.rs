@@ -87,6 +87,7 @@ pub struct Config {
     pub multi_tab: bool,
     pub open_editor: bool,
     pub apply_rules: bool,
+    pub respect_gitignore: bool,
     pub path_type: PathType,
     pub sort_by: String,
     pub sort_reverse: bool,
@@ -120,6 +121,7 @@ impl Default for Config {
             multi_tab: false,
             open_editor: true,
             apply_rules: true,
+            respect_gitignore: true,
             path_type: PathType::Stem,
             sort_by: "default".into(),
             sort_reverse: false,
@@ -671,9 +673,11 @@ mod tests {
     #[test]
     fn defaults_and_missing_fields() {
         assert!(Config::default().expand_subdirs);
+        assert!(Config::default().respect_gitignore);
         assert_eq!(Config::default().subdirs_depth, 0);
         let config = from_value(serde_json::json!({"editor": "vim", "unknown": 1})).unwrap();
         assert_eq!(config.editor, "vim");
+        assert!(config.respect_gitignore);
         assert_eq!(config.path_type, PathType::Stem);
         assert!(config.exclude.hidden);
         assert_eq!(config.subdirs_depth, 0);
@@ -700,6 +704,15 @@ mod tests {
         assert!(!config.exclude.hidden);
         assert_eq!(config.subdirs_depth, 3);
         assert_eq!(config.editor_timeout, 45.5);
+    }
+
+    #[test]
+    fn respect_gitignore_setter_accepts_both_boolean_values() {
+        let mut config = Config::default();
+        set_value(&mut config, "respect_gitignore", "false").unwrap();
+        assert!(!config.respect_gitignore);
+        set_value(&mut config, "respect_gitignore", "true").unwrap();
+        assert!(config.respect_gitignore);
     }
 
     #[test]

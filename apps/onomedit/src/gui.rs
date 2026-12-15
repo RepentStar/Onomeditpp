@@ -297,6 +297,11 @@ impl OnomeditApp {
         } else {
             items
         };
+        let items = if self.config.respect_gitignore {
+            collection::filter_gitignored(items)
+        } else {
+            items
+        };
         let items = collection::apply_excludes(items, &self.config.exclude);
         let items = collection::dedupe_items(items);
         self.shown_paths = collection::sort_items(
@@ -1427,6 +1432,116 @@ mod tests {
                 album.join("trip").join("raw"),
             ])
         );
+    }
+
+    #[test]
+    fn refresh_paths_filters_ignored_descendants_when_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            root.path().join(".gitignore"),
+            "album/ignored.jpg\nalbum/ignored_dir/\nalbum/ignored_empty_dir/\n",
+        )
+        .unwrap();
+        let album = root.path().join("album");
+        fs::create_dir_all(album.join("ignored_dir")).unwrap();
+        fs::create_dir_all(album.join("ignored_empty_dir")).unwrap();
+        fs::write(album.join("visible.jpg"), "visible").unwrap();
+        fs::write(album.join("ignored.jpg"), "ignored").unwrap();
+        fs::write(
+            album.join("ignored_dir/image.jpg"),
+            "ignored directory child",
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.raw_paths = vec![album.clone()];
+        app.expand_subdirs = true;
+        app.depth = 2;
+
+        app.refresh_paths();
+
+        assert_eq!(app.shown_paths, vec![album.join("visible.jpg")]);
+    }
+
+    #[test]
+    fn refresh_paths_keeps_ignored_descendants_when_gitignore_is_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            root.path().join(".gitignore"),
+            "album/ignored.jpg\nalbum/ignored_dir/\nalbum/ignored_empty_dir/\n",
+        )
+        .unwrap();
+        let album = root.path().join("album");
+        fs::create_dir_all(album.join("ignored_dir")).unwrap();
+        fs::create_dir_all(album.join("ignored_empty_dir")).unwrap();
+        fs::write(album.join("visible.jpg"), "visible").unwrap();
+        fs::write(album.join("ignored.jpg"), "ignored").unwrap();
+        fs::write(
+            album.join("ignored_dir/image.jpg"),
+            "ignored directory child",
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.config.respect_gitignore = false;
+        app.raw_paths = vec![album.clone()];
+        app.expand_subdirs = true;
+        app.depth = 2;
+
+        app.refresh_paths();
+
+        assert_eq!(
+            app.shown_paths
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from([
+                album.join("visible.jpg"),
+                album.join("ignored.jpg"),
+                album.join("ignored_empty_dir"),
+                album.join("ignored_dir/image.jpg"),
+            ])
+        );
+    }
+
+    #[test]
+    fn refresh_paths_filters_an_ignored_selected_folder_without_expansion() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(root.path().join(".gitignore"), "ignored_folder/\n").unwrap();
+        let ignored_folder = root.path().join("ignored_folder");
+        fs::create_dir_all(&ignored_folder).unwrap();
+        fs::write(ignored_folder.join("image.jpg"), "ignored").unwrap();
+        for expand_subdirs in [false, true] {
+            let mut app = test_app();
+            app.raw_paths = vec![ignored_folder.clone()];
+            app.expand_subdirs = expand_subdirs;
+            app.depth = 0;
+
+            app.refresh_paths();
+
+            assert!(app.shown_paths.is_empty());
+        }
     }
 
     #[test]

@@ -186,6 +186,9 @@ impl RenamePipeline {
         if self.config.expand_subdirs {
             items = collection::expand(items, self.config.subdirs_depth, self.absolute);
         }
+        if self.config.respect_gitignore {
+            items = collection::filter_gitignored(items);
+        }
         if items.iter().any(|item| item.full().to_str().is_none()) {
             return Err(PipelineError::NonUtf8Path);
         }
