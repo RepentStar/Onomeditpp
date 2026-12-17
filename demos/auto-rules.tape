@@ -1,5 +1,5 @@
-# 自动规则：配置 auto_rules 后用 --no-editor 直接应用
-# 由 scripts/make-demos.ps1 准备沙箱，演示目录中已有 IMG_0001.JPG、IMG_0002.JPG、IMG_0003.JPG
+# 自动规则：配置 auto_rules 后用 --no-editor 直接应用（对应 README 的 My Photo.JPG → my-photo.JPG）
+# 由 scripts/make-demos.ps1 准备沙箱，演示目录中已有 My Photo.JPG、My Holiday.JPG
 
 Output demos/auto-rules.gif
 
@@ -28,15 +28,16 @@ Enter
 Sleep 1000ms
 Show
 
+# 两条规则：主文件名空格换 -，再整体转小写；扩展名不动。
 Type "onomedit config set auto_rules '["
 Sleep 400ms
 Enter
 Sleep 400ms
-Type '{"scope":"stem","kind":"replace","find":"IMG_","replace":"photo-"},'
+Type '{"scope":"stem","kind":"replace","find":" ","replace":"-"},'
 Sleep 300ms
 Enter
 Sleep 400ms
-Type '{"scope":"ext","kind":"convert","convert":"lower"}'
+Type '{"scope":"stem","kind":"convert","convert":"lower"}'
 Sleep 300ms
 Enter
 Sleep 400ms
@@ -48,4 +49,4 @@ Sleep 2000ms
 Type 'onomedit rename "*.JPG" --no-editor --dry-run'
 Sleep 600ms
 Enter
-Sleep 3500ms
+Sleep 4000ms

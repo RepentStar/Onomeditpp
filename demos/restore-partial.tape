@@ -31,7 +31,10 @@ Show
 Type 'onomedit rename "*.txt"'
 Sleep 600ms
 Enter
-Sleep 4000ms
+Hide
+Sleep 1500ms
+Show
+Sleep 2500ms
 
 # 块编辑给三行统一加前缀。
 Type "gg0"
@@ -48,7 +51,10 @@ Sleep 2500ms
 Type "onomedit restore --partial"
 Sleep 600ms
 Enter
-Sleep 4000ms
+Hide
+Sleep 1500ms
+Show
+Sleep 2500ms
 
 # 删掉第二行，只恢复其余两项。
 Type "jdd"

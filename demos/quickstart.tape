@@ -1,4 +1,4 @@
-# 五分钟快速上手：dry-run 预览 + 在编辑器里逐行改名
+# 快速上手：dry-run 预览 + 用 Ctrl+Q 块编辑批量改名（对应 README 表格 旅行-001/002/003）
 # 由 scripts/make-demos.ps1 准备沙箱：
 #   - PATH 中可调用 onomedit
 #   - $env:ONOMEDIT_DEMO_DIR 指向空的演示目录
@@ -39,12 +39,18 @@ Sleep 1200ms
 Type 'onomedit rename "*.jpg" --dry-run'
 Sleep 600ms
 Enter
-Sleep 4000ms
+Hide
+Sleep 1500ms
+Show
+Sleep 2500ms
 
-# 用块编辑把三行统一成相同的初始名称，再递增末尾编号。
+# stem 模式临时文件只有主文件名 photo-a / photo-b / photo-c。
+# 块编辑一次把三行统一改成 旅行-000，再用 g Ctrl+A 按行递增末尾编号 → 001/002/003。
 Type "gg0"
 Ctrl+Q
-Type "jj6lc"
+Type "jj6l"
+Type "c"
+Sleep 300ms
 Type "旅行-000"
 Escape
 Sleep 800ms
@@ -54,9 +60,9 @@ Type "jj2l"
 Type "g"
 Ctrl+A
 Escape
-Sleep 1500ms
+Sleep 1200ms
 
 Type ":wq"
 Sleep 400ms
 Enter
-Sleep 3500ms
+Sleep 4000ms

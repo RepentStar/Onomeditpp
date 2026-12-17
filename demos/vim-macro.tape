@@ -31,7 +31,10 @@ Show
 Type 'onomedit rename "*.jpg"'
 Sleep 600ms
 Enter
-Sleep 4000ms
+Hide
+Sleep 1500ms
+Show
+Sleep 2500ms
 
 # 录制宏 a：删掉 photo 前缀，行首插入 旅行-0，然后跳到下一行。
 Type "qa"

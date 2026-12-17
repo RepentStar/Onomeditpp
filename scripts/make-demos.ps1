@@ -70,7 +70,7 @@ $demos = [ordered]@{
         Tape  = "auto-rules.tape"
         Setup = {
             param($dir)
-            New-Item -Path (Join-Path $dir "IMG_0001.JPG"), (Join-Path $dir "IMG_0002.JPG"), (Join-Path $dir "IMG_0003.JPG") -ItemType File | Out-Null
+            New-Item -Path (Join-Path $dir "My Photo.JPG"), (Join-Path $dir "My Holiday.JPG") -ItemType File | Out-Null
         }
     }
     placeholders = @{
@@ -84,7 +84,7 @@ $demos = [ordered]@{
         Tape  = "path-types.tape"
         Setup = {
             param($dir)
-            New-Item -Path (Join-Path $dir "a.tar.gz"), (Join-Path $dir "b.tar.gz") -ItemType File | Out-Null
+            New-Item -Path (Join-Path $dir "photo-a.jpeg"), (Join-Path $dir "photo-b.jpeg"), (Join-Path $dir "photo-c.jpeg") -ItemType File | Out-Null
         }
     }
     "vim-macro" = @{
@@ -98,11 +98,7 @@ $demos = [ordered]@{
         Tape  = "sort-seq.tape"
         Setup = {
             param($dir)
-            # 按 c、a、b 的顺序创建，让修改时间顺序与名称顺序不同。
-            foreach ($name in "c.jpg", "a.jpg", "b.jpg") {
-                New-Item -Path (Join-Path $dir $name) -ItemType File | Out-Null
-                Start-Sleep -Milliseconds 1100
-            }
+            New-Item -Path (Join-Path $dir "a.jpg"), (Join-Path $dir "b.jpg"), (Join-Path $dir "c.jpg") -ItemType File | Out-Null
         }
     }
     "conflict-safety" = @{
@@ -116,7 +112,8 @@ $demos = [ordered]@{
         Tape  = "move-paths.tape"
         Setup = {
             param($dir)
-            New-Item -Path (Join-Path $dir "a.jpg"), (Join-Path $dir "b.jpg"), (Join-Path $dir "c.jpg") -ItemType File | Out-Null
+            New-Item -ItemType Directory -Path (Join-Path $dir "照片") -Force | Out-Null
+            New-Item -Path (Join-Path $dir "照片\a.jpg"), (Join-Path $dir "照片\b.jpg"), (Join-Path $dir "照片\c.jpg") -ItemType File | Out-Null
         }
     }
     "restore-partial" = @{
@@ -130,8 +127,8 @@ $demos = [ordered]@{
         Tape  = "recursive.tape"
         Setup = {
             param($dir)
-            New-Item -ItemType Directory -Path (Join-Path $dir "sub"), (Join-Path $dir "sub\deep") -Force | Out-Null
-            New-Item -Path (Join-Path $dir "c.jpg"), (Join-Path $dir "sub\a.jpg"), (Join-Path $dir "sub\deep\b.jpg") -ItemType File | Out-Null
+            New-Item -ItemType Directory -Path (Join-Path $dir "照片"), (Join-Path $dir "照片\sub"), (Join-Path $dir "照片\sub\deep") -Force | Out-Null
+            New-Item -Path (Join-Path $dir "照片\c.jpg"), (Join-Path $dir "照片\sub\a.jpg"), (Join-Path $dir "照片\sub\deep\b.jpg") -ItemType File | Out-Null
         }
     }
 }
@@ -160,12 +157,29 @@ foreach ($name in $names) {
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     $previousAppData = $env:APPDATA
     $previousPath = $env:PATH
+    $previousNottyFast = $env:NVIM_NOTTYFAST
+    $previousColorTerm = $env:COLORTERM
+    $previousXdgConfig = $env:XDG_CONFIG_HOME
+    $previousNvimApp = $env:NVIM_APPNAME
 
     Write-Host "== 录制 $name =="
     try {
         $env:APPDATA = Join-Path $sandbox "appdata"
         $env:ONOMEDIT_DEMO_DIR = $work
         $env:PATH = (Split-Path -Parent $exe) + ";" + $env:PATH
+
+        # nvim 0.12 启动时会向终端发能力查询（真彩色 XTGETTCAP、背景色 OSC11、OSC52），
+        # vhs 的终端模拟器应答会泄漏成乱码甚至插进缓冲区。这里关掉这些探测：
+        #   NVIM_NOTTYFAST=1  -> ttyfast=false，跳过背景色与真彩色查询（查询早于 config，只能用 env）
+        #   COLORTERM=truecolor -> 直接认定真彩色，不再查询
+        #   隔离 nvim 配置设 termfeatures.osc52=false -> 关掉 OSC52 探测
+        $env:NVIM_NOTTYFAST = "1"
+        $env:COLORTERM = "truecolor"
+        $nvimCfg = Join-Path $sandbox "xdg\onomedit-demo"
+        New-Item -ItemType Directory -Path $nvimCfg -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $nvimCfg "init.lua") -Value "vim.g.termfeatures = { osc52 = false }" -Encoding utf8
+        $env:XDG_CONFIG_HOME = Join-Path $sandbox "xdg"
+        $env:NVIM_APPNAME = "onomedit-demo"
 
         & $exe config set-editor nvim | Out-Null
         & $spec.Setup $work
@@ -181,6 +195,10 @@ foreach ($name in $names) {
     finally {
         $env:APPDATA = $previousAppData
         $env:PATH = $previousPath
+        $env:NVIM_NOTTYFAST = $previousNottyFast
+        $env:COLORTERM = $previousColorTerm
+        $env:XDG_CONFIG_HOME = $previousXdgConfig
+        $env:NVIM_APPNAME = $previousNvimApp
         Remove-Item Env:ONOMEDIT_DEMO_DIR -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
     }

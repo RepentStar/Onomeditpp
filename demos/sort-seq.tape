@@ -1,5 +1,5 @@
-# 排序决定编号顺序：--sort-by mtime 让行序按修改时间排列，${seq()} 依此编号
-# 由 scripts/make-demos.ps1 准备沙箱，按 c、a、b 的顺序创建了 c.jpg、a.jpg、b.jpg
+# 排序决定编号顺序：--sort-by name 让行序按名称排列，${seq()} 依此编号；模板计划冻结后确认执行
+# 由 scripts/make-demos.ps1 准备沙箱，演示目录中已有 a.jpg、b.jpg、c.jpg
 
 Output demos/sort-seq.gif
 
@@ -33,12 +33,15 @@ Sleep 500ms
 Enter
 Sleep 1500ms
 
-Type 'onomedit rename "*.jpg" --sort-by mtime'
+Type 'onomedit rename "*.jpg" --sort-by name'
 Sleep 600ms
 Enter
-Sleep 4000ms
+Hide
+Sleep 1500ms
+Show
+Sleep 2500ms
 
-# 一次替换把所有行换成同一个模板，编号由程序按行序生成。
+# 每行都写成同一个模板，编号由程序按编辑器行序（名称序）生成 001/002/003。
 Type ":%s/.*/旅行-${seq(width=3)}/"
 Sleep 800ms
 Enter
@@ -49,7 +52,7 @@ Sleep 400ms
 Enter
 Sleep 3500ms
 
-# 模板批次先冻结计划，确认后才执行。
+# 模板批次先冻结计划，提示“执行此计划？[y/N]”，确认后才执行。
 Type "y"
 Sleep 400ms
 Enter

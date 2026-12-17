@@ -6,21 +6,48 @@
 
 **用你熟悉的文本编辑器批量重命名文件和文件夹**
 
-[安装](#安装) &emsp; [快速上手](#快速上手) &emsp; [示例](#示例) &emsp; [详细文档](#详细文档)
+[功能一览](#功能一览) &emsp; [安装](#安装) &emsp; [快速上手](#快速上手) &emsp; [示例](#示例) &emsp; [详细文档](#详细文档)
 
 </div>
 
 Onomedit 把待改名称写进临时文件，每行一个。你可以用记事本、VS Code 或 Vim 的查找替换、多光标、列编辑和宏批量改名。保存并关闭编辑器后，程序会校验并执行重命名
 
+## 功能一览
+
+| 功能           | 说明                                                                  | 上手试试                          |
+| -------------- | --------------------------------------------------------------------- | --------------------------------- |
+| 编辑器批量改名 | 名字写进临时文件，记事本 / VS Code / Vim 的查找替换、多光标、宏随便用 | `onomedit rename "*.jpg"`         |
+| 四种编辑范围   | 只改主名、全名、扩展名，或是整条路径                                  | `--path-type ext`                 |
+| 改名顺带搬家   | `full` 模式写新目录就移过去，文件夹自动建；`--absolute` 能跨目录      | `--path-type full --absolute`     |
+| 模板占位符     | `${seq()}`、`${date()}`、`${upper()}` 等变量函数自由组合              | 编辑器里写 `旅行-${seq(width=3)}` |
+| 剪贴板 / 管道  | 资源管理器复制后改名，或者管道喂路径                                  | `onomedit rename`                 |
+| 通配符 & 递归  | glob 匹配，`-r` 或 `**` 一次搜遍各层子目录                            | `rename ".\照片\*.jpg" -r`        |
+| 目录展开       | `--depth` 控制展开几层，`0` 就是改目录本身                            | `--depth 2`                       |
+| 历史 & 撤销    | 看记录、逐级恢复，`--partial` 还能挑着恢复                            | `onomedit restore`                |
+| 排序 & 编号    | 按名称 / 时间 / 大小排序，`--reverse` 反转，编号顺序跟着走            | `--sort-by mtime`                 |
+| Git 忽略过滤   | 默认尊重 `.gitignore`，不误碰仓库忽略的文件                           | `--no-gitignore` 可关             |
+| 排除项         | 默认跳过隐藏 / 系统 / 符号链接，还能追加文件、目录、只读              | `--exclude h s`                   |
+| 自动规则       | 常用替换 / 正则 / 大小写 / 插入存成规则，不开编辑器直接跑             | `--no-editor`                     |
+| 预览试跑       | `--dry-run` 只看计划不动文件，还能显示差异和编辑距离                  | `--dry-run`                       |
+| 冲突安全       | 重名整批中止、被占用自动编号、交换 / 链用临时名两阶段搞定             | 自动处理，不用操心                |
+| 名称清理       | 非法字符、保留名、尾随点空格自动收拾干净                              | 默认开启                          |
+| GUI            | 拖拽添加、预览确认、逐项勾选、恢复上次                                | `onomedit gui`                    |
+| 编辑器适配     | 自动探测编辑器，支持 `code -w`、多标签轮询、超时控制                  | `config set-editor code -w`       |
+| 配置 & 语言    | 查看 / 修改 / 重置配置，中英文切换，和 Python 版设置互通              | `onomedit config`                 |
+| Shell 补全     | bash / zsh / fish / pwsh / psc 补全脚本                               | `onomedit completion pwsh`        |
+| 三种发行版     | 完整版、纯 CLI、纯 GUI，按需下载                                      | 见[安装](#安装)                   |
+
+想动手直接看[快速上手](#快速上手)，更多玩法在[示例](#示例)，细节都在[详细文档](#详细文档)
+
 ## 安装
 
 从 [GitHub Releases](https://github.com/RepentStar/Onomeditpp/releases) 下载 Windows 预编译程序，无需安装 Python 或额外的 GUI 依赖
 
-| 文件 | 使用方式 |
-| ---- | -------- |
-| `onomedit.exe` | GUI + CLI 完整版，双击启动 GUI 时会附带控制台窗口 |
-| `onomedit-cli.exe` | 纯命令行版本，在终端中以 `onomedit-cli` 运行 |
-| `onomedit-gui.exe` | 纯 GUI 版，双击打开且不弹终端窗口，支持文件拖拽 |
+| 文件               | 使用方式                                          |
+| ------------------ | ------------------------------------------------- |
+| `onomedit.exe`     | GUI + CLI 完整版，双击启动 GUI 时会附带控制台窗口 |
+| `onomedit-cli.exe` | 纯命令行版本，在终端中以 `onomedit-cli` 运行      |
+| `onomedit-gui.exe` | 纯 GUI 版，双击打开且不弹终端窗口，支持文件拖拽   |
 
 把程序放进 `PATH` 中的目录即可在任意终端调用。下文命令以 `onomedit` 为例
 
@@ -50,10 +77,10 @@ New-Item photo-a.jpg, photo-b.jpg, photo-c.jpg
 onomedit rename "*.jpg" --dry-run
 ```
 
-默认的 `stem` 模式只编辑主文件名，保留 `.jpg` 扩展名。在编辑器中逐行修改
+默认的 `stem` 模式只编辑主文件名，保留 `.jpg` 扩展名。在编辑器中用块编辑批量修改（Ctrl+Q 选列、`c` 统一改、`g Ctrl+A` 递增编号）
 
-| 原名称 | 改为 | 预览目标 |
-| ------ | ---- | -------- |
+| 原名称    | 改为       | 预览目标       |
+| --------- | ---------- | -------------- |
 | `photo-a` | `旅行-001` | `旅行-001.jpg` |
 | `photo-b` | `旅行-002` | `旅行-002.jpg` |
 | `photo-c` | `旅行-003` | `旅行-003.jpg` |
@@ -65,7 +92,7 @@ onomedit rename "*.jpg"
 onomedit restore  # 需要撤销最近一次重命名时运行
 ```
 
-![快速上手：在编辑器中逐行改名并预览](demos/quickstart.gif)
+![快速上手：用块编辑批量改名并预览](demos/quickstart.gif)
 
 临时文件就是普通文本，可以直接使用编辑器的批量编辑能力。下面用 Vim 宏录制一次修改，再重放到其余行
 
@@ -296,17 +323,17 @@ onomedit restore --partial
 
 ## 详细文档
 
-| 文档 | 内容 |
-| ---- | ---- |
-| [路径与输入](docs/usage.md) | 路径类型、glob、递归、目录展开、排序及 `rename` 全部参数 |
-| [模板占位符](docs/templates.md) | 变量、函数、编号顺序、严格语法和计划确认 |
-| [自动规则](docs/auto-rules.md) | 规则字段、执行顺序、JSON 配置和完整示例 |
-| [命令参考](docs/commands.md) | `config`、`restore`、`history`、`completion` 等子命令 |
-| [配置参考](docs/configuration.md) | 配置文件位置、全部配置键和编辑器探测顺序 |
-| [GUI 使用说明](docs/gui.md) | 预览、确认、选择执行项和窗口行为 |
-| [安全与恢复](docs/safety.md) | 名称清理、冲突处理、日志、撤销边界和版本迁移 |
-| [常见问题](docs/troubleshooting.md) | 编辑器等待、行数、glob、管道和 GUI 问题 |
-| [开发与打包](docs/development.md) | 源码运行、项目结构、测试和 Windows 发布构建 |
+| 文档                                | 内容                                                     |
+| ----------------------------------- | -------------------------------------------------------- |
+| [路径与输入](docs/usage.md)         | 路径类型、glob、递归、目录展开、排序及 `rename` 全部参数 |
+| [模板占位符](docs/templates.md)     | 变量、函数、编号顺序、严格语法和计划确认                 |
+| [自动规则](docs/auto-rules.md)      | 规则字段、执行顺序、JSON 配置和完整示例                  |
+| [命令参考](docs/commands.md)        | `config`、`restore`、`history`、`completion` 等子命令    |
+| [配置参考](docs/configuration.md)   | 配置文件位置、全部配置键和编辑器探测顺序                 |
+| [GUI 使用说明](docs/gui.md)         | 预览、确认、选择执行项和窗口行为                         |
+| [安全与恢复](docs/safety.md)        | 名称清理、冲突处理、日志、撤销边界和版本迁移             |
+| [常见问题](docs/troubleshooting.md) | 编辑器等待、行数、glob、管道和 GUI 问题                  |
+| [开发与打包](docs/development.md)   | 源码运行、项目结构、测试和 Windows 发布构建              |
 
 ## 从源码运行
 

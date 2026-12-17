@@ -31,7 +31,10 @@ Show
 Type 'onomedit rename "*.txt"'
 Sleep 600ms
 Enter
-Sleep 4000ms
+Hide
+Sleep 1500ms
+Show
+Sleep 2500ms
 
 # 块编辑把前两行改成同一个名称，制造重名目标。
 Type "gg0"
@@ -56,7 +59,10 @@ Sleep 1500ms
 Type "onomedit rename a.txt c.txt"
 Sleep 600ms
 Enter
-Sleep 4000ms
+Hide
+Sleep 1500ms
+Show
+Sleep 2500ms
 
 Type "ggcwb"
 Escape

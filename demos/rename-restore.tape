@@ -31,7 +31,10 @@ Show
 Type 'onomedit rename "*.txt"'
 Sleep 600ms
 Enter
-Sleep 4000ms
+Hide
+Sleep 1500ms
+Show
+Sleep 2500ms
 
 # 块选中三行共有的 draft 前缀，一次替换为 final。
 Type "gg0"
