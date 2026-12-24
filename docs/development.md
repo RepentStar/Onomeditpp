@@ -4,7 +4,7 @@
 
 ## 从源码运行
 
-项目是 Cargo workspace，最低 Rust 版本为 1.85。发布构建和验收以 Windows 为主，仓库也保留 macOS 和 Linux 的实现
+项目是 Cargo workspace，最低 Rust 版本为 1.88。发布构建和验收以 Windows 为主，仓库也保留 macOS 和 Linux 的实现
 
 ```powershell
 git clone https://github.com/RepentStar/Onomeditpp.git
@@ -33,7 +33,7 @@ cargo run -p onomedit --no-default-features --bin onomedit-cli -- help rename
 | 目录 | 用途 |
 | ---- | ---- |
 | [`crates/onomedit-core`](../crates/onomedit-core/) | 路径、规则、收集、计划、执行、日志和恢复 |
-| [`crates/onomedit-platform`](../crates/onomedit-platform/) | 剪贴板、文件属性和外部编辑器协议 |
+| [`crates/onomedit-platform`](../crates/onomedit-platform/) | 剪贴板和外部编辑器协议 |
 | [`apps/onomedit`](../apps/onomedit/) | CLI 分发、补全脚本和可选的 egui GUI |
 | [`tests-rust/fixtures`](../tests-rust/fixtures/) | 共享兼容性和迁移快照 |
 
@@ -41,10 +41,10 @@ cargo run -p onomedit --no-default-features --bin onomedit-cli -- help rename
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --no-default-features --all-targets -- -D warnings
-cargo test --workspace
-cargo test --workspace --no-default-features
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo clippy --workspace --locked --no-default-features --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo test --locked --workspace --no-default-features
 ```
 
 ## Windows 发布构建

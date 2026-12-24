@@ -337,7 +337,7 @@ onomedit restore --partial
 
 ## 从源码运行
 
-项目要求 Rust 1.85 或更高版本
+项目要求 Rust 1.88 或更高版本
 
 ```powershell
 git clone https://github.com/RepentStar/Onomeditpp.git

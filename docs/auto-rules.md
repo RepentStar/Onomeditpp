@@ -49,8 +49,8 @@ onomedit config set auto_rules '[{"scope":"stem","kind":"insert","insert":"-${se
 | `lower` | 全部小写 | `PHOTO` → `photo` |
 | `capitalize` | 只把首字符大写，其余保持 | `photoNAME` → `PhotoNAME` |
 | `title` | 标题化 | `my photo` → `My Photo` |
-| `fullwidth` | ASCII 半角转全角 | `ABC 12` → `ABC　12` |
-| `halfwidth` | ASCII 范围全角转半角 | `ABC　12` → `ABC 12` |
+| `fullwidth` | ASCII 半角转全角 | `ABC 12` → `ＡＢＣ　１２` |
+| `halfwidth` | ASCII 范围全角转半角 | `ＡＢＣ　１２` → `ABC 12` |
 | `urldecode` | URL 百分号解码 | `my%20photo` → `my photo` |
 
 ## 组合、暂停与清空
