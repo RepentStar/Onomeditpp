@@ -59,37 +59,122 @@ impl Rule {
     }
 }
 
-pub fn apply(value: &str, rule: &Rule) -> String {
-    if !rule.enabled || !condition_matches(value, &rule.condition) {
-        return value.into();
+#[derive(Debug)]
+pub struct CompiledRule {
+    scope: PathType,
+    enabled: bool,
+    condition: CompiledCondition,
+    action: CompiledAction,
+}
+
+#[derive(Debug)]
+enum CompiledCondition {
+    Always,
+    Regex(Regex),
+    Never,
+}
+
+#[derive(Debug)]
+enum CompiledAction {
+    Replace { find: String, replace: String },
+    ReplaceIcase { find: Vec<char>, replace: String },
+    Regex { regex: Regex, parts: Vec<Part> },
+    Convert(String),
+    InsertStart(String),
+    InsertEnd(String),
+    Noop,
+}
+
+impl CompiledRule {
+    pub fn compile(rule: &Rule) -> Self {
+        if !rule.enabled {
+            return Self {
+                scope: rule.scope,
+                enabled: false,
+                condition: CompiledCondition::Never,
+                action: CompiledAction::Noop,
+            };
+        }
+        let condition = if rule.condition.is_empty() {
+            CompiledCondition::Always
+        } else {
+            compile_python_regex(&rule.condition)
+                .map_or(CompiledCondition::Never, CompiledCondition::Regex)
+        };
+        let action = match rule.kind.as_str() {
+            "replace" if !rule.find.is_empty() => CompiledAction::Replace {
+                find: rule.find.clone(),
+                replace: rule.replace.clone(),
+            },
+            "replace_icase" if !rule.find.is_empty() => CompiledAction::ReplaceIcase {
+                find: rule.find.chars().collect(),
+                replace: rule.replace.clone(),
+            },
+            "regex" if !rule.find.is_empty() => compile_python_regex(&rule.find)
+                .and_then(|regex| {
+                    let parts = parse_python_replacement(&rule.replace, &regex).ok()?;
+                    Some(CompiledAction::Regex { regex, parts })
+                })
+                .unwrap_or(CompiledAction::Noop),
+            "convert" => CompiledAction::Convert(rule.convert.clone()),
+            "insert" if !rule.insert.is_empty() && rule.insert_at == "end" => {
+                CompiledAction::InsertEnd(rule.insert.clone())
+            }
+            "insert" if !rule.insert.is_empty() => CompiledAction::InsertStart(rule.insert.clone()),
+            _ => CompiledAction::Noop,
+        };
+        Self {
+            scope: rule.scope,
+            enabled: true,
+            condition,
+            action,
+        }
     }
-    match rule.kind.as_str() {
-        "replace" if !rule.find.is_empty() => value.replace(&rule.find, &rule.replace),
-        "replace_icase" if !rule.find.is_empty() => {
-            replace_ignore_case(value, &rule.find, &rule.replace)
+
+    pub fn scope(&self) -> PathType {
+        self.scope
+    }
+
+    pub fn apply(&self, value: &str) -> String {
+        if !self.enabled || !self.condition_matches(value) {
+            return value.into();
         }
-        "regex" if !rule.find.is_empty() => compile_python_regex(&rule.find)
-            .and_then(|regex| {
-                let parts = parse_python_replacement(&rule.replace, &regex).ok()?;
-                replace_with_captures(value, &regex, &parts)
-            })
-            .unwrap_or_else(|| value.into()),
-        "convert" => transforms::apply(&rule.convert, value).unwrap_or_else(|| value.into()),
-        "insert" if !rule.insert.is_empty() && rule.insert_at == "end" => {
-            format!("{value}{}", rule.insert)
+        match &self.action {
+            CompiledAction::Replace { find, replace } => value.replace(find, replace),
+            CompiledAction::ReplaceIcase { find, replace } => {
+                replace_ignore_case(value, find, replace)
+            }
+            CompiledAction::Regex { regex, parts } => {
+                replace_with_captures(value, regex, parts).unwrap_or_else(|| value.into())
+            }
+            CompiledAction::Convert(kind) => {
+                transforms::apply(kind, value).unwrap_or_else(|| value.into())
+            }
+            CompiledAction::InsertEnd(text) => format!("{value}{text}"),
+            CompiledAction::InsertStart(text) => format!("{text}{value}"),
+            CompiledAction::Noop => value.into(),
         }
-        "insert" if !rule.insert.is_empty() => format!("{}{value}", rule.insert),
-        _ => value.into(),
+    }
+
+    fn condition_matches(&self, value: &str) -> bool {
+        match &self.condition {
+            CompiledCondition::Always => true,
+            CompiledCondition::Never => false,
+            CompiledCondition::Regex(regex) => regex.is_match(value).unwrap_or(false),
+        }
     }
 }
 
-fn condition_matches(value: &str, condition: &str) -> bool {
-    if condition.is_empty() {
-        return true;
-    }
-    compile_python_regex(condition)
-        .and_then(|regex| regex.is_match(value).ok())
-        .unwrap_or(false)
+pub fn compile_rules(rules: &[Rule]) -> Vec<CompiledRule> {
+    rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .map(CompiledRule::compile)
+        .collect()
+}
+
+pub fn apply(value: &str, rule: &Rule) -> String {
+    CompiledRule::compile(rule).apply(value)
 }
 
 fn compile_python_regex(pattern: &str) -> Option<Regex> {
@@ -103,39 +188,55 @@ fn adapt_named_conditionals(pattern: &str) -> String {
     let mut capture_count = 0;
     let mut output = String::with_capacity(pattern.len());
     let mut index = 0;
-    let mut escaped = false;
-    let mut in_class = false;
+    let mut verbose_mode = false;
+    let mut verbose_stack: Vec<bool> = Vec::new();
+    if let Some((flags, _)) = global_flags(pattern) {
+        verbose_mode = flags.contains('x');
+        let end = flags.len() + 3;
+        output.push_str(&pattern[..end]);
+        index = end;
+    }
     while index < pattern.len() {
         let ch = pattern[index..]
             .chars()
             .next()
             .expect("valid character boundary");
         let char_len = ch.len_utf8();
-        if escaped {
-            output.push(ch);
-            escaped = false;
-            index += char_len;
-            continue;
-        }
         if ch == '\\' {
             output.push(ch);
-            escaped = true;
             index += char_len;
+            if let Some(next) = pattern[index..].chars().next() {
+                output.push(next);
+                index += next.len_utf8();
+            }
+            continue;
+        }
+        if verbose_mode && ch == '#' {
+            let comment_end = pattern[index..]
+                .find('\n')
+                .map_or(pattern.len(), |offset| index + offset + 1);
+            output.push_str(&pattern[index..comment_end]);
+            index = comment_end;
             continue;
         }
         if ch == '[' {
-            in_class = true;
+            let Some(class_end) = character_class_end(&pattern[index..]) else {
+                output.push_str(&pattern[index..]);
+                break;
+            };
+            output.push_str(&pattern[index..index + class_end]);
+            index += class_end;
+            continue;
+        }
+        if ch == ')' {
+            if let Some(previous) = verbose_stack.pop() {
+                verbose_mode = previous;
+            }
             output.push(ch);
             index += char_len;
             continue;
         }
-        if ch == ']' && in_class {
-            in_class = false;
-            output.push(ch);
-            index += char_len;
-            continue;
-        }
-        if in_class || ch != '(' {
+        if ch != '(' {
             output.push(ch);
             index += char_len;
             continue;
@@ -158,6 +259,17 @@ fn adapt_named_conditionals(pattern: &str) -> String {
             capture_count += 1;
             let end = index + 4 + name_end + 1;
             names.insert(pattern[index + 4..end - 1].to_owned(), capture_count);
+            verbose_stack.push(verbose_mode);
+            output.push_str(&pattern[index..end]);
+            index = end;
+            continue;
+        }
+        if pattern[index..].starts_with("(?P=") {
+            let Some(backref_end) = pattern[index + 4..].find(')') else {
+                output.push_str(&pattern[index..]);
+                break;
+            };
+            let end = index + 4 + backref_end + 1;
             output.push_str(&pattern[index..end]);
             index = end;
             continue;
@@ -174,12 +286,26 @@ fn adapt_named_conditionals(pattern: &str) -> String {
             } else {
                 output.push_str(&pattern[index..end + 1]);
             }
+            verbose_stack.push(verbose_mode);
             index = end + 1;
+            continue;
+        }
+        if let Some((body_start, flags)) = scoped_flags(pattern, index) {
+            let (enabled, disabled) = flags.split_once('-').unwrap_or((flags, ""));
+            verbose_stack.push(verbose_mode);
+            if enabled.contains('x') {
+                verbose_mode = true;
+            } else if disabled.contains('x') {
+                verbose_mode = false;
+            }
+            output.push_str(&pattern[index..body_start]);
+            index = body_start;
             continue;
         }
         if !pattern[index..].starts_with("(?") {
             capture_count += 1;
         }
+        verbose_stack.push(verbose_mode);
         output.push(ch);
         index += char_len;
     }
@@ -231,8 +357,8 @@ fn adapt_fragment(
     stop_at_close: bool,
 ) -> (String, usize) {
     const WORD_BOUNDARY: &str =
-        "(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))";
-    const NON_WORD_BOUNDARY: &str = "(?:(?=[\\s\\S])|(?<=[\\s\\S]))(?:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_]))";
+        "(?-i:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))";
+    const NON_WORD_BOUNDARY: &str = "(?-i:(?:(?=[\\s\\S])|(?<=[\\s\\S]))(?:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_])))";
     let mut output = String::with_capacity(pattern.len());
     let mut ordinary_depth: usize = 0;
     let mut index = 0;
@@ -257,12 +383,7 @@ fn adapt_fragment(
             };
             let class = &pattern[index..index + class_end];
             if ascii_mode {
-                let adapted = adapt_ascii_class(class);
-                if ignore_case {
-                    output.push_str(&adapt_ascii_ignore_case_class(class, &adapted));
-                } else {
-                    output.push_str(&adapted);
-                }
+                output.push_str(&adapt_ascii_class(class, ignore_case));
             } else if ignore_case {
                 output.push_str(&adapt_unicode_ignore_case_class(class));
             } else {
@@ -378,8 +499,8 @@ fn adapt_fragment(
             };
             let replacement = if ascii_mode {
                 match escaped {
-                    'w' => Some("[A-Za-z0-9_]"),
-                    'W' => Some("[^A-Za-z0-9_]"),
+                    'w' => Some("(?-i:[A-Za-z0-9_])"),
+                    'W' => Some("(?-i:[^A-Za-z0-9_])"),
                     'd' => Some("[0-9]"),
                     'D' => Some("[^0-9]"),
                     's' => Some("[ \\t\\n\\r\\f\\v]"),
@@ -401,11 +522,13 @@ fn adapt_fragment(
             continue;
         }
         if ascii_mode && ignore_case && matches!(ch, 's' | 'S') {
-            output.push_str("(?!(?-i:ſ))");
+            output.push_str("(?:(?!(?-i:ſ))");
             output.push(ch);
+            output.push(')');
         } else if ascii_mode && ignore_case && matches!(ch, 'k' | 'K') {
-            output.push_str("(?!(?-i:K))");
+            output.push_str("(?:(?!(?-i:K))");
             output.push(ch);
+            output.push(')');
         } else if ascii_mode && ignore_case && !ch.is_ascii() {
             output.push_str(&format!("(?-i:{ch})"));
         } else if !ascii_mode && ignore_case {
@@ -456,7 +579,7 @@ fn character_class_end(class: &str) -> Option<usize> {
             escaped = true;
             continue;
         }
-        if first && ch == '^' {
+        if offset == 0 && ch == '^' {
             continue;
         }
         if ch == ']' && !first {
@@ -467,7 +590,7 @@ fn character_class_end(class: &str) -> Option<usize> {
     None
 }
 
-fn adapt_ascii_class(class: &str) -> String {
+fn adapt_ascii_class(class: &str, ignore_case: bool) -> String {
     let mut content = &class[1..class.len() - 1];
     let negated = content.starts_with('^');
     if negated {
@@ -498,14 +621,24 @@ fn adapt_ascii_class(class: &str) -> String {
         index += 2;
     }
     if complements.is_empty() {
-        return format!("[{}{base}]", if negated { "^" } else { "" });
+        let adapted = format!("[{}{base}]", if negated { "^" } else { "" });
+        return if ignore_case {
+            adapt_ascii_ignore_case_class(&adapted)
+        } else {
+            adapted
+        };
     }
     if !negated {
         let mut alternatives = Vec::new();
         if !base.is_empty() {
-            alternatives.push(format!("[{base}]"));
+            let positive = format!("[{base}]");
+            alternatives.push(if ignore_case {
+                adapt_ascii_ignore_case_class(&positive)
+            } else {
+                positive
+            });
         }
-        alternatives.extend(complements.into_iter().map(|set| format!("[^{set}]")));
+        alternatives.extend(complements.into_iter().map(|set| format!("(?-i:[^{set}])")));
         return if alternatives.len() == 1 {
             alternatives.pop().expect("one alternative")
         } else {
@@ -514,25 +647,28 @@ fn adapt_ascii_class(class: &str) -> String {
     }
     let mut output = String::from("(?:");
     if !base.is_empty() {
-        output.push_str(&format!("(?![{base}])"));
+        let positive = format!("[{base}]");
+        let positive = if ignore_case {
+            adapt_ascii_ignore_case_class(&positive)
+        } else {
+            positive
+        };
+        output.push_str(&format!("(?!{positive})"));
     }
     for set in complements {
-        output.push_str(&format!("(?=[{set}])"));
+        output.push_str(&format!("(?=(?-i:[{set}]))"));
     }
     output.push_str("[\\s\\S])");
     output
 }
 
-fn adapt_ascii_ignore_case_class(class: &str, adapted: &str) -> String {
-    let content = class
-        .strip_prefix("[^")
-        .and_then(|content| content.strip_suffix(']'));
-    let negated = content.is_some();
+fn adapt_ascii_ignore_case_class(adapted: &str) -> String {
+    let negated = adapted.starts_with("[^");
     let mut include = String::new();
     let mut exclude = String::new();
     for (ascii, special) in [(&['s', 'S'][..], 'ſ'), (&['k', 'K'][..], 'K')] {
-        let has_ascii = class_mentions_any(class, ascii);
-        let has_special = class_mentions_any(class, &[special]);
+        let has_ascii = class_mentions_any(adapted, ascii);
+        let has_special = class_mentions_any(adapted, &[special]);
         let python_matches = if negated { !has_special } else { has_special };
         let fancy_matches = if negated {
             !(has_ascii || has_special)
@@ -545,16 +681,15 @@ fn adapt_ascii_ignore_case_class(class: &str, adapted: &str) -> String {
             exclude.push(special);
         }
     }
-    let mut output = String::new();
-    if !exclude.is_empty() {
-        output.push_str(&format!("(?!(?-i:[{exclude}]))"));
-    }
-    if include.is_empty() {
-        output.push_str(adapted);
+    if !exclude.is_empty() && !include.is_empty() {
+        format!("(?:(?!(?-i:[{exclude}]))(?:(?-i:[{include}])|{adapted}))")
+    } else if !exclude.is_empty() {
+        format!("(?:(?!(?-i:[{exclude}])){adapted})")
+    } else if !include.is_empty() {
+        format!("(?:(?-i:[{include}])|{adapted})")
     } else {
-        output.push_str(&format!("(?:(?-i:[{include}])|{adapted})"));
+        adapted.into()
     }
-    output
 }
 
 fn python_ignore_case_class(ch: char) -> Option<&'static str> {
@@ -580,7 +715,18 @@ fn adapt_unicode_ignore_case_class(class: &str) -> String {
     if additions.is_empty() {
         return class.into();
     }
-    format!("{}{}]", &class[..class.len() - 1], additions)
+    let body = &class[..class.len() - 1];
+    if let Some(before_dash) = body.strip_suffix('-') {
+        let trailing_backslashes = before_dash
+            .chars()
+            .rev()
+            .take_while(|&ch| ch == '\\')
+            .count();
+        if trailing_backslashes % 2 == 0 {
+            return format!("{before_dash}{additions}-]");
+        }
+    }
+    format!("{body}{additions}]")
 }
 
 fn class_mentions_any(class: &str, targets: &[char]) -> bool {
@@ -615,16 +761,15 @@ fn class_mentions_any(class: &str, targets: &[char]) -> bool {
     false
 }
 
-fn replace_ignore_case(value: &str, find: &str, replacement: &str) -> String {
+fn replace_ignore_case(value: &str, find: &[char], replacement: &str) -> String {
     let value: Vec<char> = value.chars().collect();
-    let find: Vec<char> = find.chars().collect();
     let mut output = String::new();
     let mut index = 0;
     while index < value.len() {
         let matches = value[index..].get(..find.len()).is_some_and(|candidate| {
             candidate
                 .iter()
-                .zip(&find)
+                .zip(find)
                 .all(|(left, right)| python_case_eq(*left, *right))
         });
         if matches {
@@ -852,5 +997,153 @@ mod tests {
             ..Rule::default()
         };
         assert_eq!(apply("a", &dollar), "$1");
+    }
+
+    #[test]
+    fn compiled_rules_match_single_apply_and_skip_disabled() {
+        let rules = vec![
+            Rule {
+                scope: PathType::Stem,
+                kind: "regex".into(),
+                find: r"(\d+)".into(),
+                replace: r"[\1]".into(),
+                condition: r"^img".into(),
+                enabled: true,
+                ..Rule::default()
+            },
+            Rule {
+                scope: PathType::Stem,
+                kind: "replace".into(),
+                find: "img".into(),
+                replace: "disabled".into(),
+                enabled: false,
+                ..Rule::default()
+            },
+            Rule {
+                scope: PathType::Stem,
+                kind: "replace_icase".into(),
+                find: "IMG".into(),
+                replace: "pic".into(),
+                enabled: true,
+                ..Rule::default()
+            },
+        ];
+        let compiled = compile_rules(&rules);
+        assert_eq!(compiled.len(), 2);
+        for sample in ["img12", "doc12", "IMG99"] {
+            let mut expected = sample.to_owned();
+            for rule in &rules {
+                expected = apply(&expected, rule);
+            }
+            let mut actual = sample.to_owned();
+            for rule in &compiled {
+                actual = rule.apply(&actual);
+            }
+            assert_eq!(actual, expected, "{sample}");
+        }
+    }
+
+    #[test]
+    fn ascii_ignore_case_quantifiers_and_word_shorthands_match_python() {
+        let cases = [
+            (r"(?ai)s+", "X", "sSſss", "XſX"),
+            (r"(?ai)k+", "X", "kKKkk", "XKX"),
+            (r"(?ai)s*", "-", "ſ", "-ſ-"),
+            (r"(?ai)s?", "-", "ſ", "-ſ-"),
+            (r"(?ai)s{2}", "X", "sſss", "sſX"),
+            (r"(?ai)[a-z]+", "X", "aſbKc", "XſXKX"),
+            (r"(?ai)[a-z]*", "-", "ſ", "-ſ-"),
+            (r"(?ai)[^a-z]+", "X", "aſKb", "aXb"),
+            (r"(?ai)\w+", "X", "ſKa1_", "ſKX"),
+            (r"(?ai)\W+", "X", "ſKa", "Xa"),
+            (r"(?ai)\ba\b", "X", "ſa Ka", "ſX KX"),
+            (r"(?ai)\Bſ\B", "X", "-ſ-", "-X-"),
+            (r"(?ai)[\w]+", "X", "ſKa1_", "ſKX"),
+            (r"(?ai)[^\w]+", "X", "aſKb", "aXb"),
+            (r"(?ai)[\W]+", "X", "ſKa", "Xa"),
+            (r"(?ai)[^\W]+", "X", "ſKa1_", "ſKX"),
+            (r"(?ai)[x\W]+", "X", "ſKxa", "Xa"),
+            (r"(?ai)[^x\W]+", "X", "ſKxa", "ſKxX"),
+        ];
+        for (find, replace, input, expected) in cases {
+            let rule = Rule {
+                kind: "regex".into(),
+                find: find.into(),
+                replace: replace.into(),
+                ..Rule::default()
+            };
+            assert_eq!(apply(input, &rule), expected, "{find} on {input}");
+        }
+    }
+
+    #[test]
+    fn unicode_ignore_case_classes_preserve_trailing_literal_hyphen() {
+        let cases = [
+            (r"(?i)[k-]+", "X", "kKK-x", "Xx"),
+            (r"(?i)[sz-]+", "X", "sSſzZ-x", "Xx"),
+            (r"(?i)[^sz-]+", "X", "sſz-ab", "sſz-X"),
+            (r"(?i)[k\-]+", "X", "kKK-x", "Xx"),
+            (r"(?i)[k\\-]+", "X", r"k\-Kx", "Xx"),
+        ];
+        for (find, replace, input, expected) in cases {
+            let rule = Rule {
+                kind: "regex".into(),
+                find: find.into(),
+                replace: replace.into(),
+                ..Rule::default()
+            };
+            assert_eq!(apply(input, &rule), expected, "{find} on {input}");
+        }
+    }
+
+    #[test]
+    fn named_conditionals_track_capture_numbers_across_classes_and_verbose_comments() {
+        let cases = [
+            (
+                r"[] (](?P<a>a)?b(?(a)c|d)\b",
+                "X",
+                "]abc ]bd ]abd ]bc",
+                "X X ]abd ]bc",
+            ),
+            (
+                r"\b[^](](?P<a>a)?b(?(a)c|d)\b",
+                "X",
+                "xabc xbd xabd xbc",
+                "X X xabd xbc",
+            ),
+            (
+                "(?x) # comment (\n\\b(?P<a>a)?b(?(a)c|d)\\b",
+                "X",
+                "abc bd abd bc",
+                "X X abd bc",
+            ),
+            (
+                "(?x: # comment (\n\\b(?P<a>a)?b(?(a)c|d)\\b)",
+                "X",
+                "abc bd abd bc",
+                "X X abd bc",
+            ),
+            (
+                r"(?x)(?-x:#)(?P<a>a)?b(?(a)c|d)\b",
+                "X",
+                "#abc #bd #abd #bc",
+                "X X #abd #bc",
+            ),
+            (
+                r"\b[^^](?P<a>a)?b(?(a)c|d)\b",
+                "X",
+                "xabc xbd xabd xbc",
+                "X X xabd xbc",
+            ),
+        ];
+        for (find, replace, input, expected) in cases {
+            let rule = Rule {
+                kind: "regex".into(),
+                find: find.into(),
+                replace: replace.into(),
+                ..Rule::default()
+            };
+            assert_eq!(apply(input, &rule), expected, "{find} on {input}");
+        }
     }
 }

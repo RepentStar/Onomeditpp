@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -14,8 +13,8 @@ pub const SORT_BY_CHOICES: [&str; 6] = ["default", "name", "path", "mtime", "cti
 pub fn read_stream_paths(reader: impl BufRead) -> io::Result<Vec<String>> {
     reader
         .lines()
-        .map(|line| line.map(|value| value.trim().to_owned()))
-        .filter(|line| !matches!(line, Ok(value) if value.is_empty()))
+        .map(|line| line.map(|value| value.trim_end_matches(['\r', '\n']).to_owned()))
+        .filter(|line| !matches!(line, Ok(value) if value.trim().is_empty()))
         .collect()
 }
 
@@ -46,6 +45,11 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
     };
     let is_directory = |path: &Path| path.is_dir() && !(absolute && is_link(path));
     for raw in raw_paths {
+        let literal = PathBuf::from(raw);
+        if exists(&literal) {
+            output.push(literal);
+            continue;
+        }
         if has_magic(raw) {
             let recursive_glob = recursive
                 || Path::new(raw)
@@ -66,12 +70,15 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
             let base = without_trailing_globstars(&pattern);
             if base.len() < pattern.len() {
                 // The glob crate yields only descendant directories for a terminal `**`.
-                // Match explicit starting directories, then use `**/*` for descendants.
-                if !base.is_empty() {
+                // In absolute mode a starting directory symlink is not treated as a directory,
+                // so match the base prefix too; then use `**/*` for descendants.
+                if absolute && !base.is_empty() {
                     if let Ok(matches) = glob_with(base, options) {
-                        output.extend(matches.filter_map(Result::ok).filter(|path| {
-                            exists(path) && (!recursive_glob || !is_directory(path))
-                        }));
+                        output.extend(
+                            matches
+                                .filter_map(Result::ok)
+                                .filter(|path| exists(path) && !is_directory(path)),
+                        );
                     }
                 }
                 let end = pattern.trim_end_matches(std::path::is_separator).len();
@@ -83,11 +90,6 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
                         .filter_map(Result::ok)
                         .filter(|path| exists(path) && (!recursive_glob || !is_directory(path))),
                 );
-            }
-        } else {
-            let path = PathBuf::from(raw);
-            if exists(&path) {
-                output.push(path);
             }
         }
     }
@@ -150,8 +152,8 @@ pub(crate) fn expand(items: Vec<PathItem>, depth: i32, absolute: bool) -> Vec<Pa
     }
     let mut output = Vec::new();
     for item in items {
-        if item.full().is_dir() && !(absolute && is_link(item.full())) {
-            expand_directory(item.full(), 1, depth, &mut output, absolute);
+        if item.is_dir() && !(absolute && is_link(item.full())) {
+            expand_directory(item.full(), 1, depth, &mut output);
         } else {
             output.push(item);
         }
@@ -159,13 +161,7 @@ pub(crate) fn expand(items: Vec<PathItem>, depth: i32, absolute: bool) -> Vec<Pa
     output
 }
 
-fn expand_directory(
-    directory: &Path,
-    level: i32,
-    depth: i32,
-    output: &mut Vec<PathItem>,
-    absolute: bool,
-) {
+fn expand_directory(directory: &Path, level: i32, depth: i32, output: &mut Vec<PathItem>) {
     if level > depth {
         return;
     }
@@ -176,30 +172,53 @@ fn expand_directory(
     let mut files = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir()
-            && !(if absolute {
-                is_link(&path)
-            } else {
-                path.is_symlink()
-            })
-        {
+        let file_type = entry.file_type().ok();
+        let is_symlink = file_type
+            .as_ref()
+            .map_or_else(|| path.is_symlink(), |ft| ft.is_symlink());
+        let is_dir_entry = file_type
+            .as_ref()
+            .map_or_else(|| path.is_dir(), |ft| ft.is_dir());
+        let is_redirect_link = if cfg!(windows) && is_dir_entry && !is_symlink {
+            // On Windows, NTFS directory junctions report is_dir() == true and
+            // is_symlink() == false from ReadDir; check reparse points directly.
+            is_link(&path)
+        } else {
+            is_symlink
+        };
+        if is_dir_entry && !is_redirect_link {
             directories.push(path);
         } else {
-            files.push(path);
+            let item_is_dir = if is_redirect_link {
+                path.is_dir()
+            } else {
+                is_dir_entry
+            };
+            files.push((path, item_is_dir));
         }
     }
-    output.extend(directories.iter().cloned().map(PathItem::new));
-    output.extend(files.into_iter().map(PathItem::new));
+    output.extend(
+        directories
+            .iter()
+            .cloned()
+            .map(|path| PathItem::with_directory_hint(path, true)),
+    );
+    output.extend(
+        files
+            .into_iter()
+            .map(|(path, is_dir)| PathItem::with_directory_hint(path, is_dir)),
+    );
     for child in directories {
-        expand_directory(&child, level + 1, depth, output, absolute);
+        expand_directory(&child, level + 1, depth, output);
     }
 }
 
 pub fn dedupe_items(items: Vec<PathItem>) -> Vec<PathItem> {
+    let current_dir = std::env::current_dir().unwrap_or_default();
     let mut seen = HashSet::new();
     items
         .into_iter()
-        .filter(|item| seen.insert(path_key(item.full())))
+        .filter(|item| seen.insert(path_key_with_cwd(item.full(), &current_dir)))
         .collect()
 }
 
@@ -209,7 +228,76 @@ pub fn dedupe_items(items: Vec<PathItem>) -> Vec<PathItem> {
 /// with one argument-safe, NUL-delimited Git invocation. Any repository discovery or check
 /// failure leaves that repository's candidates unchanged.
 pub fn filter_gitignored(items: Vec<PathItem>) -> Vec<PathItem> {
-    filter_gitignored_with_discovery(items, git_working_tree)
+    filter_gitignored_with_ancestor_discovery(items, git_working_tree)
+}
+
+fn filter_gitignored_with_ancestor_discovery(
+    items: Vec<PathItem>,
+    discover: impl FnMut(&Path) -> Option<PathBuf>,
+) -> Vec<PathItem> {
+    let mut cache = GitRootCache::new(discover);
+    filter_gitignored_with_discovery(items, |probe| cache.find(probe))
+}
+
+struct GitRootCache<F> {
+    discover: F,
+    force_discover: bool,
+    cache: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl<F: FnMut(&Path) -> Option<PathBuf>> GitRootCache<F> {
+    fn new(discover: F) -> Self {
+        let force_discover = std::env::var_os("GIT_DIR").is_some_and(|value| !value.is_empty())
+            || std::env::var_os("GIT_WORK_TREE").is_some_and(|value| !value.is_empty());
+        Self::with_force_discover(discover, force_discover)
+    }
+
+    fn with_force_discover(discover: F, force_discover: bool) -> Self {
+        Self {
+            discover,
+            force_discover,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn find(&mut self, probe: &Path) -> Option<PathBuf> {
+        if let Some(cached) = self.cache.get(probe) {
+            return cached.clone();
+        }
+        if self.force_discover
+            || probe
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            let root = (self.discover)(probe);
+            self.cache.insert(probe.to_owned(), root.clone());
+            return root;
+        }
+        let mut visited = Vec::new();
+        let mut discovered = None;
+        for dir in probe.ancestors() {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            if let Some(cached) = self.cache.get(dir) {
+                discovered = cached.clone();
+                break;
+            }
+            visited.push(dir.to_owned());
+            if dir.file_name().is_some_and(|name| name == ".git") {
+                discovered = None;
+                break;
+            }
+            if fs::symlink_metadata(dir.join(".git")).is_ok() {
+                discovered = (self.discover)(dir);
+                break;
+            }
+        }
+        for dir in visited {
+            self.cache.insert(dir, discovered.clone());
+        }
+        discovered
+    }
 }
 
 fn filter_gitignored_with_discovery(
@@ -285,8 +373,19 @@ fn git_relative_directory(probe: &Path, root: &Path) -> Option<PathBuf> {
         .map(Path::to_owned)
 }
 
+fn git_command() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 fn git_working_tree(probe: &Path) -> Option<PathBuf> {
-    let output = std::process::Command::new("git")
+    let output = git_command()
         .arg("-C")
         .arg(probe)
         .args(["rev-parse", "--show-toplevel"])
@@ -319,7 +418,7 @@ fn check_gitignored(root: &Path, candidates: &[(usize, PathBuf)]) -> Option<Vec<
     }
 
     let run = |input: Vec<u8>, literal_pathspecs: bool| {
-        let mut command = std::process::Command::new("git");
+        let mut command = git_command();
         if literal_pathspecs {
             command.arg("--literal-pathspecs");
         }
@@ -394,9 +493,14 @@ fn git_path_key(path: &str) -> String {
 }
 
 pub fn filter_overlapping_directories(items: Vec<PathItem>) -> Vec<PathItem> {
+    if !items.iter().any(PathItem::is_dir) {
+        return items;
+    }
+    let current_dir = std::env::current_dir().unwrap_or_default();
+    let mut canonical_parents: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     let identities: Vec<_> = items
         .iter()
-        .map(|item| candidate_path_keys(item.full()))
+        .map(|item| candidate_path_keys(item.full(), &current_dir, &mut canonical_parents))
         .collect();
     let lexical_directories: HashSet<_> = identities
         .iter()
@@ -417,14 +521,14 @@ pub fn filter_overlapping_directories(items: Vec<PathItem>) -> Vec<PathItem> {
             Path::new(lexical)
                 .ancestors()
                 .skip(1)
-                .map(path_key)
+                .map(|ancestor| path_key_with_cwd(ancestor, &current_dir))
                 .filter(|ancestor| lexical_directories.contains(ancestor)),
         );
         resolved_overlaps.extend(
             Path::new(resolved)
                 .ancestors()
                 .skip(1)
-                .map(path_key)
+                .map(|ancestor| path_key_with_cwd(ancestor, &current_dir))
                 .filter(|ancestor| resolved_directories.contains(ancestor)),
         );
     }
@@ -439,24 +543,44 @@ pub fn filter_overlapping_directories(items: Vec<PathItem>) -> Vec<PathItem> {
         .collect()
 }
 
-fn candidate_path_keys(path: &Path) -> (String, String) {
-    let lexical = PathBuf::from(path_key(path));
-    let resolved_entry = match lexical.file_name() {
-        Some(name) => lexical
-            .parent()
-            .and_then(|parent| fs::canonicalize(parent).ok())
-            .unwrap_or_else(|| lexical.parent().unwrap_or_else(|| Path::new("")).to_owned())
-            .join(name),
-        None => lexical.clone(),
+fn candidate_path_keys(
+    path: &Path,
+    current_dir: &Path,
+    canonical_parents: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> (String, String) {
+    let lexical_key = path_key_with_cwd(path, current_dir);
+    let lexical = Path::new(&lexical_key);
+    let resolved_key = match (lexical.parent(), lexical.file_name()) {
+        (Some(parent), Some(name)) => {
+            let canonical = canonical_parents
+                .entry(parent.to_owned())
+                .or_insert_with(|| fs::canonicalize(parent).ok());
+            match canonical {
+                Some(resolved_parent) => {
+                    path_key_with_cwd(&resolved_parent.join(name), current_dir)
+                }
+                None => lexical_key.clone(),
+            }
+        }
+        _ => lexical_key.clone(),
     };
-    (path_key(&lexical), path_key(&resolved_entry))
+    (lexical_key, resolved_key)
 }
 
 pub fn path_key(path: &Path) -> String {
+    if path.is_absolute() {
+        path_key_with_cwd(path, Path::new(""))
+    } else {
+        let current_dir = std::env::current_dir().unwrap_or_default();
+        path_key_with_cwd(path, &current_dir)
+    }
+}
+
+fn path_key_with_cwd(path: &Path, current_dir: &Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {
-        std::env::current_dir().unwrap_or_default().join(path)
+        current_dir.join(path)
     };
     let mut normalized = PathBuf::new();
     for component in absolute.components() {
@@ -485,21 +609,41 @@ pub(crate) fn filter(
     exclude: &ExcludeOptions,
     absolute: bool,
 ) -> Vec<PathItem> {
+    if !exclude.files
+        && !exclude.dirs
+        && !exclude.symlinks
+        && !exclude.readonly
+        && !exclude.hidden
+        && !exclude.system
+    {
+        return items;
+    }
     items
         .into_iter()
         .filter(|item| {
             let path = item.full();
-            !(exclude.files && path.is_file()
-                || exclude.dirs && path.is_dir()
-                || exclude.symlinks
-                    && (if absolute {
-                        is_link(path)
-                    } else {
-                        path.is_symlink()
-                    })
-                || exclude.readonly && is_readonly(path)
-                || exclude.hidden && is_hidden(path, absolute)
-                || exclude.system && is_system(path))
+            let link_meta = fs::symlink_metadata(entry_path(path)).ok();
+            let is_link_entry = link_meta
+                .as_ref()
+                .is_some_and(crate::native_move::is_redirect);
+            if exclude.symlinks && is_link_entry {
+                return false;
+            }
+            let target_meta = if is_link_entry && (exclude.files || exclude.dirs) {
+                fs::metadata(path).ok()
+            } else {
+                None
+            };
+            let entry_meta = if is_link_entry {
+                target_meta.as_ref()
+            } else {
+                link_meta.as_ref()
+            };
+            !(exclude.files && entry_meta.is_some_and(fs::Metadata::is_file)
+                || exclude.dirs && entry_meta.is_some_and(fs::Metadata::is_dir)
+                || exclude.readonly && is_readonly(path, link_meta.as_ref())
+                || exclude.hidden && is_hidden(path, link_meta.as_ref(), absolute)
+                || exclude.system && is_system(link_meta.as_ref()))
         })
         .collect()
 }
@@ -522,78 +666,65 @@ fn is_link(path: &Path) -> bool {
 }
 
 pub fn sort_items(mut items: Vec<PathItem>, sort_by: &str, reverse: bool) -> Vec<PathItem> {
+    if items.len() <= 1 {
+        return items;
+    }
     if sort_by == "default" || !SORT_BY_CHOICES.contains(&sort_by) {
         if reverse {
             items.reverse();
         }
         return items;
     }
-    items.sort_by(|left, right| compare(left, right, sort_by));
+    match sort_by {
+        "name" => items.sort_by_cached_key(|item| item.name().to_lowercase()),
+        "path" => {
+            let current_dir = std::env::current_dir().unwrap_or_default();
+            items.sort_by_cached_key(|item| path_key_with_cwd(item.full(), &current_dir));
+        }
+        "mtime" => items.sort_by_cached_key(|item| metadata_time(item.full(), true)),
+        "ctime" => items.sort_by_cached_key(|item| metadata_time(item.full(), false)),
+        "size" => items.sort_by_cached_key(|item| metadata_size(item.full())),
+        _ => {}
+    }
     if reverse {
         items.reverse();
     }
     items
 }
 
-fn compare(left: &PathItem, right: &PathItem, sort_by: &str) -> Ordering {
-    match sort_by {
-        "name" => string_key(&left.name()).cmp(&string_key(&right.name())),
-        "path" => path_key(left.full()).cmp(&path_key(right.full())),
-        "mtime" => metadata_time(left.full(), true).total_cmp(&metadata_time(right.full(), true)),
-        "ctime" => metadata_time(left.full(), false).total_cmp(&metadata_time(right.full(), false)),
-        "size" => metadata_size(left.full()).cmp(&metadata_size(right.full())),
-        _ => Ordering::Equal,
+fn system_time_key(time: std::time::SystemTime) -> (i64, u32) {
+    use std::time::UNIX_EPOCH;
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+            duration.subsec_nanos(),
+        ),
+        Err(error) => {
+            let duration = error.duration();
+            let secs = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
+            let nanos = duration.subsec_nanos();
+            if nanos == 0 {
+                (-secs, 0)
+            } else {
+                (
+                    secs.saturating_neg().saturating_sub(1),
+                    1_000_000_000 - nanos,
+                )
+            }
+        }
     }
 }
 
-fn string_key(value: &str) -> String {
-    if cfg!(windows) {
-        value.to_lowercase()
-    } else {
-        value.into()
-    }
-}
-
-fn metadata_time(path: &Path, modified: bool) -> f64 {
+fn metadata_time(path: &Path, modified: bool) -> (i64, u32) {
     let Ok(metadata) = fs::metadata(path) else {
-        return 0.0;
+        return (0, 0);
     };
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let (seconds, nanoseconds) = if modified {
-            (metadata.mtime(), metadata.mtime_nsec())
-        } else {
-            (metadata.ctime(), metadata.ctime_nsec())
-        };
-        seconds as f64 + nanoseconds as f64 / 1_000_000_000.0
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const WINDOWS_TO_UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
-        let ticks = if modified {
-            metadata.last_write_time()
-        } else {
-            metadata.creation_time()
-        };
-        (i128::from(ticks) - WINDOWS_TO_UNIX_EPOCH_TICKS) as f64 / 10_000_000.0
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        use std::time::UNIX_EPOCH;
-        let time = if modified {
-            metadata.modified()
-        } else {
-            metadata.created()
-        };
-        time.ok()
-            .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-            .map_or(0.0, |duration| duration.as_secs_f64())
-    }
+    let time = if modified {
+        metadata.modified()
+    } else {
+        metadata.created().or_else(|_| metadata.modified())
+    };
+    time.map(system_time_key).unwrap_or((0, 0))
 }
 
 fn metadata_size(path: &Path) -> u64 {
@@ -638,20 +769,12 @@ pub fn display_base(paths: &[String]) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn attributes(path: &Path) -> u32 {
-    use std::os::windows::fs::MetadataExt;
-    fs::metadata(path)
-        .map(|metadata| metadata.file_attributes())
-        .unwrap_or(0)
-}
-
-#[cfg(windows)]
-fn is_readonly(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly())
+fn is_readonly(_path: &Path, link_meta: Option<&fs::Metadata>) -> bool {
+    link_meta.is_some_and(|metadata| metadata.permissions().readonly())
 }
 
 #[cfg(unix)]
-fn is_readonly(path: &Path) -> bool {
+fn is_readonly(path: &Path, _link_meta: Option<&fs::Metadata>) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -662,18 +785,20 @@ fn is_readonly(path: &Path) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn is_readonly(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly())
+fn is_readonly(_path: &Path, link_meta: Option<&fs::Metadata>) -> bool {
+    link_meta.is_some_and(|metadata| metadata.permissions().readonly())
 }
 
-fn is_hidden(path: &Path, absolute: bool) -> bool {
+fn is_hidden(path: &Path, link_meta: Option<&fs::Metadata>, absolute: bool) -> bool {
     #[cfg(windows)]
     {
-        let _ = absolute;
-        attributes(path) & 0x2 != 0
+        use std::os::windows::fs::MetadataExt;
+        let _ = (path, absolute);
+        link_meta.is_some_and(|metadata| metadata.file_attributes() & 0x2 != 0)
     }
     #[cfg(not(windows))]
     {
+        let _ = link_meta;
         let resolved = if absolute
             && entry_path(path)
                 .to_str()
@@ -691,11 +816,17 @@ fn is_hidden(path: &Path, absolute: bool) -> bool {
     }
 }
 
-fn is_system(path: &Path) -> bool {
+fn is_system(link_meta: Option<&fs::Metadata>) -> bool {
     #[cfg(windows)]
-    return attributes(path) & 0x4 != 0;
+    {
+        use std::os::windows::fs::MetadataExt;
+        link_meta.is_some_and(|metadata| metadata.file_attributes() & 0x4 != 0)
+    }
     #[cfg(not(windows))]
-    return false;
+    {
+        let _ = link_meta;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1218,5 +1349,270 @@ mod tests {
 
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].full(), lowercase_child);
+    }
+
+    #[test]
+    fn collect_paths_prefers_literal_paths_containing_glob_metacharacters() {
+        let dir = tempfile::tempdir().unwrap();
+        let bracketed = dir.path().join("[2026] photo.jpg");
+        let photo_bracket = dir.path().join("photo[1].jpg");
+        let photo_plain = dir.path().join("photo1.jpg");
+        let photo_two = dir.path().join("photo2.jpg");
+        let bracket_dir = dir.path().join("[album]");
+        fs::write(&bracketed, "a").unwrap();
+        fs::write(&photo_bracket, "b").unwrap();
+        fs::write(&photo_plain, "c").unwrap();
+        fs::write(&photo_two, "d").unwrap();
+        fs::create_dir(&bracket_dir).unwrap();
+
+        for recursive in [false, true] {
+            assert_eq!(
+                collect_paths(&[bracketed.to_string_lossy().into_owned()], recursive),
+                vec![bracketed.clone()],
+                "recursive={recursive}"
+            );
+            assert_eq!(
+                collect_paths(&[photo_bracket.to_string_lossy().into_owned()], recursive),
+                vec![photo_bracket.clone()],
+                "recursive={recursive}"
+            );
+            assert_eq!(
+                collect_paths(&[bracket_dir.to_string_lossy().into_owned()], recursive),
+                vec![bracket_dir.clone()],
+                "recursive={recursive}"
+            );
+        }
+
+        let mut globbed = collect_paths(
+            &[dir
+                .path()
+                .join("photo[1-2].jpg")
+                .to_string_lossy()
+                .into_owned()],
+            false,
+        );
+        globbed.sort();
+        assert_eq!(globbed, vec![photo_plain, photo_two]);
+    }
+
+    #[test]
+    fn gitignore_ancestor_discovery_caches_repo_root_and_respects_nested_repos() {
+        let repo = git_repo();
+        let sub_a = repo.path().join("a/b");
+        let sub_c = repo.path().join("a/c");
+        let nested = repo.path().join("a/nested");
+        let nested_sub = nested.join("deep");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_c).unwrap();
+        fs::create_dir_all(&nested_sub).unwrap();
+        git(&nested, &["init", "-q"]);
+        fs::write(repo.path().join(".gitignore"), "*.log\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_sub = outside.path().join("x/y");
+        fs::create_dir_all(&outside_sub).unwrap();
+
+        let kept_nested = PathItem::new(nested_sub.join("keep.log"));
+        let kept_outside = PathItem::new(outside_sub.join("out.log"));
+        let kept_inside_git = PathItem::new(repo.path().join(".git/hooks/sample.log"));
+        let items = vec![
+            PathItem::new(sub_a.join("drop1.log")),
+            PathItem::new(sub_c.join("drop2.log")),
+            kept_nested.clone(),
+            kept_outside.clone(),
+            kept_inside_git.clone(),
+        ];
+
+        let mut discovered = HashMap::new();
+        let filtered = filter_gitignored_with_ancestor_discovery(items, |root| {
+            *discovered.entry(root.to_owned()).or_insert(0) += 1;
+            git_working_tree(root)
+        });
+
+        assert_eq!(filtered, vec![kept_nested, kept_outside, kept_inside_git]);
+        assert_eq!(discovered.len(), 2, "{discovered:?}");
+        assert_eq!(discovered.get(repo.path()), Some(&1), "{discovered:?}");
+        assert_eq!(discovered.get(&nested), Some(&1), "{discovered:?}");
+    }
+
+    #[test]
+    fn git_root_cache_honors_force_discover_when_git_dir_is_set() {
+        let outside = tempfile::tempdir().unwrap();
+        let sub = outside.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let mut calls = 0usize;
+        let mut cache = GitRootCache::with_force_discover(
+            |probe| {
+                calls += 1;
+                Some(probe.to_owned())
+            },
+            true,
+        );
+        assert_eq!(cache.find(&sub), Some(sub.clone()));
+        assert_eq!(cache.find(&sub), Some(sub));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn stream_paths_preserve_leading_and_trailing_spaces_while_skipping_blank_lines() {
+        let stream = &b"  leading.txt\ntrailing.txt  \r\n   \t \r\n\n both \r\n"[..];
+        assert_eq!(
+            read_stream_paths(stream).unwrap(),
+            vec!["  leading.txt", "trailing.txt  ", " both "]
+        );
+    }
+
+    #[test]
+    fn sort_items_name_is_case_insensitive_and_timestamps_preserve_nanoseconds() {
+        let items = vec![
+            PathItem::with_directory_hint("b.txt", false),
+            PathItem::with_directory_hint("A.txt", false),
+            PathItem::with_directory_hint("c.txt", false),
+        ];
+        let sorted = sort_items(items, "name", false);
+        let names: Vec<_> = sorted.iter().map(PathItem::name).collect();
+        assert_eq!(names, vec!["A.txt", "b.txt", "c.txt"]);
+
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        assert!(
+            system_time_key(base + std::time::Duration::from_nanos(100))
+                < system_time_key(base + std::time::Duration::from_nanos(200))
+        );
+        let pre_older = std::time::UNIX_EPOCH - std::time::Duration::from_millis(1200);
+        let pre_exact = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        let pre_newer = std::time::UNIX_EPOCH - std::time::Duration::from_millis(200);
+        let epoch = std::time::UNIX_EPOCH;
+        let post = std::time::UNIX_EPOCH + std::time::Duration::from_millis(100);
+        assert!(system_time_key(pre_older) < system_time_key(pre_exact));
+        assert!(system_time_key(pre_exact) < system_time_key(pre_newer));
+        assert!(system_time_key(pre_newer) < system_time_key(epoch));
+        assert!(system_time_key(epoch) < system_time_key(post));
+    }
+
+    #[test]
+    fn sort_items_mtime_distinguishes_sub_microsecond_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("older.txt");
+        let newer = dir.path().join("newer.txt");
+        fs::write(&older, "a").unwrap();
+        fs::write(&newer, "b").unwrap();
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let t1 = base + std::time::Duration::from_nanos(100);
+        let t2 = base + std::time::Duration::from_nanos(200);
+        fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(t1))
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(t2))
+            .unwrap();
+        if fs::metadata(&older).unwrap().modified().unwrap()
+            != fs::metadata(&newer).unwrap().modified().unwrap()
+        {
+            let sorted = sort_items(
+                vec![PathItem::new(&newer), PathItem::new(&older)],
+                "mtime",
+                false,
+            );
+            assert_eq!(sorted[0].full(), older);
+            assert_eq!(sorted[1].full(), newer);
+        }
+    }
+
+    #[test]
+    fn overlapping_directory_filter_early_returns_when_no_directories_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let items = vec![PathItem::new(&a), PathItem::new(&b)];
+        assert_eq!(filter_overlapping_directories(items.clone()), items);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_is_not_expanded_and_respects_symlink_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let target = dir.path().join("target");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("inside.txt"), "inside").unwrap();
+        let junction = root.join("linked-junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output();
+        if !status.is_ok_and(|output| output.status.success()) {
+            return;
+        }
+
+        let expanded = expand_subdirs(vec![PathItem::new(&root)], 2);
+        assert_eq!(
+            expanded.iter().map(PathItem::full).collect::<Vec<_>>(),
+            vec![junction.as_path()]
+        );
+
+        let excluded = apply_excludes(
+            expanded.clone(),
+            &ExcludeOptions {
+                symlinks: true,
+                hidden: false,
+                system: false,
+                ..ExcludeOptions::default()
+            },
+        );
+        assert!(excluded.is_empty());
+
+        let kept = apply_excludes(
+            expanded,
+            &ExcludeOptions {
+                symlinks: false,
+                hidden: false,
+                system: false,
+                ..ExcludeOptions::default()
+            },
+        );
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hidden_exclude_inspects_symlink_entry_not_target() {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn SetFileAttributesW(file_name: *const u16, file_attributes: u32) -> i32;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let hidden_target = dir.path().join("target.txt");
+        fs::write(&hidden_target, "secret").unwrap();
+        let wide: Vec<u16> = hidden_target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: wide is NUL-terminated and valid for the duration of the call.
+        assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), 0x2) }, 0);
+
+        let visible_link = dir.path().join("visible-link.txt");
+        if std::os::windows::fs::symlink_file(&hidden_target, &visible_link).is_err() {
+            return;
+        }
+
+        let exclude = ExcludeOptions {
+            symlinks: false,
+            hidden: true,
+            system: false,
+            ..ExcludeOptions::default()
+        };
+        let kept = apply_excludes(vec![PathItem::new(&visible_link)], &exclude);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].full(), visible_link);
     }
 }

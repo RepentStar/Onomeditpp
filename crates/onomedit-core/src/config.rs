@@ -245,11 +245,19 @@ pub fn load() -> Config {
     load_from(&config_path())
 }
 
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
 /// Read language for help and parse errors without creating or repairing files.
 pub fn read_language() -> String {
-    fs::read(config_path())
+    read_language_from(&config_path())
+}
+
+fn read_language_from(path: &Path) -> String {
+    fs::read(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(strip_utf8_bom(&bytes)).ok())
         .and_then(|value| {
             value
                 .get("language")
@@ -276,38 +284,61 @@ pub fn try_load_from(path: &Path) -> Result<Config, ConfigError> {
 }
 
 fn load_unlocked(path: &Path) -> Result<Config, ConfigError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    load_unlocked_with_detector(path, detect_default_editor)
+}
+
+fn load_unlocked_with_detector(
+    path: &Path,
+    detect_editor: impl FnOnce() -> String,
+) -> Result<Config, ConfigError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let mut config = Config::default();
-            ensure_default_editor(&mut config);
+            let detected = detect_editor();
+            if !detected.is_empty() {
+                config.editor = detected;
+            }
             save_unlocked(&config, path)?;
             config.loaded_bytes = Some(fs::read(path)?);
             return Ok(config);
         }
         Err(error) => return Err(error.into()),
     };
-    match serde_json::from_str::<Value>(&raw)
-        .map_err(ConfigError::from)
-        .and_then(from_value)
-    {
-        Ok(mut config) => {
+    let parsed = std::str::from_utf8(strip_utf8_bom(&bytes))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| from_value(value).ok());
+    match parsed {
+        Some(mut config) => {
+            let mut changed = false;
             if config.version < CONFIG_VERSION {
                 config.version = CONFIG_VERSION;
-                save_unlocked(&config, path)?;
+                changed = true;
             }
             if config.editor.trim().is_empty() {
-                ensure_default_editor(&mut config);
-                save_unlocked(&config, path)?;
+                let detected = detect_editor();
+                if !detected.is_empty() && detected != config.editor {
+                    config.editor = detected;
+                    changed = true;
+                }
             }
-            config.loaded_bytes = Some(fs::read(path)?);
+            if changed {
+                save_unlocked(&config, path)?;
+                config.loaded_bytes = Some(fs::read(path)?);
+            } else {
+                config.loaded_bytes = Some(bytes);
+            }
             Ok(config)
         }
-        Err(_) => {
+        None => {
             let backup = path.with_extension("json.bak");
             fs::rename(path, backup)?;
             let mut config = Config::default();
-            ensure_default_editor(&mut config);
+            let detected = detect_editor();
+            if !detected.is_empty() {
+                config.editor = detected;
+            }
             save_unlocked(&config, path)?;
             config.loaded_bytes = Some(fs::read(path)?);
             Ok(config)
@@ -410,7 +441,7 @@ fn save_unlocked(config: &Config, path: &Path) -> Result<(), ConfigError> {
 pub fn update_at(path: &Path, key: &str, raw: &str) -> Result<(Config, String), ConfigError> {
     let _lock = lock_config(path)?;
     let mut config = match fs::read(path) {
-        Ok(bytes) => from_value(serde_json::from_slice(&bytes)?)?,
+        Ok(bytes) => from_value(serde_json::from_slice(strip_utf8_bom(&bytes))?)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
         Err(error) => return Err(error.into()),
     };
@@ -515,7 +546,10 @@ fn validate_field(key: &str, value: &Value) -> Result<(), ConfigError> {
 
 pub fn ensure_default_editor(config: &mut Config) {
     if config.editor.trim().is_empty() {
-        config.editor = detect_default_editor();
+        let detected = detect_default_editor();
+        if !detected.is_empty() {
+            config.editor = detected;
+        }
     }
 }
 
@@ -556,10 +590,15 @@ pub fn detect_default_editor() -> String {
 
 fn command_exists(command: &str) -> bool {
     let locator = if cfg!(windows) { "where" } else { "which" };
-    Command::new(locator)
-        .arg(command)
-        .output()
-        .is_ok_and(|output| output.status.success())
+    let mut cmd = Command::new(locator);
+    cmd.arg(command);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output().is_ok_and(|output| output.status.success())
 }
 
 pub fn merge_exclude_tags(base: &ExcludeOptions, tags: &[String]) -> ExcludeOptions {
@@ -854,5 +893,55 @@ mod tests {
         draft.editor_timeout = 0.0;
         assert!(commit_candidate_at(draft, &path).is_err());
         assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn utf8_bom_config_loads_updates_reads_language_and_commits_without_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let content =
+            "\u{feff}{\"editor\":\"configured\",\"language\":\"en-US\",\"sort_by\":\"mtime\"}";
+        fs::write(&path, content.as_bytes()).unwrap();
+
+        assert_eq!(read_language_from(&path), "en-US");
+
+        let mut loaded = try_load_from(&path).unwrap();
+        assert!(!path.with_extension("json.bak").exists());
+        assert_eq!(loaded.editor, "configured");
+        assert_eq!(loaded.language, "en-US");
+        assert_eq!(loaded.sort_by, "mtime");
+        assert_eq!(fs::read(&path).unwrap(), content.as_bytes());
+
+        loaded.preview.diff = true;
+        let committed = commit_candidate_at(loaded, &path).unwrap();
+        assert!(committed.preview.diff);
+
+        // Write a BOM-prefixed file again and verify update_at handles it cleanly.
+        fs::write(&path, content.as_bytes()).unwrap();
+        let (updated, _) = update_at(&path, "sort_by", "size").unwrap();
+        assert_eq!(updated.sort_by, "size");
+        assert_eq!(updated.language, "en-US");
+        assert!(!path.with_extension("json.bak").exists());
+    }
+
+    #[test]
+    fn load_skips_redundant_save_when_editor_detection_returns_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = br#"{"version":1,"editor":"","sort_by":"mtime"}"#;
+        fs::write(&path, original).unwrap();
+
+        let loaded = load_unlocked_with_detector(&path, String::new).unwrap();
+        assert!(loaded.editor.is_empty());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            original,
+            "load should not rewrite config when default editor detection yields empty string"
+        );
+
+        let detected = load_unlocked_with_detector(&path, || "vim".into()).unwrap();
+        assert_eq!(detected.editor, "vim");
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["editor"], "vim");
     }
 }

@@ -315,13 +315,9 @@ impl RenamePipeline {
                 .map(|item| item.serialize(PathType::Full))
                 .collect()
         };
-        let enabled_rules: Vec<&rules::Rule> =
+        let enabled_rules: Vec<rules::CompiledRule> =
             if self.config.apply_rules && self.config.enable_auto_rules {
-                self.config
-                    .auto_rules
-                    .iter()
-                    .filter(|rule| rule.enabled)
-                    .collect()
+                rules::compile_rules(&self.config.auto_rules)
             } else {
                 Vec::new()
             };
@@ -414,6 +410,11 @@ impl RenamePipeline {
         items: &[PathItem],
         edited: &[PathBuf],
     ) -> Result<Vec<RenamePair>, PipelineError> {
+        let compiled_rules = if self.config.apply_rules && self.config.enable_auto_rules {
+            rules::compile_rules(&self.config.auto_rules)
+        } else {
+            Vec::new()
+        };
         items
             .iter()
             .zip(edited)
@@ -422,21 +423,17 @@ impl RenamePipeline {
                 let mut full = edited.clone();
                 let operation = (|| {
                     absolute_path::target(&full, false)?;
-                    if self.config.apply_rules && self.config.enable_auto_rules {
-                        for rule in &self.config.auto_rules {
-                            let current = PathItem::with_directory_hint(&full, item.is_dir());
-                            let value = rules::apply(&current.field(rule.scope), rule);
-                            if rule.scope != PathType::Full {
-                                absolute_path::check_name_segment(&value)?;
-                                if cfg!(windows) && value.contains(':') {
-                                    return Err(io::Error::other(
-                                        "路径包含 Windows 备用数据流分隔符",
-                                    ));
-                                }
+                    for rule in &compiled_rules {
+                        let current = PathItem::with_directory_hint(&full, item.is_dir());
+                        let value = rule.apply(&current.field(rule.scope()));
+                        if rule.scope() != PathType::Full {
+                            absolute_path::check_name_segment(&value)?;
+                            if cfg!(windows) && value.contains(':') {
+                                return Err(io::Error::other("路径包含 Windows 备用数据流分隔符"));
                             }
-                            full = current.with_field(rule.scope, &value);
-                            absolute_path::target(&full, false)?;
                         }
+                        full = current.with_field(rule.scope(), &value);
+                        absolute_path::target(&full, false)?;
                     }
                     let current = PathItem::with_directory_hint(&full, item.is_dir());
                     let mut name = current.name();
@@ -463,18 +460,21 @@ impl RenamePipeline {
     }
 
     pub fn plan(&self, items: &[PathItem], edited: &[PathBuf]) -> Vec<RenamePair> {
+        let compiled_rules = if self.config.apply_rules && self.config.enable_auto_rules {
+            rules::compile_rules(&self.config.auto_rules)
+        } else {
+            Vec::new()
+        };
         items
             .iter()
             .zip(edited)
             .map(|(item, edited)| {
                 let mut full = edited.clone();
                 let is_dir = item.is_dir();
-                if self.config.apply_rules && self.config.enable_auto_rules {
-                    for rule in self.config.auto_rules.iter().filter(|rule| rule.enabled) {
-                        let current = PathItem::with_directory_hint(&full, is_dir);
-                        let value = rules::apply(&current.field(rule.scope), rule);
-                        full = current.with_field(rule.scope, &value);
-                    }
+                for rule in &compiled_rules {
+                    let current = PathItem::with_directory_hint(&full, is_dir);
+                    let value = rule.apply(&current.field(rule.scope()));
+                    full = current.with_field(rule.scope(), &value);
                 }
                 if self.config.safety.sanitize {
                     if self.config.path_type == PathType::Full {
@@ -766,7 +766,7 @@ fn build_edited_rows(
     lines: &[String],
     path_type: PathType,
     absolute: bool,
-    enabled_rules: &[&rules::Rule],
+    enabled_rules: &[rules::CompiledRule],
 ) -> Result<Vec<EditedRow>, PipelineError> {
     if enabled_rules.is_empty() {
         let eval_mode = match path_type {
@@ -789,7 +789,7 @@ fn build_edited_rows(
             .collect());
     }
 
-    if enabled_rules.iter().all(|rule| rule.scope == path_type) {
+    if enabled_rules.iter().all(|rule| rule.scope() == path_type) {
         let eval_mode = match path_type {
             PathType::Full => RowEvalMode::Full,
             PathType::Name => RowEvalMode::Name,
@@ -802,7 +802,7 @@ fn build_edited_rows(
             .map(|(item, line)| {
                 let mut value = line.clone();
                 for rule in enabled_rules {
-                    value = rules::apply(&value, rule);
+                    value = rule.apply(&value);
                 }
                 EditedRow {
                     dir: item.directory().to_owned(),
@@ -826,8 +826,8 @@ fn build_edited_rows(
                     let mut full = PathBuf::from(line);
                     for rule in enabled_rules {
                         let current = PathItem::with_directory_hint(&full, item.is_dir());
-                        let value = rules::apply(&current.field(rule.scope), rule);
-                        if rule.scope != PathType::Full {
+                        let value = rule.apply(&current.field(rule.scope()));
+                        if rule.scope() != PathType::Full {
                             absolute_path::check_name_segment(&value).map_err(|error| {
                                 PipelineError::Absolute(absolute_path::row_error(
                                     index + 1,
@@ -845,7 +845,7 @@ fn build_edited_rows(
                                 )));
                             }
                         }
-                        full = current.with_field(rule.scope, &value);
+                        full = current.with_field(rule.scope(), &value);
                     }
                     let text = full.to_string_lossy().into_owned();
                     Ok(EditedRow {
@@ -881,22 +881,22 @@ fn build_edited_rows(
             let mut ext_touched = matches!(path_type, PathType::Ext | PathType::Name);
 
             for rule in enabled_rules {
-                match rule.scope {
+                match rule.scope() {
                     PathType::Full => {
                         let current_full = full_override
                             .take()
                             .unwrap_or_else(|| dir.join(format!("{stem}{ext}")));
-                        let updated = rules::apply(&current_full.to_string_lossy(), rule);
+                        let updated = rule.apply(&current_full.to_string_lossy());
                         full_override = Some(PathBuf::from(updated));
                     }
                     PathType::Name => {
                         if let Some(full) = &mut full_override {
                             let current = PathItem::with_directory_hint(&full, is_dir);
-                            let updated = rules::apply(&current.name(), rule);
+                            let updated = rule.apply(&current.name());
                             *full = current.with_field(PathType::Name, &updated);
                         } else {
                             let combined = format!("{stem}{ext}");
-                            let updated = rules::apply(&combined, rule);
+                            let updated = rule.apply(&combined);
                             if updated != combined {
                                 stem_touched = true;
                                 ext_touched = true;
@@ -907,10 +907,10 @@ fn build_edited_rows(
                     PathType::Stem => {
                         if let Some(full) = &mut full_override {
                             let current = PathItem::with_directory_hint(&full, is_dir);
-                            let updated = rules::apply(&current.stem(), rule);
+                            let updated = rule.apply(&current.stem());
                             *full = current.with_field(PathType::Stem, &updated);
                         } else {
-                            let updated = rules::apply(&stem, rule);
+                            let updated = rule.apply(&stem);
                             if updated != stem {
                                 stem_touched = true;
                                 stem = updated;
@@ -920,10 +920,10 @@ fn build_edited_rows(
                     PathType::Ext => {
                         if let Some(full) = &mut full_override {
                             let current = PathItem::with_directory_hint(&full, is_dir);
-                            let updated = rules::apply(&current.ext(), rule);
+                            let updated = rule.apply(&current.ext());
                             *full = current.with_field(PathType::Ext, &updated);
                         } else if !is_dir {
-                            let updated = rules::apply(&ext, rule);
+                            let updated = rule.apply(&ext);
                             if updated != ext {
                                 ext_touched = true;
                                 ext = updated;
