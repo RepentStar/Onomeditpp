@@ -17,6 +17,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify tag matches workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVersion = "${{ github.ref_name }}" -replace '^vR?', ''
+          $inSection = $false
+          $workspaceVersion = $null
+          foreach ($line in Get-Content -LiteralPath Cargo.toml) {
+            if ($line -match '^\s*\[(.+)\]\s*$') {
+              $inSection = ($Matches[1].Trim() -eq 'workspace.package')
+              continue
+            }
+            if ($inSection -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $workspaceVersion = $Matches[1]
+              break
+            }
+          }
+          if (-not $workspaceVersion) {
+            throw "Could not find [workspace.package].version in Cargo.toml"
+          }
+          if ($tagVersion -ne $workspaceVersion) {
+            throw "Tag version '$tagVersion' does not match [workspace.package].version '$workspaceVersion'"
+          }
+          Write-Host "Verified tag v$tagVersion matches Cargo.toml version $workspaceVersion"
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 

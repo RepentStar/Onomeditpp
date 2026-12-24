@@ -742,13 +742,12 @@ fn class_mentions_any(class: &str, targets: &[char]) -> bool {
             continue;
         }
         if ch == '-' {
-            if let (Some(start), Some(&end)) = (previous, chars.peek()) {
-                if targets
+            if let (Some(start), Some(&end)) = (previous, chars.peek())
+                && targets
                     .iter()
                     .any(|target| start <= *target && *target <= end)
-                {
-                    return true;
-                }
+            {
+                return true;
             }
             previous = None;
             continue;

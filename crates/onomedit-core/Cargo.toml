@@ -18,13 +18,12 @@ tempfile.workspace = true
 thiserror.workspace = true
 unicode-case-mapping.workspace = true
 uuid.workspace = true
-walkdir.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
-serde_json.workspace = true
+walkdir.workspace = true

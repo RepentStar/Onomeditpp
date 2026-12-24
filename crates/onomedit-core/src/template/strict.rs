@@ -415,10 +415,10 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 let v = self.value(d + 1)?;
-                if let Some(ref n) = named {
-                    if args.iter().any(|(old, _)| old.as_ref() == Some(n)) {
-                        return Err(self.point_error(self.i, "duplicate named argument"));
-                    }
+                if let Some(ref n) = named
+                    && args.iter().any(|(old, _)| old.as_ref() == Some(n))
+                {
+                    return Err(self.point_error(self.i, "duplicate named argument"));
                 }
                 args.push((named, v));
                 self.ws();
@@ -564,10 +564,10 @@ fn validate(e: &Expr, row: usize) -> Result<Ty, TemplateError> {
             if let Some(Expr::Int(v)) = bound.get("width") {
                 bounded_usize(v, 0, MAX_WIDTH, row, "width")?;
             }
-            if f == "random_digits" {
-                if let Some(Expr::Int(v)) = bound.get("length") {
-                    bounded_usize(v, 1, 64, row, "random length")?;
-                }
+            if f == "random_digits"
+                && let Some(Expr::Int(v)) = bound.get("length")
+            {
+                bounded_usize(v, 1, 64, row, "random length")?;
             }
             if f == "seq" && matches!(bound.get("step"), Some(Expr::Int(v)) if v.is_zero()) {
                 return Err(TemplateError::new(
@@ -578,21 +578,21 @@ fn validate(e: &Expr, row: usize) -> Result<Ty, TemplateError> {
                 ));
             }
             if f == "pad" {
-                if let Some(Expr::Str(s)) = bound.get("fill") {
-                    if s.chars().count() != 1 {
-                        return Err(err());
-                    }
+                if let Some(Expr::Str(s)) = bound.get("fill")
+                    && s.chars().count() != 1
+                {
+                    return Err(err());
                 }
-                if let Some(Expr::Str(s)) = bound.get("align") {
-                    if !["left", "right", "center"].contains(&s.as_str()) {
-                        return Err(err());
-                    }
+                if let Some(Expr::Str(s)) = bound.get("align")
+                    && !["left", "right", "center"].contains(&s.as_str())
+                {
+                    return Err(err());
                 }
             }
-            if f == "date" {
-                if let Some(Expr::Str(fmt)) = bound.get("format") {
-                    validate_date(fmt).map_err(|m| TemplateError::new(row, 1, 1, m))?
-                }
+            if f == "date"
+                && let Some(Expr::Str(fmt)) = bound.get("format")
+            {
+                validate_date(fmt).map_err(|m| TemplateError::new(row, 1, 1, m))?
             }
             Ok(ret)
         }
@@ -1015,10 +1015,10 @@ fn validate_values(
     row: usize,
 ) -> Result<(), TemplateError> {
     let value = |index: usize| values.get(index).and_then(Option::as_ref);
-    if function == "seq" || function == "pad" {
-        if let Some(Val::I(width)) = value(if function == "seq" { 2 } else { 1 }) {
-            bounded_usize(width, 0, MAX_WIDTH, row, "width")?;
-        }
+    if (function == "seq" || function == "pad")
+        && let Some(Val::I(width)) = value(if function == "seq" { 2 } else { 1 })
+    {
+        bounded_usize(width, 0, MAX_WIDTH, row, "width")?;
     }
     if function == "seq" && matches!(value(3), Some(Val::I(step)) if step.is_zero()) {
         return Err(TemplateError::new(
@@ -1028,32 +1028,32 @@ fn validate_values(
             "sequence step cannot be zero",
         ));
     }
-    if function == "random_digits" {
-        if let Some(Val::I(length)) = value(0) {
-            bounded_usize(length, 1, 64, row, "random length")?;
-        }
+    if function == "random_digits"
+        && let Some(Val::I(length)) = value(0)
+    {
+        bounded_usize(length, 1, 64, row, "random length")?;
     }
     if function == "pad" {
-        if let Some(Val::S(fill)) = value(2) {
-            if fill.chars().count() != 1 {
-                return Err(TemplateError::new(
-                    row,
-                    1,
-                    1,
-                    "pad fill must be one character",
-                ));
-            }
+        if let Some(Val::S(fill)) = value(2)
+            && fill.chars().count() != 1
+        {
+            return Err(TemplateError::new(
+                row,
+                1,
+                1,
+                "pad fill must be one character",
+            ));
         }
-        if let Some(Val::S(align)) = value(3) {
-            if !["left", "right", "center"].contains(&align.as_str()) {
-                return Err(TemplateError::new(row, 1, 1, "invalid pad alignment"));
-            }
+        if let Some(Val::S(align)) = value(3)
+            && !["left", "right", "center"].contains(&align.as_str())
+        {
+            return Err(TemplateError::new(row, 1, 1, "invalid pad alignment"));
         }
     }
-    if function == "date" {
-        if let Some(Val::S(format)) = value(1) {
-            validate_date(format).map_err(|message| TemplateError::new(row, 1, 1, message))?;
-        }
+    if function == "date"
+        && let Some(Val::S(format)) = value(1)
+    {
+        validate_date(format).map_err(|message| TemplateError::new(row, 1, 1, message))?;
     }
     Ok(())
 }

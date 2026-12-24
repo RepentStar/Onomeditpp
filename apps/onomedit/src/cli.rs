@@ -583,13 +583,14 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                         "{RENAME_USAGE}\nonomedit rename: error: argument --depth: expected one argument"
                     ));
                 }
-                if let Some(value) = value {
-                    if !value.starts_with("--") && value.parse::<i32>().is_err() {
-                        return Some(format!(
-                            "{RENAME_USAGE}\nonomedit rename: error: argument --depth: invalid int value: {}",
-                            python_quote(value)
-                        ));
-                    }
+                if let Some(value) = value
+                    && !value.starts_with("--")
+                    && value.parse::<i32>().is_err()
+                {
+                    return Some(format!(
+                        "{RENAME_USAGE}\nonomedit rename: error: argument --depth: invalid int value: {}",
+                        python_quote(value)
+                    ));
                 }
                 index += consumed;
             }
@@ -599,13 +600,14 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                         "{RENAME_USAGE}\nonomedit rename: error: argument --timeout: expected one argument"
                     ));
                 }
-                if let Some(value) = value {
-                    if !value.starts_with("--") && value.parse::<f64>().is_err() {
-                        return Some(format!(
-                            "{RENAME_USAGE}\nonomedit rename: error: argument --timeout: invalid float value: {}",
-                            python_quote(value)
-                        ));
-                    }
+                if let Some(value) = value
+                    && !value.starts_with("--")
+                    && value.parse::<f64>().is_err()
+                {
+                    return Some(format!(
+                        "{RENAME_USAGE}\nonomedit rename: error: argument --timeout: invalid float value: {}",
+                        python_quote(value)
+                    ));
                 }
                 index += consumed;
             }
@@ -1257,10 +1259,10 @@ fn compatible_config_set_error_for_language(
             format!("配置项 {key} 需要有效 JSON: {}", python_quote(raw))
         };
     }
-    if key == "auto_rules" {
-        if let Some(message) = localized_rule_validation_error(raw, english) {
-            return message;
-        }
+    if key == "auto_rules"
+        && let Some(message) = localized_rule_validation_error(raw, english)
+    {
+        return message;
     }
     if key == "language"
         && matches!(error, config::ConfigError::InvalidValue(message) if message.starts_with("unsupported language "))

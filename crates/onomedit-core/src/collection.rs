@@ -72,14 +72,15 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
                 // The glob crate yields only descendant directories for a terminal `**`.
                 // In absolute mode a starting directory symlink is not treated as a directory,
                 // so match the base prefix too; then use `**/*` for descendants.
-                if absolute && !base.is_empty() {
-                    if let Ok(matches) = glob_with(base, options) {
-                        output.extend(
-                            matches
-                                .filter_map(Result::ok)
-                                .filter(|path| exists(path) && !is_directory(path)),
-                        );
-                    }
+                if absolute
+                    && !base.is_empty()
+                    && let Ok(matches) = glob_with(base, options)
+                {
+                    output.extend(
+                        matches
+                            .filter_map(Result::ok)
+                            .filter(|path| exists(path) && !is_directory(path)),
+                    );
                 }
                 let end = pattern.trim_end_matches(std::path::is_separator).len();
                 pattern.insert_str(end, "/*");

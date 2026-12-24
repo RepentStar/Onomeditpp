@@ -329,12 +329,12 @@ impl RenameLogger {
     }
 
     pub(crate) fn lock_operation(&self) -> io::Result<LockedFile> {
-        if let Ok(metadata) = fs::symlink_metadata(&self.log_dir) {
-            if !metadata.is_dir() || crate::native_move::is_redirect(&metadata) {
-                return Err(io::Error::other(
-                    "Log directory must be an ordinary directory",
-                ));
-            }
+        if let Ok(metadata) = fs::symlink_metadata(&self.log_dir)
+            && (!metadata.is_dir() || crate::native_move::is_redirect(&metadata))
+        {
+            return Err(io::Error::other(
+                "Log directory must be an ordinary directory",
+            ));
         }
         fs::create_dir_all(&self.log_dir)?;
         let lock = open_log(&self.log_dir.join("operation.lock"), false)?;

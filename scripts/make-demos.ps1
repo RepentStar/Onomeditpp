@@ -1,4 +1,4 @@
-# 用 vhs 录制 README 演示 GIF。
+﻿# 用 vhs 录制 README 演示 GIF。
 # 每个演示都在独立的临时沙箱中运行：隔离 APPDATA（配置与日志）、准备演示文件，
 # 调用 vhs 录制到 demos/ 目录，结束后清理沙箱。
 [CmdletBinding()]
@@ -44,6 +44,9 @@ if (-not $exe) {
         Push-Location $repoRoot
         try {
             cargo build --locked --release --bin onomedit
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build 失败，退出码: $LASTEXITCODE"
+            }
         }
         finally {
             Pop-Location
@@ -156,6 +159,7 @@ foreach ($name in $names) {
     $work = Join-Path $sandbox "work"
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     $previousAppData = $env:APPDATA
+    $previousDemoDir = $env:ONOMEDIT_DEMO_DIR
     $previousPath = $env:PATH
     $previousNottyFast = $env:NVIM_NOTTYFAST
     $previousColorTerm = $env:COLORTERM
@@ -182,11 +186,17 @@ foreach ($name in $names) {
         $env:NVIM_APPNAME = "onomedit-demo"
 
         & $exe config set-editor nvim | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "配置演示编辑器失败，退出码: $LASTEXITCODE"
+        }
         & $spec.Setup $work
 
         Push-Location $repoRoot
         try {
             vhs $tape
+            if ($LASTEXITCODE -ne 0) {
+                throw "vhs 录制 $name 失败，退出码: $LASTEXITCODE"
+            }
         }
         finally {
             Pop-Location
@@ -199,7 +209,12 @@ foreach ($name in $names) {
         $env:COLORTERM = $previousColorTerm
         $env:XDG_CONFIG_HOME = $previousXdgConfig
         $env:NVIM_APPNAME = $previousNvimApp
-        Remove-Item Env:ONOMEDIT_DEMO_DIR -ErrorAction SilentlyContinue
+        if ($null -eq $previousDemoDir) {
+            Remove-Item Env:ONOMEDIT_DEMO_DIR -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:ONOMEDIT_DEMO_DIR = $previousDemoDir
+        }
         Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
     }
 

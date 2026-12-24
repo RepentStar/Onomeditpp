@@ -168,17 +168,17 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if !self.exited {
-            if let Some(mut child) = self.child.take() {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                let _ = thread::Builder::new()
-                    .name("onomedit-reaper".into())
-                    .spawn(move || {
-                        let _ = child.wait();
-                    });
+        if !self.exited
+            && let Some(mut child) = self.child.take()
+        {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
             }
+            let _ = thread::Builder::new()
+                .name("onomedit-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
         }
     }
 }
@@ -298,10 +298,10 @@ fn poll_save(
 ) -> Result<(), EditorError> {
     loop {
         let observed = observe_before_deadline(deadline, Instant::now, || {
-            if let Some(status) = process.try_wait()? {
-                if !status.success() {
-                    return Err(EditorError::Exit(status));
-                }
+            if let Some(status) = process.try_wait()?
+                && !status.success()
+            {
+                return Err(EditorError::Exit(status));
             }
             match signature(path) {
                 Ok(current) => Ok(current != original),

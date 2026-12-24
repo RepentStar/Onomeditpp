@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:rfd"]
+gui = ["dep:eframe", "dep:rfd", "dep:windows-sys"]
 
 [dependencies]
 clap.workspace = true
@@ -25,7 +25,7 @@ embed-resource = "3"
 serde.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"], optional = true }
 
 [[bin]]
 name = "onomedit"

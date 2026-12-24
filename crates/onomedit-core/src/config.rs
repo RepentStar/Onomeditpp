@@ -457,12 +457,12 @@ pub fn update_at(path: &Path, key: &str, raw: &str) -> Result<(Config, String), 
 /// Commit a settings draft only if the document it was based on is still current.
 pub fn commit_candidate_at(mut config: Config, path: &Path) -> Result<Config, ConfigError> {
     let _lock = lock_config(path)?;
-    if let Some(expected) = &config.loaded_bytes {
-        if fs::read(path)? != *expected {
-            return Err(ConfigError::InvalidValue(
-                "Configuration changed externally; reopen Settings before saving".into(),
-            ));
-        }
+    if let Some(expected) = &config.loaded_bytes
+        && fs::read(path)? != *expected
+    {
+        return Err(ConfigError::InvalidValue(
+            "Configuration changed externally; reopen Settings before saving".into(),
+        ));
     }
     validate(&config)?;
     save_unlocked(&config, path)?;
@@ -503,10 +503,10 @@ pub fn validate_user_update(config: &mut Config, fields: &[&str]) -> Result<(), 
     let mut candidate = config.clone();
     let modeled = serde_json::to_value(&candidate)?;
     for field in fields {
-        if let Some(retained) = candidate.legacy_values.remove(*field) {
-            if let Some(extras) = unknown_fields(&retained, &modeled[*field]) {
-                candidate.legacy_values.insert((*field).into(), extras);
-            }
+        if let Some(retained) = candidate.legacy_values.remove(*field)
+            && let Some(extras) = unknown_fields(&retained, &modeled[*field])
+        {
+            candidate.legacy_values.insert((*field).into(), extras);
         }
     }
     validate(&candidate)?;

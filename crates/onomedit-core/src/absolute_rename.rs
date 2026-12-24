@@ -79,25 +79,25 @@ impl MovePlan {
             })
             .transpose()?;
         let mut log_entries = Vec::new();
-        if let Some((_, parent)) = &logs {
-            if parent.missing.is_empty() {
-                let logger = RenameLogger::new(&parent.resolved);
-                for path in [
-                    &logger.last_path,
-                    &logger.history_path,
-                    &logger.error_path,
-                    &logger.identity_path,
-                    &logger.undo_path,
-                    &logger.log_dir.join("operation.lock"),
-                ] {
-                    if let Some(entry) = entry_identity(path)? {
-                        log_entries.push(entry);
-                        if native_move::is_redirect(&fs::symlink_metadata(path)?) {
-                            match native_move::identity(path, true) {
-                                Ok(referent) => log_entries.push(referent),
-                                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                                Err(error) => return Err(error.into()),
-                            }
+        if let Some((_, parent)) = &logs
+            && parent.missing.is_empty()
+        {
+            let logger = RenameLogger::new(&parent.resolved);
+            for path in [
+                &logger.last_path,
+                &logger.history_path,
+                &logger.error_path,
+                &logger.identity_path,
+                &logger.undo_path,
+                &logger.log_dir.join("operation.lock"),
+            ] {
+                if let Some(entry) = entry_identity(path)? {
+                    log_entries.push(entry);
+                    if native_move::is_redirect(&fs::symlink_metadata(path)?) {
+                        match native_move::identity(path, true) {
+                            Ok(referent) => log_entries.push(referent),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
                         }
                     }
                 }
@@ -766,11 +766,11 @@ fn report_failure(
     movement: &Move,
     mut reason: String,
 ) {
-    if let Some(log) = log {
-        if let Err(error) = log.record_error(&movement.describe(&reason)) {
-            reason.push_str(&format!("\n写入错误日志失败: {error}"));
-            result.log_errors.push(format!("写入错误日志失败: {error}"));
-        }
+    if let Some(log) = log
+        && let Err(error) = log.record_error(&movement.describe(&reason))
+    {
+        reason.push_str(&format!("\n写入错误日志失败: {error}"));
+        result.log_errors.push(format!("写入错误日志失败: {error}"));
     }
     result.failed.push((
         movement.source.path.clone(),

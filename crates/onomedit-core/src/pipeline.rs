@@ -1702,10 +1702,10 @@ impl Renamer {
     }
 
     fn record_error(log: Option<&mut CheckedSession>, message: &str, result: &mut RenameResult) {
-        if let Some(log) = log {
-            if let Err(error) = log.record_error(message) {
-                result.log_errors.push(format!("写入错误日志失败: {error}"));
-            }
+        if let Some(log) = log
+            && let Err(error) = log.record_error(message)
+        {
+            result.log_errors.push(format!("写入错误日志失败: {error}"));
         }
     }
 }
@@ -1721,10 +1721,10 @@ fn next_available_path(requested: &Path, is_dir: bool, reserved: &HashSet<String
 }
 
 fn check_identity(path: &Path, expected: Option<Identity>) -> io::Result<()> {
-    if let Some(expected) = expected {
-        if entry_identity(path)? != Some(expected) {
-            return Err(io::Error::other("源目录项身份已变化，已跳过"));
-        }
+    if let Some(expected) = expected
+        && entry_identity(path)? != Some(expected)
+    {
+        return Err(io::Error::other("源目录项身份已变化，已跳过"));
     }
     Ok(())
 }
