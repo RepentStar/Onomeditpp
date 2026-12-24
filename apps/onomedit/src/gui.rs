@@ -2,9 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::i18n::{ALL_LANGUAGES, Language};
+use crate::i18n::{ALL_LANGUAGES, Language, translate_core_message};
 use eframe::egui::{self, Color32, RichText};
 use onomedit_core::collection;
 use onomedit_core::config::{self, Config};
@@ -49,6 +50,14 @@ enum Operation {
 
 enum WorkerEvent {
     Status(String),
+    PathsRefreshed {
+        generation: u64,
+        paths: Vec<PathBuf>,
+    },
+    RefreshFailed {
+        generation: u64,
+        error: String,
+    },
     Planned {
         pairs: Vec<RenamePair>,
         identities: IdentitySnapshot,
@@ -62,6 +71,18 @@ enum WorkerEvent {
         operation: Operation,
     },
     Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct RefreshRequest {
+    generation: u64,
+    raw_paths: Vec<PathBuf>,
+    expand_subdirs: bool,
+    depth: i32,
+    respect_gitignore: bool,
+    exclude: config::ExcludeOptions,
+    sort_by: String,
+    sort_reverse: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +197,15 @@ impl SettingsDraft {
         }
     }
 
+    fn reset_defaults(loaded_bytes: Option<Vec<u8>>) -> Self {
+        let mut defaults = Config {
+            loaded_bytes,
+            ..Config::default()
+        };
+        config::ensure_default_editor(&mut defaults);
+        Self::new(&defaults)
+    }
+
     fn finish(mut self) -> Result<Config, String> {
         let language = Language::from_code(&self.config.language);
         self.config.editor_timeout = self
@@ -235,9 +265,12 @@ struct OnomeditApp {
     depth: i32,
     status: String,
     busy: bool,
+    refresh_generation: u64,
+    refresh_pending: bool,
     view: View,
     sender: Sender<WorkerEvent>,
     receiver: Receiver<WorkerEvent>,
+    worker_handles: Vec<JoinHandle<()>>,
     close_at: Option<Instant>,
     alert: Option<String>,
 }
@@ -256,9 +289,12 @@ impl OnomeditApp {
             shown_paths: Vec::new(),
             status: language.text("就绪（可拖入文件或文件夹）").to_owned(),
             busy: false,
+            refresh_generation: 0,
+            refresh_pending: false,
             view: View::Main,
             sender,
             receiver,
+            worker_handles: Vec::new(),
             close_at: None,
             alert: None,
         }
@@ -268,65 +304,153 @@ impl OnomeditApp {
         Language::from_code(&self.config.language)
     }
 
-    fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+    fn reap_finished_workers(&mut self) {
+        let mut remaining = Vec::with_capacity(self.worker_handles.len());
+        for handle in self.worker_handles.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                remaining.push(handle);
+            }
+        }
+        self.worker_handles = remaining;
+    }
+
+    fn join_all_workers(&mut self) {
+        for handle in self.worker_handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    fn spawn_busy_worker(
+        &mut self,
+        context: &egui::Context,
+        task: impl FnOnce(Sender<WorkerEvent>, egui::Context) -> Result<WorkerEvent, String>
+        + Send
+        + 'static,
+    ) {
+        self.reap_finished_workers();
+        let language = self.language();
+        let sender = self.sender.clone();
+        let repaint = context.clone();
+        let handle = std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                task(sender.clone(), repaint.clone())
+            }));
+            let event = match outcome {
+                Ok(Ok(terminal)) => terminal,
+                Ok(Err(error)) => WorkerEvent::Failed(translate_core_message(&error, language)),
+                Err(payload) => WorkerEvent::Failed(format_worker_panic(language, payload)),
+            };
+            send_event(&sender, &repaint, event);
+        });
+        self.worker_handles.push(handle);
+    }
+
+    fn push_raw_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
         let before = self.raw_paths.len();
         for path in paths {
             if path.exists() && !self.raw_paths.contains(&path) {
                 self.raw_paths.push(path);
             }
         }
+        self.raw_paths.len() - before
+    }
+
+    fn format_added_status(&self, added: usize) -> String {
+        match self.language() {
+            Language::ZhCn => format!("已添加 {added} 项，共 {} 项", self.raw_paths.len()),
+            Language::EnUs => format!("Added {added} items; {} total", self.raw_paths.len()),
+        }
+    }
+
+    #[cfg(test)]
+    fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let added = self.push_raw_paths(paths);
         self.refresh_paths();
-        self.status = match self.language() {
-            Language::ZhCn => format!(
-                "已添加 {} 项，共 {} 项",
-                self.raw_paths.len() - before,
-                self.raw_paths.len()
-            ),
-            Language::EnUs => format!(
-                "Added {} items; {} total",
-                self.raw_paths.len() - before,
-                self.raw_paths.len()
-            ),
-        };
+        self.status = self.format_added_status(added);
+    }
+
+    fn add_paths_async(
+        &mut self,
+        context: &egui::Context,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let added = self.push_raw_paths(paths);
+        self.start_refresh_paths(context);
+        self.status = self.format_added_status(added);
+    }
+
+    fn build_refresh_request(&self) -> RefreshRequest {
+        RefreshRequest {
+            generation: self.refresh_generation,
+            raw_paths: self.raw_paths.clone(),
+            expand_subdirs: self.expand_subdirs,
+            depth: self.depth,
+            respect_gitignore: self.config.respect_gitignore,
+            exclude: self.config.exclude.clone(),
+            sort_by: self.config.sort_by.clone(),
+            sort_reverse: self.config.sort_reverse,
+        }
     }
 
     fn refresh_paths(&mut self) {
-        let items: Vec<PathItem> = self.raw_paths.iter().cloned().map(PathItem::new).collect();
-        let items = if self.expand_subdirs {
-            collection::expand_subdirs(items, self.depth)
-        } else {
-            items
-        };
-        let items = if self.config.respect_gitignore {
-            collection::filter_gitignored(items)
-        } else {
-            items
-        };
-        let items = collection::apply_excludes(items, &self.config.exclude);
-        let items = collection::dedupe_items(items);
-        self.shown_paths = collection::sort_items(
-            collection::filter_overlapping_directories(items),
-            &self.config.sort_by,
-            self.config.sort_reverse,
-        )
-        .into_iter()
-        .map(|item| item.full().to_owned())
-        .collect();
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.refresh_pending = false;
+        let request = self.build_refresh_request();
+        self.shown_paths = compute_shown_paths(&request);
+    }
+
+    fn start_refresh_paths(&mut self, context: &egui::Context) {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        if self.raw_paths.is_empty() {
+            self.shown_paths.clear();
+            self.refresh_pending = false;
+            return;
+        }
+        self.refresh_pending = true;
+        self.reap_finished_workers();
+        let request = self.build_refresh_request();
+        let language = self.language();
+        let sender = self.sender.clone();
+        let repaint = context.clone();
+        let handle = std::thread::spawn(move || {
+            let generation = request.generation;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compute_shown_paths(&request)
+            }));
+            let event = match outcome {
+                Ok(paths) => WorkerEvent::PathsRefreshed { generation, paths },
+                Err(payload) => WorkerEvent::RefreshFailed {
+                    generation,
+                    error: format_worker_panic(language, payload),
+                },
+            };
+            send_event(&sender, &repaint, event);
+        });
+        self.worker_handles.push(handle);
     }
 
     fn start_plan(&mut self, context: &egui::Context, no_editor: bool, dry_run: bool) {
         if self.busy {
             return;
         }
-        if self.shown_paths.is_empty() {
+        let pending_refresh = self.refresh_pending;
+        if pending_refresh {
+            if self.raw_paths.is_empty() {
+                self.status = self.language().text("请先添加文件").to_owned();
+                return;
+            }
+        } else if self.shown_paths.is_empty() {
             self.status = self.language().text("请先添加文件").to_owned();
             return;
         }
-        if self
-            .shown_paths
-            .iter()
-            .chain(&self.raw_paths)
-            .any(|path| path.to_str().is_none())
+        if !pending_refresh
+            && self
+                .shown_paths
+                .iter()
+                .chain(&self.raw_paths)
+                .any(|path| path.to_str().is_none())
         {
             self.status = match self.language() {
                 Language::ZhCn => "路径包含不能无损表示的非 UTF-8 名称，未执行任何移动".into(),
@@ -336,134 +460,160 @@ impl OnomeditApp {
             };
             return;
         }
-        let paths: Vec<String> = self
-            .shown_paths
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
-        let base = collection::display_base(
-            &self
-                .raw_paths
-                .iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect::<Vec<_>>(),
-        );
         let mut settings = self.config.clone();
         settings.path_type = self.path_type;
         settings.expand_subdirs = false;
         settings.subdirs_depth = self.depth;
         settings.legacy_values.remove("path_type");
         settings.legacy_values.remove("subdirs_depth");
+        let language = self.language();
         if let Err(error) = config::validate(&settings) {
-            self.status = error.to_string();
+            self.status = translate_core_message(&error.to_string(), language);
             return;
         }
         if no_editor {
             settings.open_editor = false;
+        } else if !dry_run {
+            settings.open_editor = true;
         }
 
+        let raw_paths = self.raw_paths.clone();
+        let refresh_request = pending_refresh.then(|| self.build_refresh_request());
+        let initial_shown_paths = self.shown_paths.clone();
+
         self.busy = true;
-        let language = self.language();
         self.status = if settings.open_editor {
             language.text("后台线程：准备文件并等待编辑器…").to_owned()
         } else {
             language.text("后台线程：正在生成重命名计划…").to_owned()
         };
-        let sender = self.sender.clone();
-        let repaint = context.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> Result<(), String> {
-                let clipboard_text = clipboard::get_text();
-                let pipeline =
-                    RenamePipeline::new(settings.clone()).with_clipboard_text(clipboard_text);
-                let session = pipeline
-                    .prepare(&paths)
-                    .map_err(|error| error.to_string())?;
-                if settings.open_editor {
-                    if settings.editor.trim().is_empty() {
-                        return Err(language
-                            .text("未配置编辑器，请先在设置中填写编辑器命令")
-                            .to_owned());
+        self.spawn_busy_worker(context, move |sender, repaint| {
+            let shown_paths = if let Some(request) = refresh_request {
+                let refreshed = compute_shown_paths(&request);
+                send_event(
+                    &sender,
+                    &repaint,
+                    WorkerEvent::PathsRefreshed {
+                        generation: request.generation,
+                        paths: refreshed.clone(),
+                    },
+                );
+                refreshed
+            } else {
+                initial_shown_paths
+            };
+            if shown_paths.is_empty() {
+                return Err(language.text("请先添加文件").to_owned());
+            }
+            if shown_paths
+                .iter()
+                .chain(&raw_paths)
+                .any(|path| path.to_str().is_none())
+            {
+                return Err(match language {
+                    Language::ZhCn => "路径包含不能无损表示的非 UTF-8 名称，未执行任何移动".into(),
+                    Language::EnUs => {
+                        "A path cannot be represented as UTF-8; no files were moved".into()
                     }
-                    send_event(
-                        &sender,
-                        &repaint,
-                        WorkerEvent::Status(match language {
-                            Language::ZhCn => format!(
-                                "已写入临时文件: {}，等待编辑器保存并退出…",
-                                session.edit_path().display()
-                            ),
-                            Language::EnUs => format!(
-                                "Edit file created: {}; waiting for the editor to save and close…",
-                                session.edit_path().display()
-                            ),
-                        }),
-                    );
-                    let signature = session.signature().map_err(|error| error.to_string())?;
-                    editor::launch_and_wait(
-                        &settings.editor,
-                        session.edit_path(),
-                        signature,
-                        settings.multi_tab,
-                        config::editor_timeout(settings.editor_timeout)
-                            .map_err(|error| error.to_string())?,
-                        |message| {
-                            send_event(&sender, &repaint, WorkerEvent::Status(message.to_owned()));
-                        },
-                    )
-                    .map_err(|error| error.to_string())?;
+                });
+            }
+            let paths: Vec<String> = shown_paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            let base = collection::display_base(
+                &raw_paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+            );
+            let clipboard_text = clipboard::get_text();
+            let pipeline =
+                RenamePipeline::new(settings.clone()).with_clipboard_text(clipboard_text);
+            let session = pipeline
+                .prepare(&paths)
+                .map_err(|error| translate_core_message(&error.to_string(), language))?;
+            if settings.open_editor {
+                if settings.editor.trim().is_empty() {
+                    return Err(language
+                        .text("未配置编辑器，请先在设置中填写编辑器命令")
+                        .to_owned());
                 }
-                let outcome = pipeline
-                    .finish_plan_outcome(&session)
-                    .map_err(|error| error.to_string())?;
-                let (pairs, template_plan) = match outcome {
-                    onomedit_core::pipeline::PlanOutcome::Ordinary(pairs) => (pairs, None),
-                    onomedit_core::pipeline::PlanOutcome::Template(plan) => {
-                        (plan.pairs.clone(), Some(plan))
-                    }
-                };
-                let conflicts = find_duplicate_targets(&pairs);
-                if !conflicts.is_empty() {
-                    return Err(DuplicateTargetError { conflicts }.to_string());
+                send_event(
+                    &sender,
+                    &repaint,
+                    WorkerEvent::Status(match language {
+                        Language::ZhCn => format!(
+                            "已写入临时文件: {}，等待编辑器保存并退出…",
+                            session.edit_path().display()
+                        ),
+                        Language::EnUs => format!(
+                            "Edit file created: {}; waiting for the editor to save and close…",
+                            session.edit_path().display()
+                        ),
+                    }),
+                );
+                let signature = session
+                    .signature()
+                    .map_err(|error| translate_core_message(&error.to_string(), language))?;
+                editor::launch_and_wait(
+                    &settings.editor,
+                    session.edit_path(),
+                    signature,
+                    settings.multi_tab,
+                    config::editor_timeout(settings.editor_timeout)
+                        .map_err(|error| translate_core_message(&error.to_string(), language))?,
+                    |message| {
+                        send_event(
+                            &sender,
+                            &repaint,
+                            WorkerEvent::Status(translate_core_message(message, language)),
+                        );
+                    },
+                )
+                .map_err(|error| translate_core_message(&error.to_string(), language))?;
+            }
+            let outcome = pipeline
+                .finish_plan_outcome(&session)
+                .map_err(|error| translate_core_message(&error.to_string(), language))?;
+            let (pairs, template_plan) = match outcome {
+                onomedit_core::pipeline::PlanOutcome::Ordinary(pairs) => (pairs, None),
+                onomedit_core::pipeline::PlanOutcome::Template(plan) => {
+                    (plan.pairs.clone(), Some(plan))
                 }
-                if should_execute_without_confirmation(
-                    settings.skip_confirmation,
+            };
+            let conflicts = find_duplicate_targets(&pairs);
+            if !conflicts.is_empty() {
+                return Err(translate_core_message(
+                    &DuplicateTargetError { conflicts }.to_string(),
+                    language,
+                ));
+            }
+            if should_execute_without_confirmation(
+                settings.skip_confirmation,
+                dry_run,
+                template_plan.is_some(),
+            ) {
+                let logger = RenameLogger::new(config::log_dir());
+                let result = Renamer::run_checked_with_snapshot(
+                    &pairs,
+                    Some(logger),
+                    session.identity_snapshot(),
+                )
+                .map_err(|error| translate_core_message(&error.to_string(), language))?;
+                Ok(WorkerEvent::Completed {
+                    result,
+                    operation: Operation::Rename,
+                })
+            } else {
+                Ok(WorkerEvent::Planned {
+                    pairs,
+                    identities: session.identity_snapshot(),
+                    base,
+                    config: Box::new(settings),
                     dry_run,
-                    template_plan.is_some(),
-                ) {
-                    let logger = RenameLogger::new(config::log_dir());
-                    let result = Renamer::run_checked_with_snapshot(
-                        &pairs,
-                        Some(logger),
-                        session.identity_snapshot(),
-                    )
-                    .map_err(|error| error.to_string())?;
-                    send_event(
-                        &sender,
-                        &repaint,
-                        WorkerEvent::Completed {
-                            result,
-                            operation: Operation::Rename,
-                        },
-                    );
-                } else {
-                    send_event(
-                        &sender,
-                        &repaint,
-                        WorkerEvent::Planned {
-                            pairs,
-                            identities: session.identity_snapshot(),
-                            base,
-                            config: Box::new(settings),
-                            dry_run,
-                            template_plan,
-                        },
-                    );
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                send_event(&sender, &repaint, WorkerEvent::Failed(error));
+                    template_plan,
+                })
             }
         });
     }
@@ -488,43 +638,22 @@ impl OnomeditApp {
             return;
         }
         self.busy = true;
-        self.status = self.language().text("后台线程：正在执行重命名…").to_owned();
-        let sender = self.sender.clone();
-        let repaint = context.clone();
-        std::thread::spawn(move || {
+        let language = self.language();
+        self.status = language.text("后台线程：正在执行重命名…").to_owned();
+        self.spawn_busy_worker(context, move |_sender, _repaint| {
             let logger = RenameLogger::new(config::log_dir());
-            if let Some(plan) = template_plan {
-                let result = RenamePipeline::new(Config::default()).execute_template_plan(
-                    &plan,
-                    &selected_indexes,
-                    Some(logger),
-                );
-                match result {
-                    Ok(result) => send_event(
-                        &sender,
-                        &repaint,
-                        WorkerEvent::Completed {
-                            result,
-                            operation: Operation::Rename,
-                        },
-                    ),
-                    Err(error) => {
-                        send_event(&sender, &repaint, WorkerEvent::Failed(error.to_string()))
-                    }
-                }
-                return;
-            }
-            match Renamer::run_checked_with_snapshot(&pairs, Some(logger), identities) {
-                Ok(result) => send_event(
-                    &sender,
-                    &repaint,
-                    WorkerEvent::Completed {
-                        result,
-                        operation: Operation::Rename,
-                    },
-                ),
-                Err(error) => send_event(&sender, &repaint, WorkerEvent::Failed(error.to_string())),
-            }
+            let result = if let Some(plan) = template_plan {
+                RenamePipeline::new(Config::default())
+                    .execute_template_plan(&plan, &selected_indexes, Some(logger))
+                    .map_err(|error| translate_core_message(&error.to_string(), language))?
+            } else {
+                Renamer::run_checked_with_snapshot(&pairs, Some(logger), identities)
+                    .map_err(|error| translate_core_message(&error.to_string(), language))?
+            };
+            Ok(WorkerEvent::Completed {
+                result,
+                operation: Operation::Rename,
+            })
         });
     }
 
@@ -539,7 +668,10 @@ impl OnomeditApp {
                 self.status = self.language().text("没有可恢复的记录").to_owned();
             }
             Ok(snapshot) => self.view = View::RestoreConfirm(snapshot),
-            Err(error) => self.show_failure(error.to_string()),
+            Err(error) => {
+                let message = translate_core_message(&error.to_string(), self.language());
+                self.show_failure(message);
+            }
         }
     }
 
@@ -560,7 +692,10 @@ impl OnomeditApp {
                 self.view = View::Main;
                 self.status = self.language().text("历史记录已清空").to_owned();
             }
-            Err(error) => self.show_failure(error.to_string()),
+            Err(error) => {
+                let message = translate_core_message(&error.to_string(), self.language());
+                self.show_failure(message);
+            }
         }
     }
 
@@ -569,32 +704,44 @@ impl OnomeditApp {
             return;
         }
         self.busy = true;
-        self.status = self
-            .language()
-            .text("后台线程：正在恢复上次重命名…")
-            .to_owned();
-        let sender = self.sender.clone();
-        let repaint = context.clone();
-        std::thread::spawn(move || {
+        let language = self.language();
+        self.status = language.text("后台线程：正在恢复上次重命名…").to_owned();
+        self.spawn_busy_worker(context, move |_sender, _repaint| {
             let logger = RenameLogger::new(config::log_dir());
-            match restore_snapshot(&logger, &snapshot, None) {
-                Ok(result) => send_event(
-                    &sender,
-                    &repaint,
-                    WorkerEvent::Completed {
-                        result,
-                        operation: Operation::Restore,
-                    },
-                ),
-                Err(error) => send_event(&sender, &repaint, WorkerEvent::Failed(error.to_string())),
-            }
+            let result = restore_snapshot(&logger, &snapshot, None)
+                .map_err(|error| translate_core_message(&error.to_string(), language))?;
+            Ok(WorkerEvent::Completed {
+                result,
+                operation: Operation::Restore,
+            })
         });
     }
 
+    #[cfg(test)]
     fn receive_events(&mut self) {
+        self.receive_events_with_context(None);
+    }
+
+    fn receive_events_with_context(&mut self, context: Option<&egui::Context>) {
+        self.reap_finished_workers();
+        let language = self.language();
         while let Ok(event) = self.receiver.try_recv() {
             match event {
-                WorkerEvent::Status(status) => self.status = status,
+                WorkerEvent::Status(status) => {
+                    self.status = translate_core_message(&status, language);
+                }
+                WorkerEvent::PathsRefreshed { generation, paths } => {
+                    if generation == self.refresh_generation {
+                        self.shown_paths = paths;
+                        self.refresh_pending = false;
+                    }
+                }
+                WorkerEvent::RefreshFailed { generation, error } => {
+                    if generation == self.refresh_generation {
+                        self.refresh_pending = false;
+                        self.show_failure(error);
+                    }
+                }
                 WorkerEvent::Planned {
                     pairs,
                     identities,
@@ -604,7 +751,7 @@ impl OnomeditApp {
                     template_plan,
                 } => {
                     self.busy = false;
-                    self.status = match (self.language(), dry_run) {
+                    self.status = match (language, dry_run) {
                         (Language::ZhCn, true) => format!("预览共 {} 项（未执行）", pairs.len()),
                         (Language::ZhCn, false) => {
                             format!("重命名计划共 {} 项，请确认", pairs.len())
@@ -628,7 +775,7 @@ impl OnomeditApp {
                 WorkerEvent::Completed { result, operation } => {
                     self.busy = false;
                     self.close_at = None;
-                    self.status = format_result(self.language(), operation, &result);
+                    self.status = format_result(language, operation, &result);
                     if !result.log_errors.is_empty()
                         || !result.state_errors.is_empty()
                         || !result.failed.is_empty()
@@ -641,6 +788,7 @@ impl OnomeditApp {
                             }));
                         }
                         details.extend(result.failed.iter().map(|(old, new, reason)| {
+                            let reason = translate_core_message(reason, language);
                             format!("{} -> {}: {reason}", old.display(), new.display())
                         }));
                         self.alert = Some(details.join("\n"));
@@ -653,7 +801,11 @@ impl OnomeditApp {
                             *path = actual_new.clone();
                         }
                     }
-                    self.refresh_paths();
+                    if let Some(context) = context {
+                        self.start_refresh_paths(context);
+                    } else {
+                        self.refresh_paths();
+                    }
                     if operation == Operation::Rename
                         && self.config.exit_after
                         && result.failed.is_empty()
@@ -674,11 +826,22 @@ impl OnomeditApp {
     fn show_failure(&mut self, error: String) {
         self.busy = false;
         self.close_at = None;
-        self.alert = Some(error.clone());
+        let localized = translate_core_message(&error, self.language());
+        self.alert = Some(localized.clone());
         self.status = match self.language() {
-            Language::ZhCn => format!("操作已中止: {error}"),
-            Language::EnUs => format!("Operation aborted: {error}"),
+            Language::ZhCn => format!("操作已中止: {localized}"),
+            Language::EnUs => format!("Operation aborted: {localized}"),
         };
+    }
+
+    fn handle_close_request(&mut self, context: &egui::Context) {
+        if self.busy && context.input(|input| input.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = self
+                .language()
+                .text("后台操作进行中，请等待完成后再关闭窗口")
+                .to_owned();
+        }
     }
 
     fn show_main(&mut self, context: &egui::Context, ui: &mut egui::Ui) {
@@ -689,12 +852,12 @@ impl OnomeditApp {
             if ui.button(language.text("添加文件…")).clicked()
                 && let Some(paths) = rfd::FileDialog::new().pick_files()
             {
-                self.add_paths(paths);
+                self.add_paths_async(context, paths);
             }
             if ui.button(language.text("添加文件夹…")).clicked()
                 && let Some(path) = rfd::FileDialog::new().pick_folder()
             {
-                self.add_paths([path]);
+                self.add_paths_async(context, [path]);
             }
             if ui.button(language.text("从剪贴板")).clicked() {
                 let paths: Vec<PathBuf> =
@@ -702,12 +865,14 @@ impl OnomeditApp {
                 if paths.is_empty() {
                     self.status = language.text("剪贴板为空或不可读").to_owned();
                 } else {
-                    self.add_paths(paths);
+                    self.add_paths_async(context, paths);
                 }
             }
             if ui.button(language.text("清空")).clicked() {
                 self.raw_paths.clear();
                 self.shown_paths.clear();
+                self.refresh_generation = self.refresh_generation.wrapping_add(1);
+                self.refresh_pending = false;
                 self.status = language.text("已清空").to_owned();
             }
             ui.separator();
@@ -737,14 +902,14 @@ impl OnomeditApp {
                 .checkbox(&mut self.expand_subdirs, language.text("展开子文件夹"))
                 .changed()
             {
-                self.refresh_paths();
+                self.start_refresh_paths(context);
             }
             ui.label(language.text("层级:"));
             if ui
                 .add(egui::DragValue::new(&mut self.depth).range(0..=99))
                 .changed()
             {
-                self.refresh_paths();
+                self.start_refresh_paths(context);
             }
         });
 
@@ -909,7 +1074,7 @@ impl OnomeditApp {
         }
     }
 
-    fn show_settings(&mut self, ui: &mut egui::Ui) {
+    fn show_settings(&mut self, context: &egui::Context, ui: &mut egui::Ui) {
         let language = self.language();
         let View::Settings(draft) = &mut self.view else {
             return;
@@ -1085,11 +1250,9 @@ impl OnomeditApp {
                     });
             });
         if reset_requested {
-            let defaults = Config {
-                loaded_bytes: draft.config.loaded_bytes.clone(),
-                ..Config::default()
-            };
-            self.view = View::Settings(SettingsDraft::new(&defaults));
+            self.view = View::Settings(SettingsDraft::reset_defaults(
+                draft.config.loaded_bytes.clone(),
+            ));
         } else if cancel_requested {
             self.view = View::Main;
             self.status = language.text("设置未更改").to_owned();
@@ -1104,11 +1267,12 @@ impl OnomeditApp {
                         self.path_type = self.config.path_type;
                         self.expand_subdirs = self.config.expand_subdirs;
                         self.depth = self.config.subdirs_depth;
-                        self.refresh_paths();
+                        self.start_refresh_paths(context);
                         self.view = View::Main;
                         self.status = self.language().text("设置已保存").to_owned();
                     }
                     Err(error) => {
+                        let error = translate_core_message(&error.to_string(), language);
                         self.status = match language {
                             Language::ZhCn => format!("保存设置失败: {error}"),
                             Language::EnUs => format!("Could not save settings: {error}"),
@@ -1116,12 +1280,32 @@ impl OnomeditApp {
                     }
                 },
                 Err(error) => {
+                    let error = translate_core_message(&error, language);
                     self.status = match language {
                         Language::ZhCn => format!("设置无效: {error}"),
                         Language::EnUs => format!("Invalid settings: {error}"),
                     }
                 }
             }
+        }
+    }
+
+    fn show_restore_confirm(&mut self, context: &egui::Context, ui: &mut egui::Ui) {
+        let View::RestoreConfirm(snapshot) = &self.view else {
+            return;
+        };
+        let snapshot = snapshot.clone();
+        let language = self.language();
+        ui.heading(language.text("恢复上次"));
+        ui.label(match language {
+            Language::ZhCn => format!("本次将恢复 {} 条记录", snapshot.entries().len()),
+            Language::EnUs => format!("Entries to restore: {}", snapshot.entries().len()),
+        });
+        if ui.button(language.text("确认恢复")).clicked() {
+            self.execute_restore(context, snapshot);
+        }
+        if ui.button(language.text("取消")).clicked() {
+            self.view = View::Main;
         }
     }
 
@@ -1156,14 +1340,17 @@ impl OnomeditApp {
     fn open_settings(&mut self, path: &Path) {
         match config::try_load_from(path) {
             Ok(current) => self.view = View::Settings(SettingsDraft::new(&current)),
-            Err(error) => self.status = error.to_string(),
+            Err(error) => {
+                self.status = translate_core_message(&error.to_string(), self.language());
+            }
         }
     }
 }
 
 impl eframe::App for OnomeditApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
-        self.receive_events();
+        self.receive_events_with_context(Some(context));
+        self.handle_close_request(context);
         let dropped: Vec<PathBuf> = context.input(|input| {
             input
                 .raw
@@ -1173,9 +1360,9 @@ impl eframe::App for OnomeditApp {
                 .collect()
         });
         if !dropped.is_empty() && !self.busy && matches!(self.view, View::Main) {
-            self.add_paths(dropped);
+            self.add_paths_async(context, dropped);
         }
-        if self.busy {
+        if self.busy || self.refresh_pending {
             context.request_repaint_after(Duration::from_millis(100));
         }
         if self
@@ -1191,16 +1378,10 @@ impl eframe::App for OnomeditApp {
             .exact_height(34.0)
             .show(context, |ui| {
                 ui.horizontal(|ui| {
-                    if self.busy {
+                    if self.busy || self.refresh_pending {
                         ui.spinner();
                     }
-                    let color = if self.status.starts_with("出错")
-                        || self.status.starts_with("Error")
-                        || self.status.starts_with("保存设置失败")
-                        || self.status.starts_with("Could not save settings")
-                        || self.status.starts_with("设置无效")
-                        || self.status.starts_with("Invalid settings")
-                    {
+                    let color = if is_error_status(&self.status) {
                         Color32::RED
                     } else {
                         ui.visuals().text_color()
@@ -1212,27 +1393,12 @@ impl eframe::App for OnomeditApp {
             ui.add_enabled_ui(!self.busy, |ui| match self.view {
                 View::Main => self.show_main(context, ui),
                 View::Confirm(_) => self.show_confirmation(context, ui),
-                View::Settings(_) => self.show_settings(ui),
+                View::Settings(_) => self.show_settings(context, ui),
                 View::ClearHistoryConfirm => {
                     let logger = RenameLogger::new(config::log_dir());
                     self.show_clear_history_confirmation(ui, &logger);
                 }
-                View::RestoreConfirm(ref snapshot) => {
-                    let snapshot = snapshot.clone();
-                    ui.heading(self.language().text("恢复上次"));
-                    ui.label(match self.language() {
-                        Language::ZhCn => format!("本次将恢复 {} 条记录", snapshot.entries().len()),
-                        Language::EnUs => {
-                            format!("Entries to restore: {}", snapshot.entries().len())
-                        }
-                    });
-                    if ui.button(self.language().text("确认恢复")).clicked() {
-                        self.execute_restore(context, snapshot);
-                    }
-                    if ui.button(self.language().text("取消")).clicked() {
-                        self.view = View::Main;
-                    }
-                }
+                View::RestoreConfirm(_) => self.show_restore_confirm(context, ui),
             });
         });
         if let Some(message) = self.alert.clone() {
@@ -1255,6 +1421,67 @@ impl eframe::App for OnomeditApp {
             }
         }
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.join_all_workers();
+    }
+}
+
+fn compute_shown_paths(request: &RefreshRequest) -> Vec<PathBuf> {
+    let items: Vec<PathItem> = request
+        .raw_paths
+        .iter()
+        .cloned()
+        .map(PathItem::new)
+        .collect();
+    let items = if request.expand_subdirs {
+        collection::expand_subdirs(items, request.depth)
+    } else {
+        items
+    };
+    let items = if request.respect_gitignore {
+        collection::filter_gitignored(items)
+    } else {
+        items
+    };
+    let items = collection::apply_excludes(items, &request.exclude);
+    let items = collection::dedupe_items(items);
+    collection::sort_items(
+        collection::filter_overlapping_directories(items),
+        &request.sort_by,
+        request.sort_reverse,
+    )
+    .into_iter()
+    .map(|item| item.full().to_owned())
+    .collect()
+}
+
+fn format_worker_panic(language: Language, payload: Box<dyn std::any::Any + Send>) -> String {
+    let detail = if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        match language {
+            Language::ZhCn => "未知内部错误".to_owned(),
+            Language::EnUs => "unknown internal error".to_owned(),
+        }
+    };
+    match language {
+        Language::ZhCn => format!("后台任务异常中止: {detail}"),
+        Language::EnUs => format!("Background task panicked: {detail}"),
+    }
+}
+
+fn is_error_status(status: &str) -> bool {
+    status.starts_with("操作已中止:")
+        || status.starts_with("Operation aborted:")
+        || status.starts_with("出错")
+        || status.starts_with("Error")
+        || status.starts_with("保存设置失败")
+        || status.starts_with("Could not save settings")
+        || status.starts_with("设置无效")
+        || status.starts_with("Invalid settings")
 }
 
 fn send_event(sender: &Sender<WorkerEvent>, context: &egui::Context, event: WorkerEvent) {
@@ -1287,7 +1514,12 @@ fn format_result(language: Language, operation: Operation, result: &RenameResult
         ),
     };
     if !result.log_errors.is_empty() {
-        let details = result.log_errors.join("; ");
+        let details = result
+            .log_errors
+            .iter()
+            .map(|entry| translate_core_message(entry, language))
+            .collect::<Vec<_>>()
+            .join("; ");
         summary.push_str(&match language {
             Language::ZhCn => format!("；日志不完整，已移动目标/错误: {details}"),
             Language::EnUs => {
@@ -1296,13 +1528,24 @@ fn format_result(language: Language, operation: Operation, result: &RenameResult
         });
     }
     if !result.identity_warnings.is_empty() {
+        let warnings = result
+            .identity_warnings
+            .iter()
+            .map(|entry| translate_core_message(entry, language))
+            .collect::<Vec<_>>()
+            .join("; ");
         summary.push_str(&match language {
-            Language::ZhCn => format!("；提示: {}", result.identity_warnings.join("; ")),
-            Language::EnUs => format!("; warning: {}", result.identity_warnings.join("; ")),
+            Language::ZhCn => format!("；提示: {warnings}"),
+            Language::EnUs => format!("; warning: {warnings}"),
         });
     }
     if !result.state_errors.is_empty() {
-        let details = result.state_errors.join("; ");
+        let details = result
+            .state_errors
+            .iter()
+            .map(|entry| translate_core_message(entry, language))
+            .collect::<Vec<_>>()
+            .join("; ");
         summary.push_str(&match language {
             Language::ZhCn => format!("；撤销状态持久化失败: {details}"),
             Language::EnUs => format!("; failed to persist undo state: {details}"),
@@ -1349,21 +1592,51 @@ fn setting_check(ui: &mut egui::Ui, label: &str, value: &mut bool) {
     ui.end_row();
 }
 
-fn install_system_font(context: &egui::Context) {
-    let candidates = if cfg!(windows) {
+fn system_font_candidates() -> Vec<PathBuf> {
+    if cfg!(windows) {
         vec![
             PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
+            PathBuf::from(r"C:\Windows\Fonts\msyh.ttf"),
             PathBuf::from(r"C:\Windows\Fonts\simhei.ttf"),
+            PathBuf::from(r"C:\Windows\Fonts\simsun.ttc"),
         ]
     } else if cfg!(target_os = "macos") {
-        vec![PathBuf::from("/System/Library/Fonts/PingFang.ttc")]
+        vec![
+            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+            PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"),
+            PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
+            PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+            PathBuf::from("/System/Library/Fonts/Supplemental/Songti.ttc"),
+            PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+            PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
+            PathBuf::from("/Library/Fonts/NotoSansCJK-Regular.ttc"),
+        ]
     } else {
         vec![
             PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"),
+            PathBuf::from(
+                "/usr/share/fonts/google-noto-sans-cjk-ttc-fonts/NotoSansCJK-Regular.ttc",
+            ),
+            PathBuf::from("/usr/share/fonts/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf"),
+            PathBuf::from("/usr/share/fonts/opentype/source-han-sans/SourceHanSansCN-Regular.otf"),
+            PathBuf::from("/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc"),
             PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+            PathBuf::from("/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc"),
+            PathBuf::from("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc"),
+            PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+            PathBuf::from("/usr/share/fonts/truetype/arphic/uming.ttc"),
         ]
-    };
-    let Some(bytes) = candidates.into_iter().find_map(|path| fs::read(path).ok()) else {
+    }
+}
+
+fn install_system_font(context: &egui::Context) {
+    let Some(bytes) = system_font_candidates()
+        .into_iter()
+        .find_map(|path| fs::read(path).ok())
+    else {
         return;
     };
     let mut fonts = egui::FontDefinitions::default();
@@ -1399,9 +1672,12 @@ mod tests {
             depth: 0,
             status: String::new(),
             busy: true,
+            refresh_generation: 0,
+            refresh_pending: false,
             view: View::Main,
             sender,
             receiver,
+            worker_handles: Vec::new(),
             close_at: None,
             alert: None,
         }
@@ -2369,7 +2645,7 @@ mod tests {
             let context = egui::Context::default();
             let output = context.run(Default::default(), |context| {
                 egui::CentralPanel::default().show(context, |ui| {
-                    app.show_settings(ui);
+                    app.show_settings(context, ui);
                 });
             });
             let rendered: Vec<_> = output
@@ -2465,9 +2741,12 @@ mod tests {
             depth: 0,
             status: String::new(),
             busy: false,
+            refresh_generation: 0,
+            refresh_pending: false,
             view: View::Main,
             sender,
             receiver,
+            worker_handles: Vec::new(),
             close_at: None,
             alert: None,
         };
@@ -2540,5 +2819,301 @@ mod tests {
         assert_eq!(result.failed.len(), 1);
         assert_eq!(fs::read(source).unwrap(), b"replacement");
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn window_close_is_cancelled_while_busy_and_allowed_when_idle() {
+        for (language, expected_status) in [
+            (Language::ZhCn, "后台操作进行中，请等待完成后再关闭窗口"),
+            (
+                Language::EnUs,
+                "Background operation in progress; please wait before closing",
+            ),
+        ] {
+            let mut app = test_app();
+            app.config.language = language.code().into();
+            app.busy = true;
+            let context = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+
+            let output = context.run(input, |context| {
+                app.handle_close_request(context);
+            });
+            let commands = &output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .expect("root viewport output")
+                .commands;
+            assert!(
+                commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)),
+                "close request must be cancelled while busy: {commands:?}"
+            );
+            assert_eq!(app.status, expected_status);
+        }
+
+        let mut idle_app = test_app();
+        idle_app.busy = false;
+        let context = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let output = context.run(input, |context| {
+            idle_app.handle_close_request(context);
+        });
+        let commands = &output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .commands;
+        assert!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)),
+            "idle app should not cancel close requests"
+        );
+    }
+
+    #[test]
+    fn worker_panic_recovery_clears_busy_and_reports_error() {
+        for (language, expected_prefix) in [
+            (
+                Language::ZhCn,
+                "操作已中止: 后台任务异常中止: simulated panic",
+            ),
+            (
+                Language::EnUs,
+                "Operation aborted: Background task panicked: simulated panic",
+            ),
+        ] {
+            let mut app = test_app();
+            app.config.language = language.code().into();
+            app.busy = true;
+            let context = egui::Context::default();
+            app.spawn_busy_worker(
+                &context,
+                |_sender, _repaint| -> Result<WorkerEvent, String> {
+                    panic!("simulated panic");
+                },
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.busy && Instant::now() < deadline {
+                app.receive_events();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!app.busy, "busy flag must be cleared after worker panic");
+            assert_eq!(app.status, expected_prefix);
+            assert!(app.alert.as_ref().unwrap().contains("simulated panic"));
+            assert!(is_error_status(&app.status));
+            app.join_all_workers();
+            assert!(app.worker_handles.is_empty());
+        }
+    }
+
+    #[test]
+    fn settings_reset_populates_detected_default_editor() {
+        let detected = config::detect_default_editor();
+        let draft = SettingsDraft::reset_defaults(Some(b"{}".to_vec()));
+        assert_eq!(draft.config.editor, detected);
+        assert_eq!(draft.config.loaded_bytes.as_deref(), Some(b"{}".as_slice()));
+        #[cfg(windows)]
+        assert!(
+            !draft.config.editor.is_empty(),
+            "reset defaults on Windows should populate a detected editor"
+        );
+
+        let mut app = test_app();
+        app.busy = false;
+        app.config.editor = "custom-editor".into();
+        app.view = View::Settings(SettingsDraft::new(&app.config));
+        let context = egui::Context::default();
+        let output = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                app.show_settings(context, ui);
+            });
+        });
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.job.text == "重置默认" => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .expect("reset defaults button must be rendered");
+        for pressed in [true, false] {
+            let _ = context.run(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        app.show_settings(context, ui);
+                    });
+                },
+            );
+        }
+        let View::Settings(reset_draft) = &app.view else {
+            panic!("expected settings view after reset");
+        };
+        assert_eq!(reset_draft.config.editor, detected);
+    }
+
+    #[test]
+    fn start_with_editor_forces_open_editor_even_when_config_disables_it() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("photo.txt");
+        fs::write(&source, "payload").unwrap();
+        let mut app = test_app();
+        app.busy = false;
+        app.config.open_editor = false;
+        app.config.skip_confirmation = true;
+        app.config.editor = String::new();
+        app.config.auto_rules = vec![onomedit_core::rules::Rule {
+            scope: PathType::Stem,
+            find: "photo".into(),
+            replace: "renamed".into(),
+            ..Default::default()
+        }];
+        app.raw_paths = vec![source.clone()];
+        app.shown_paths = vec![source.clone()];
+
+        app.start_plan(&egui::Context::default(), false, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.busy && Instant::now() < deadline {
+            app.receive_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(!app.busy);
+        assert!(
+            app.status
+                .contains("未配置编辑器，请先在设置中填写编辑器命令"),
+            "start (open editor) must attempt to open the editor instead of running rules directly: {}",
+            app.status
+        );
+        assert!(source.exists(), "source file must not be renamed");
+        assert!(!root.path().join("renamed.txt").exists());
+        app.join_all_workers();
+    }
+
+    #[test]
+    fn english_gui_localizes_editor_status_and_core_errors_and_marks_aborted_status_red() {
+        let mut app = test_app();
+        app.config.language = "en-US".into();
+        app.busy = true;
+
+        app.sender
+            .send(WorkerEvent::Status(
+                "编辑器已启动（多标签模式），等待文件保存…".into(),
+            ))
+            .unwrap();
+        app.receive_events();
+        assert_eq!(
+            app.status,
+            "Editor started in multi-tab mode; waiting for the file to be saved…"
+        );
+        assert!(!is_error_status(&app.status));
+
+        app.sender
+            .send(WorkerEvent::Failed(
+                "身份校验失败，恢复已中止，文件移动数 0: 身份侧车格式损坏: bad json".into(),
+            ))
+            .unwrap();
+        app.receive_events();
+        assert_eq!(
+            app.status,
+            "Operation aborted: Identity validation failed; restore aborted; files moved: 0: Identity sidecar is corrupted: bad json"
+        );
+        assert_eq!(
+            app.alert.as_deref(),
+            Some(
+                "Identity validation failed; restore aborted; files moved: 0: Identity sidecar is corrupted: bad json"
+            )
+        );
+        assert!(is_error_status(&app.status));
+        assert!(is_error_status("操作已中止: 任意错误"));
+        assert!(is_error_status("Operation aborted: any error"));
+    }
+
+    #[test]
+    fn async_refresh_generation_discards_stale_results_and_applies_latest() {
+        let root = tempfile::tempdir().unwrap();
+        let album = root.path().join("album");
+        fs::create_dir_all(album.join("nested")).unwrap();
+        let file_top = album.join("top.jpg");
+        let file_nested = album.join("nested").join("deep.jpg");
+        fs::write(&file_top, "top").unwrap();
+        fs::write(&file_nested, "deep").unwrap();
+
+        let mut app = test_app();
+        app.busy = false;
+        app.raw_paths = vec![album.clone()];
+        app.expand_subdirs = true;
+        app.depth = 1;
+        let context = egui::Context::default();
+
+        app.start_refresh_paths(&context);
+        let stale_generation = app.refresh_generation;
+        assert!(app.refresh_pending);
+
+        // User changes depth before the previous refresh arrives.
+        app.depth = 2;
+        app.start_refresh_paths(&context);
+        let latest_generation = app.refresh_generation;
+        assert!(latest_generation > stale_generation);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.refresh_pending && Instant::now() < deadline {
+            app.receive_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.refresh_pending);
+        assert_eq!(
+            app.shown_paths
+                .iter()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from([file_top.clone(), file_nested.clone()])
+        );
+
+        // Injecting an older generation result afterward must not overwrite current shown_paths.
+        app.sender
+            .send(WorkerEvent::PathsRefreshed {
+                generation: stale_generation,
+                paths: vec![album.join("stale.jpg")],
+            })
+            .unwrap();
+        app.receive_events();
+        assert_eq!(
+            app.shown_paths
+                .iter()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from([file_top, file_nested])
+        );
+        app.join_all_workers();
     }
 }

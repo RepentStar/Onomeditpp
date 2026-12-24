@@ -53,6 +53,9 @@ impl Language {
             "未勾选任何项目" => "No items selected",
             "后台线程：正在执行重命名…" => "Renaming files…",
             "后台线程：正在恢复上次重命名…" => "Restoring the latest rename…",
+            "后台操作进行中，请等待完成后再关闭窗口" => {
+                "Background operation in progress; please wait before closing"
+            }
             "添加文件…" => "Add files…",
             "添加文件夹…" => "Add folder…",
             "从剪贴板" => "From clipboard",
@@ -430,6 +433,18 @@ pub const CLI_TRANSLATIONS: &[(&str, &str)] = &[
         "部分恢复只能删除原始记录整行，已中止",
         "Partial restore may only delete original rows; operation cancelled",
     ),
+    (
+        "路径包含不能无损表示的非 UTF-8 名称，未执行任何移动",
+        "A path cannot be represented as UTF-8; no files were moved",
+    ),
+    (
+        "编辑器命令为空，请先配置（config set-editor / config set editor）",
+        "Editor command is empty; configure one first (config set-editor / config set editor)",
+    ),
+    (
+        "编辑器命令中的引号未闭合",
+        "Unclosed quote in editor command",
+    ),
 ];
 
 pub fn translate_core_message(message: &str, language: Language) -> String {
@@ -451,54 +466,84 @@ fn translate_core_line_en(line: &str) -> String {
         return (*translated).to_owned();
     }
 
-    if let Some(rest) = line.strip_prefix("第 ") {
-        if let Some((row, rest)) = rest.split_once(" 行: ") {
-            if let Some((paths, reason)) = rest.rsplit_once(": ") {
-                if let Some((old, new)) = paths.split_once(" -> ") {
-                    return Language::EnUs
-                        .text("第 {line} 行: {old} -> {new}: {reason}")
-                        .replace("{line}", row)
-                        .replace("{old}", old)
-                        .replace("{new}", new)
-                        .replace("{reason}", &translate_core_line_en(reason));
-                }
-            }
-            return format!("Line {row}: {}", translate_core_line_en(rest));
-        }
+    if let Some(rest) = line.strip_prefix("临时文件行数 ")
+        && let Some((actual, rest)) = rest.split_once(" 与文件数 ")
+        && let Some(expected) = rest.strip_suffix(" 不一致，已中止（防止错位改名）")
+    {
+        return Language::EnUs
+            .text("临时文件行数 {actual} 与文件数 {expected} 不一致，已中止（防止错位改名）")
+            .replace("{actual}", actual)
+            .replace("{expected}", expected);
     }
 
-    if let Some(rest) = line.strip_prefix("项目已移动至 \"") {
-        if let Some((path, err)) = rest.split_once("\"，写入恢复日志失败: ") {
-            return format!(
-                "Item moved to \"{path}\", failed to write restore log: {}",
-                translate_core_line_en(err)
-            );
-        }
+    if let Some(rest) = line.strip_prefix("找不到可执行文件 ")
+        && let Some(command) = rest.strip_suffix("，请检查 PATH 或配置编辑器完整路径")
+    {
+        return format!(
+            "Executable {command} not found; check PATH or configure the full editor path"
+        );
     }
 
-    if let Some(rest) = line.strip_prefix("目标路径包含日志分隔符 ") {
-        if let Some(separator) = rest.strip_suffix("，无法安全写入日志") {
-            return format!(
-                "Target path contains the log separator {separator} and cannot be logged safely"
-            );
-        }
+    if let Some(rest) = line.strip_prefix("未知配置键 '")
+        && let Some(key) = rest.strip_suffix('\'')
+    {
+        return Language::EnUs
+            .text("未知配置键 '{key}'")
+            .replace("{key}", key);
     }
 
-    if let Some(rest) = line.strip_prefix("跨卷移动需要在同一卷内执行 (") {
-        if let Some(inner) = rest.strip_suffix(')') {
-            return format!(
-                "Cross-volume moves must be performed within the same volume ({inner})"
-            );
-        }
+    if let Some(rest) = line.strip_prefix("  目标: ") {
+        return Language::EnUs
+            .text("  目标: {target}")
+            .replace("{target}", rest);
     }
 
-    if let Some((prefix, suffix)) = line.split_once("；暂存回滚失败 (") {
-        if let Some((rollback_err, retained)) = suffix.split_once(")，暂存项保留在: ") {
-            return format!(
-                "{}; staging rollback failed ({rollback_err}); staged item retained at: {retained}",
-                translate_core_line_en(prefix)
-            );
+    if let Some(rest) = line.strip_prefix("第 ")
+        && let Some((row, rest)) = rest.split_once(" 行: ")
+    {
+        if let Some((paths, reason)) = rest.rsplit_once(": ")
+            && let Some((old, new)) = paths.split_once(" -> ")
+        {
+            return Language::EnUs
+                .text("第 {line} 行: {old} -> {new}: {reason}")
+                .replace("{line}", row)
+                .replace("{old}", old)
+                .replace("{new}", new)
+                .replace("{reason}", &translate_core_line_en(reason));
         }
+        return format!("Line {row}: {}", translate_core_line_en(rest));
+    }
+
+    if let Some(rest) = line.strip_prefix("项目已移动至 \"")
+        && let Some((path, err)) = rest.split_once("\"，写入恢复日志失败: ")
+    {
+        return format!(
+            "Item moved to \"{path}\", failed to write restore log: {}",
+            translate_core_line_en(err)
+        );
+    }
+
+    if let Some(rest) = line.strip_prefix("目标路径包含日志分隔符 ")
+        && let Some(separator) = rest.strip_suffix("，无法安全写入日志")
+    {
+        return format!(
+            "Target path contains the log separator {separator} and cannot be logged safely"
+        );
+    }
+
+    if let Some(rest) = line.strip_prefix("跨卷移动需要在同一卷内执行 (")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return format!("Cross-volume moves must be performed within the same volume ({inner})");
+    }
+
+    if let Some((prefix, suffix)) = line.split_once("；暂存回滚失败 (")
+        && let Some((rollback_err, retained)) = suffix.split_once(")，暂存项保留在: ")
+    {
+        return format!(
+            "{}; staging rollback failed ({rollback_err}); staged item retained at: {retained}",
+            translate_core_line_en(prefix)
+        );
     }
 
     if let Some((prefix, retained)) = line.split_once("；暂存项保留在: ") {
@@ -584,6 +629,14 @@ fn translate_core_line_en(line: &str) -> String {
             "Failed to roll back placed item; current path: ",
             false,
         ),
+        ("无法启动编辑器 ", "Could not launch editor ", false),
+        (
+            "无法检查临时文件: ",
+            "Could not inspect temporary edit file: ",
+            false,
+        ),
+        ("配置 I/O 错误: ", "Configuration I/O error: ", false),
+        ("配置 JSON 错误: ", "Configuration JSON error: ", false),
     ] {
         if let Some(rest) = line.strip_prefix(zh_prefix) {
             return if recurse_tail {
