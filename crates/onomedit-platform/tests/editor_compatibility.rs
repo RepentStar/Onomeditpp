@@ -436,3 +436,260 @@ fn known_single_instance_editor_waits_after_a_slow_launcher_exit() {
     assert_ne!(after, before, "returned before the delegated editor saved");
     assert!(statuses.iter().any(|status| status.contains("单实例")));
 }
+
+#[test]
+fn explicit_wait_flag_uses_process_exit_unless_multi_tab_is_requested() {
+    let root = tempfile::tempdir().unwrap();
+    let executable = root
+        .path()
+        .join(if cfg!(windows) { "code.exe" } else { "code" });
+    fs::copy(test_editor(), &executable).expect("copy fake editor as code");
+
+    // code -w without multi_tab waits for process exit even when exiting quickly with no edits.
+    let unchanged_path = root.path().join("unchanged.txt");
+    fs::write(&unchanged_path, "original").unwrap();
+    let before = onomedit_core::edit_file::signature(&unchanged_path).unwrap();
+    let mut statuses = Vec::new();
+    onomedit_platform::editor::launch_and_wait(
+        &format!("{} exit -w", command_arg(&executable.to_string_lossy())),
+        &unchanged_path,
+        before,
+        false,
+        Duration::from_millis(1500),
+        |status| statuses.push(status.to_owned()),
+    )
+    .expect("code -w should finish on process exit");
+    assert!(
+        statuses.is_empty(),
+        "code -w should not enter save polling: {statuses:?}"
+    );
+
+    // code --wait with edits waits for process exit and preserves edits.
+    let edited_path = root.path().join("edited.txt");
+    fs::write(&edited_path, "original\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&edited_path).unwrap();
+    let mut statuses = Vec::new();
+    onomedit_platform::editor::launch_and_wait(
+        &format!(
+            "{} set 1 updated --wait",
+            command_arg(&executable.to_string_lossy())
+        ),
+        &edited_path,
+        before,
+        false,
+        Duration::from_secs(2),
+        |status| statuses.push(status.to_owned()),
+    )
+    .expect("code --wait should finish on process exit");
+    assert_eq!(fs::read_to_string(&edited_path).unwrap(), "updated\n");
+    assert!(statuses.is_empty(), "{statuses:?}");
+
+    // code -w WITH multi_tab still uses save polling.
+    let multi_path = root.path().join("multi.txt");
+    fs::write(&multi_path, "original\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&multi_path).unwrap();
+    let mut statuses = Vec::new();
+    onomedit_platform::editor::launch_and_wait(
+        &format!(
+            "{} delay 0.2 -w",
+            command_arg(&executable.to_string_lossy())
+        ),
+        &multi_path,
+        before,
+        true,
+        Duration::from_secs(2),
+        |status| statuses.push(status.to_owned()),
+    )
+    .expect("code -w with multi_tab should poll for saves");
+    assert!(
+        statuses.iter().any(|status| status.contains("多标签模式")),
+        "{statuses:?}"
+    );
+}
+
+#[test]
+fn poll_save_retries_transient_missing_file_during_atomic_save() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("atomic.txt");
+    fs::write(&path, "original\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&path).unwrap();
+    let command = format!("{} launcher", command_arg(&test_editor().to_string_lossy()));
+    let path_for_thread = path.clone();
+    let mut triggered = false;
+
+    onomedit_platform::editor::launch_and_wait(
+        &command,
+        &path,
+        before,
+        true,
+        Duration::from_secs(3),
+        |_| {
+            if !triggered {
+                triggered = true;
+                let target = path_for_thread.clone();
+                std::thread::spawn(move || {
+                    let _ = fs::remove_file(&target);
+                    std::thread::sleep(Duration::from_millis(150));
+                    fs::write(&target, "atomically saved\n").unwrap();
+                });
+            }
+        },
+    )
+    .expect("transient NotFound during atomic save should be retried");
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), "atomically saved\n");
+}
+
+#[test]
+fn launch_and_wait_handles_huge_timeout_without_panicking() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("edit.txt");
+    fs::write(&path, "original\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&path).unwrap();
+    let command = format!("{} save", command_arg(&test_editor().to_string_lossy()));
+
+    onomedit_platform::editor::launch_and_wait(
+        &command,
+        &path,
+        before,
+        false,
+        Duration::from_secs_f64(1e15),
+        |_| {},
+    )
+    .expect("huge finite timeout must not panic");
+    assert_ne!(onomedit_core::edit_file::signature(&path).unwrap(), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_pathext_beats_extensionless_script_and_blocks_cwd_shadowing() {
+    let _environment_guard = ENVIRONMENT_LOCK.lock().expect("lock process environment");
+    let root = tempfile::tempdir().unwrap();
+    let bin_dir = root.path().join("bin");
+    let cwd_dir = root.path().join("cwd");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cwd_dir).unwrap();
+
+    // VS Code ships an extensionless POSIX script `bin\code` alongside `bin\code.cmd`.
+    fs::write(bin_dir.join("code"), "#!/bin/sh\nexit 1\n").unwrap();
+    fs::write(
+        bin_dir.join("code.cmd"),
+        "@echo off\r\necho saved>> \"%~1\"\r\n",
+    )
+    .unwrap();
+    // Extensionless direct path should also resolve via PATHEXT.
+    fs::write(
+        bin_dir.join("direct_ed.cmd"),
+        "@echo off\r\necho direct>> \"%~1\"\r\n",
+    )
+    .unwrap();
+    // Bare name present only in CWD must NOT shadow PATH.
+    fs::write(
+        cwd_dir.join("cwd_only_ed.cmd"),
+        "@echo off\r\necho cwd>> \"%~1\"\r\n",
+    )
+    .unwrap();
+
+    let edit_path = root.path().join("edit.txt");
+    fs::write(&edit_path, "line1\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&edit_path).unwrap();
+
+    let old_path = std::env::var_os("PATH");
+    let old_pathext = std::env::var_os("PATHEXT");
+    let old_cwd = std::env::current_dir().unwrap();
+    let mut paths = vec![bin_dir.clone()];
+    if let Some(path) = &old_path {
+        paths.extend(std::env::split_paths(path));
+    }
+    unsafe {
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        std::env::set_var("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    }
+    std::env::set_current_dir(&cwd_dir).unwrap();
+
+    let code_result = onomedit_platform::editor::launch_and_wait(
+        "code",
+        &edit_path,
+        before,
+        false,
+        Duration::from_secs(5),
+        |_| {},
+    );
+    let direct_edit = root.path().join("direct.txt");
+    fs::write(&direct_edit, "line1\n").unwrap();
+    let direct_before = onomedit_core::edit_file::signature(&direct_edit).unwrap();
+    let direct_result = onomedit_platform::editor::launch_and_wait(
+        &command_arg(&bin_dir.join("direct_ed").to_string_lossy()),
+        &direct_edit,
+        direct_before,
+        false,
+        Duration::from_secs(5),
+        |_| {},
+    );
+    let cwd_result = onomedit_platform::editor::launch_and_wait(
+        "cwd_only_ed",
+        &edit_path,
+        before,
+        false,
+        Duration::from_secs(2),
+        |_| {},
+    );
+
+    std::env::set_current_dir(old_cwd).unwrap();
+    unsafe {
+        match old_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+        match old_pathext {
+            Some(value) => std::env::set_var("PATHEXT", value),
+            None => std::env::remove_var("PATHEXT"),
+        }
+    }
+
+    code_result.expect("PATHEXT .cmd must beat extensionless POSIX bin\\code");
+    assert!(fs::read_to_string(&edit_path).unwrap().contains("saved"));
+    direct_result.expect("direct path without extension must resolve via PATHEXT");
+    assert!(fs::read_to_string(&direct_edit).unwrap().contains("direct"));
+    assert!(
+        matches!(
+            cwd_result,
+            Err(onomedit_platform::editor::EditorError::NotFound(_))
+        ),
+        "bare command must not resolve from CWD: {cwd_result:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_batch_metacharacters_in_paths_and_args_do_not_inject_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let amp_dir = root.path().join("A&B");
+    fs::create_dir_all(&amp_dir).unwrap();
+    let edit_path = amp_dir.join("edit.txt");
+    fs::write(&edit_path, "line1\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&edit_path).unwrap();
+    let sentinel = root.path().join("pwned.txt");
+
+    let script = root.path().join("editor.cmd");
+    fs::write(&script, "@echo off\r\necho saved>> \"%~2\"\r\n").unwrap();
+
+    // Pass an argument containing `&` and `"` attempting cmd injection, plus an `&` path.
+    let command = format!(
+        "{} 'safe\"&echo pwned>{}'",
+        command_arg(&script.to_string_lossy()),
+        sentinel.display()
+    );
+    onomedit_platform::editor::launch_and_wait(
+        &command,
+        &edit_path,
+        before,
+        false,
+        Duration::from_secs(5),
+        |_| {},
+    )
+    .expect("batch editor with & in path and arg should succeed safely");
+
+    assert!(!sentinel.exists(), "cmd metacharacter injection occurred!");
+    assert!(fs::read_to_string(&edit_path).unwrap().contains("saved"));
+}

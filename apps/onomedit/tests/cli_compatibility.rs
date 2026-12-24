@@ -2193,3 +2193,278 @@ foreach ($line in @('onomedit-cli re', 'onomedit-cli.exe config set excl')) {
         "{text}"
     );
 }
+
+#[test]
+fn config_set_editor_requotes_paths_with_spaces_and_round_trips() {
+    let root = tempfile::tempdir().unwrap();
+    let editor_path = r"C:\Program Files\Notepad++\notepad++.exe";
+    let output = run(
+        &["config", "set-editor", editor_path, "-multiInst"],
+        root.path(),
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config_path = if cfg!(target_os = "macos") {
+        root.path()
+            .join("Library/Application Support/Onomedit/config.json")
+    } else {
+        root.path().join("Onomedit/config.json")
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+    let saved = parsed["editor"].as_str().unwrap();
+    assert_eq!(
+        onomedit_platform::editor::split_command(saved).unwrap(),
+        [editor_path, "-multiInst"]
+    );
+}
+
+#[test]
+fn history_commands_leave_missing_and_corrupt_config_untouched() {
+    for initial in [None, Some("{broken")] {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = if cfg!(target_os = "macos") {
+            root.path()
+                .join("Library/Application Support/Onomedit/config.json")
+        } else {
+            root.path().join("Onomedit/config.json")
+        };
+        if let Some(raw) = initial {
+            fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+            fs::write(&cfg, raw).unwrap();
+        }
+        for args in [
+            vec!["history"],
+            vec!["history", "--all"],
+            vec!["history", "clear", "--yes"],
+        ] {
+            let output = run(&args, root.path(), None);
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            match initial {
+                Some(raw) => assert_eq!(fs::read(&cfg).unwrap(), raw.as_bytes()),
+                None => assert!(!cfg.exists()),
+            }
+            assert!(!cfg.with_extension("json.bak").exists());
+        }
+    }
+}
+
+#[test]
+fn parse_errors_handle_history_clear_inline_exclude_and_double_dash() {
+    let root = tempfile::tempdir().unwrap();
+    localized_config(root.path(), "en-US", serde_json::json!({}));
+
+    let history_bad = run(&["history", "clear", "--bad"], root.path(), None);
+    let stderr = String::from_utf8_lossy(&history_bad.stderr);
+    assert_eq!(history_bad.status.code(), Some(2));
+    assert!(stderr.contains("unrecognized arguments: --bad"), "{stderr}");
+    assert!(!stderr.contains("clear --bad"), "{stderr}");
+
+    let inline_bad = run(&["rename", "--exclude=bad"], root.path(), None);
+    let stderr = String::from_utf8_lossy(&inline_bad.stderr);
+    assert_eq!(inline_bad.status.code(), Some(2));
+    assert!(stderr.contains("onomedit rename: error:"), "{stderr}");
+    assert!(!stderr.contains("omonedit"), "{stderr}");
+
+    let inline_ok_then_bogus = run(
+        &["rename", "--exclude=h", "notes.txt", "--bogus"],
+        root.path(),
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&inline_ok_then_bogus.stderr);
+    assert_eq!(inline_ok_then_bogus.status.code(), Some(2));
+    assert!(stderr.contains("--bogus"), "{stderr}");
+    assert!(!stderr.contains("notes.txt"), "{stderr}");
+
+    let after_double_dash = run(
+        &["rename", "--bogus", "--", "--path-type=bad"],
+        root.path(),
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&after_double_dash.stderr);
+    assert_eq!(after_double_dash.status.code(), Some(2));
+    assert!(stderr.contains("--bogus"), "{stderr}");
+    assert!(!stderr.contains("invalid choice"), "{stderr}");
+}
+
+#[test]
+fn en_us_restore_and_history_errors_and_warnings_contain_no_cjk() {
+    let has_cjk = |text: &str| {
+        text.chars()
+            .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch))
+    };
+
+    // 1. Corrupted identity sidecar on restore.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = localized_config(root.path(), "en-US", serde_json::json!({}));
+        let logger = onomedit_core::journal::RenameLogger::new(cfg.join("log"));
+        let old = root.path().join("old.txt");
+        let new = root.path().join("new.txt");
+        fs::write(&old, "payload").unwrap();
+        onomedit_core::pipeline::Renamer::run_checked(
+            &[onomedit_core::pipeline::RenamePair::new(&old, &new)],
+            Some(logger.clone()),
+        )
+        .unwrap();
+        fs::write(&logger.identity_path, "{broken").unwrap();
+        let output = run(&["restore", "--yes"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr.contains("Identity validation failed"), "{stderr}");
+        assert!(stderr.contains("Identity sidecar is corrupted"), "{stderr}");
+        assert!(!has_cjk(&stderr), "CJK leaked into en-US stderr: {stderr}");
+    }
+
+    // 2. Legacy log without identity sidecar warning on restore.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = localized_config(root.path(), "en-US", serde_json::json!({}));
+        let log_dir = cfg.join("log");
+        fs::create_dir_all(&log_dir).unwrap();
+        let old = root.path().join("old.txt");
+        let new = root.path().join("new.txt");
+        fs::write(&new, "payload").unwrap();
+        fs::write(
+            log_dir.join("last.log"),
+            format!("{}<-->{}\n", old.display(), new.display()),
+        )
+        .unwrap();
+        let output = run(&["restore", "--yes"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("Some log entries have no identity data"),
+            "{stderr}"
+        );
+        assert!(!has_cjk(&stderr), "CJK leaked into en-US warning: {stderr}");
+    }
+
+    // 3. Identity mismatch failure on restore.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = localized_config(root.path(), "en-US", serde_json::json!({}));
+        let logger = onomedit_core::journal::RenameLogger::new(cfg.join("log"));
+        let old = root.path().join("old.txt");
+        let new = root.path().join("new.txt");
+        fs::write(&old, "payload").unwrap();
+        onomedit_core::pipeline::Renamer::run_checked(
+            &[onomedit_core::pipeline::RenamePair::new(&old, &new)],
+            Some(logger),
+        )
+        .unwrap();
+        fs::remove_file(&new).unwrap();
+        fs::write(&new, "replacement").unwrap();
+        let output = run(&["restore", "--yes"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr.contains("Source entry identity changed; skipped"),
+            "{stderr}"
+        );
+        assert!(!has_cjk(&stderr), "CJK leaked into en-US failure: {stderr}");
+    }
+
+    // 4. Unparseable log line on history.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = localized_config(root.path(), "en-US", serde_json::json!({}));
+        let log_dir = cfg.join("log");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join("last.log"), "malformed-line-without-sep\n").unwrap();
+        let output = run(&["history"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr.contains("Could not parse log line"), "{stderr}");
+        assert!(!has_cjk(&stderr), "CJK leaked into en-US history: {stderr}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_and_psc_completions_enforce_slot_and_flag_guards() {
+    for shell in ["pwsh", "psc"] {
+        let root = tempfile::tempdir().unwrap();
+        let output = run(&["completion", shell], root.path(), None);
+        assert!(output.status.success());
+        let completion = root.path().join(format!("completion_{shell}.ps1"));
+        fs::write(&completion, output.stdout).unwrap();
+        let probe = root.path().join(format!("probe_{shell}.ps1"));
+        fs::write(
+            &probe,
+            r#"param([string]$CompletionPath)
+. $CompletionPath
+$cases = @(
+    @{ name='config_key';       line='onomedit config set excl' },
+    @{ name='config_lang';      line='onomedit config set language ' },
+    @{ name='config_other_val'; line='onomedit config set editor ' },
+    @{ name='exclude_multi';    line='onomedit rename --exclude f ' },
+    @{ name='exclude_flag';     line='onomedit rename --exclude f -' },
+    @{ name='restore_exclude';  line='onomedit restore --exclude ' },
+    @{ name='completion_extra'; line='onomedit completion bash ' },
+    @{ name='help_extra';       line='onomedit help rename ' }
+)
+foreach ($case in $cases) {
+    $matches = [System.Management.Automation.CommandCompletion]::CompleteInput($case.line, $case.line.Length, $null).CompletionMatches | ForEach-Object CompletionText
+    Write-Output ("$($case.name)=" + ($matches -join ','))
+}
+"#,
+        )
+        .unwrap();
+        let result = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&probe)
+            .arg(&completion)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let map: std::collections::HashMap<_, _> = stdout
+            .lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .collect();
+
+        assert!(
+            map["config_key"].contains("exclude.hidden"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            map["config_lang"].contains("zh-CN") && map["config_lang"].contains("en-US"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            !map["config_lang"].contains("exclude.hidden"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            !map["config_other_val"].contains("exclude.hidden"),
+            "{shell}: {stdout}"
+        );
+        assert!(map["exclude_multi"].contains("hidden"), "{shell}: {stdout}");
+        assert!(
+            map["exclude_flag"].contains("--dry-run"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            !map["restore_exclude"].contains("hidden"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            !map["completion_extra"].contains("zsh"),
+            "{shell}: {stdout}"
+        );
+        assert!(!map["help_extra"].contains("restore"), "{shell}: {stdout}");
+    }
+}

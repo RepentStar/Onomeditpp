@@ -237,10 +237,6 @@ pub const CLI_TRANSLATIONS: &[(&str, &str)] = &[
         "目标重名，已中止（未执行任何重命名）:",
         "Duplicate targets detected; operation cancelled before any rename:",
     ),
-    (
-        "临时文件行数 {actual} 与文件数 {expected} 不一致，已中止（防止错位改名）",
-        "The edit file has {actual} lines for {expected} files; operation cancelled to prevent mismatched renames",
-    ),
     ("无法读取撤销状态", "Could not read undo state"),
     (
         "恢复记录与撤销状态不匹配",
@@ -351,7 +347,255 @@ pub const CLI_TRANSLATIONS: &[(&str, &str)] = &[
     ("临时文件行数", "Edit file line count"),
     ("文件数", "file count"),
     ("无效的配置", "Invalid configuration"),
+    (
+        "源目录项身份已变化，已跳过",
+        "Source entry identity changed; skipped",
+    ),
+    (
+        "旧日志兼容方式：缺少身份数据的记录按路径恢复",
+        "Legacy log compatibility: restoring entries without identity data by path",
+    ),
+    (
+        "部分日志记录没有身份数据，缺失项按路径兼容恢复",
+        "Some log entries have no identity data; restoring missing entries by path for compatibility",
+    ),
+    (
+        "日志目录必须是普通目录，不能是符号链接或重解析点",
+        "The log directory must be a regular directory, not a symlink or reparse point",
+    ),
+    (
+        "移动后的目录项不存在，无法记录身份",
+        "Moved entry does not exist; cannot record identity",
+    ),
+    (
+        "撤销状态缺少导入会话",
+        "Undo state is missing the imported session",
+    ),
+    (
+        "撤销状态版本或会话编号无效",
+        "Undo state version or session ID is invalid",
+    ),
+    (
+        "身份记录版本无法解释",
+        "Unrecognized identity record version",
+    ),
+    ("身份记录缺少 old", "Identity record is missing 'old'"),
+    ("身份记录缺少 new", "Identity record is missing 'new'"),
+    (
+        "身份侧车缺少对应记录",
+        "Identity sidecar is missing matching entries",
+    ),
+    (
+        "目标路径包含换行符或 NUL，无法安全写入日志",
+        "Target path contains a newline or NUL and cannot be logged safely",
+    ),
+    (
+        "源路径包含换行符或 NUL，无法安全写入日志",
+        "Source path contains a newline or NUL and cannot be logged safely",
+    ),
+    ("目标路径不能为空", "Target path cannot be empty"),
+    ("目标路径缺少文件名", "Target path is missing a file name"),
+    ("源父目录已变化", "Source parent directory changed"),
+    (
+        "待移动的目标占用项暂存或放置失败",
+        "Failed to stage or place an occupied target",
+    ),
+    (
+        "待移动的目标占用项已变化",
+        "Occupied target to move has changed",
+    ),
+    (
+        "交换环中其他项目验证失败，已回滚",
+        "Another item in the swap cycle failed verification; rolled back",
+    ),
+    (
+        "交换环中其他项目放置失败，已尝试回滚",
+        "Another item in the swap cycle failed placement; rollback attempted",
+    ),
+    (
+        "预览目标已被占用，请重新生成计划",
+        "Preview target is already occupied; regenerate the plan",
+    ),
+    (
+        "模板计划选择包含无效行",
+        "Template plan selection contains an invalid row",
+    ),
+    (
+        "缺少计划源身份快照",
+        "Missing source identity snapshot for plan",
+    ),
+    ("模板源项目不存在", "Template source item does not exist"),
+    ("没有可恢复的记录", "Nothing to restore"),
+    (
+        "部分恢复只能删除原始记录整行，已中止",
+        "Partial restore may only delete original rows; operation cancelled",
+    ),
 ];
+
+pub fn translate_core_message(message: &str, language: Language) -> String {
+    if language == Language::ZhCn {
+        return message.to_owned();
+    }
+    message
+        .split('\n')
+        .map(translate_core_line_en)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn translate_core_line_en(line: &str) -> String {
+    if let Some((_, translated)) = CLI_TRANSLATIONS
+        .iter()
+        .find(|(source, _)| !source.contains('{') && *source == line)
+    {
+        return (*translated).to_owned();
+    }
+
+    if let Some(rest) = line.strip_prefix("第 ") {
+        if let Some((row, rest)) = rest.split_once(" 行: ") {
+            if let Some((paths, reason)) = rest.rsplit_once(": ") {
+                if let Some((old, new)) = paths.split_once(" -> ") {
+                    return Language::EnUs
+                        .text("第 {line} 行: {old} -> {new}: {reason}")
+                        .replace("{line}", row)
+                        .replace("{old}", old)
+                        .replace("{new}", new)
+                        .replace("{reason}", &translate_core_line_en(reason));
+                }
+            }
+            return format!("Line {row}: {}", translate_core_line_en(rest));
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("项目已移动至 \"") {
+        if let Some((path, err)) = rest.split_once("\"，写入恢复日志失败: ") {
+            return format!(
+                "Item moved to \"{path}\", failed to write restore log: {}",
+                translate_core_line_en(err)
+            );
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("目标路径包含日志分隔符 ") {
+        if let Some(separator) = rest.strip_suffix("，无法安全写入日志") {
+            return format!(
+                "Target path contains the log separator {separator} and cannot be logged safely"
+            );
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("跨卷移动需要在同一卷内执行 (") {
+        if let Some(inner) = rest.strip_suffix(')') {
+            return format!(
+                "Cross-volume moves must be performed within the same volume ({inner})"
+            );
+        }
+    }
+
+    if let Some((prefix, suffix)) = line.split_once("；暂存回滚失败 (") {
+        if let Some((rollback_err, retained)) = suffix.split_once(")，暂存项保留在: ") {
+            return format!(
+                "{}; staging rollback failed ({rollback_err}); staged item retained at: {retained}",
+                translate_core_line_en(prefix)
+            );
+        }
+    }
+
+    if let Some((prefix, retained)) = line.split_once("；暂存项保留在: ") {
+        return format!(
+            "{}; staged item retained at: {retained}",
+            translate_core_line_en(prefix)
+        );
+    }
+
+    if let Some(prefix) = line.strip_suffix("（暂存项已回滚至原路径）") {
+        return format!(
+            "{} (staged item rolled back to original path)",
+            translate_core_line_en(prefix)
+        );
+    }
+
+    for (zh_prefix, en_prefix, recurse_tail) in [
+        (
+            "身份校验失败，恢复已中止，文件移动数 0: ",
+            "Identity validation failed; restore aborted; files moved: 0: ",
+            true,
+        ),
+        (
+            "撤销身份数据校验失败，恢复已中止，文件移动数 0: ",
+            "Undo identity validation failed; restore aborted; files moved: 0: ",
+            true,
+        ),
+        (
+            "身份侧车无法读取: ",
+            "Identity sidecar could not be read: ",
+            true,
+        ),
+        (
+            "身份侧车格式损坏: ",
+            "Identity sidecar is corrupted: ",
+            true,
+        ),
+        (
+            "无变化项目的撤销状态更新失败: ",
+            "Failed to update undo state for unchanged entries: ",
+            true,
+        ),
+        ("写入错误日志失败: ", "Failed to write error log: ", true),
+        (
+            "日志初始化失败，未移动: ",
+            "Log initialization failed; nothing was moved: ",
+            true,
+        ),
+        (
+            "源目录项已变化或不存在: ",
+            "Source entry changed or does not exist: ",
+            false,
+        ),
+        (
+            "无效的 Windows 路径段 ",
+            "Invalid Windows path segment ",
+            false,
+        ),
+        (
+            "路径包含日志分隔符 ",
+            "Path contains the log separator ",
+            false,
+        ),
+        ("无法解析日志行: ", "Could not parse log line: ", false),
+        ("父目录已变化: ", "Parent directory changed: ", false),
+        (
+            "源项目已变化，请重新生成计划: ",
+            "Source item changed; regenerate the plan: ",
+            false,
+        ),
+        (
+            "预览目标已被占用，请重新生成计划: ",
+            "Preview target is already occupied; regenerate the plan: ",
+            false,
+        ),
+        (
+            "暂存恢复失败，恢复路径: ",
+            "Restore staging failed; restore path: ",
+            false,
+        ),
+        (
+            "回滚已放置项失败，当前路径: ",
+            "Failed to roll back placed item; current path: ",
+            false,
+        ),
+    ] {
+        if let Some(rest) = line.strip_prefix(zh_prefix) {
+            return if recurse_tail {
+                format!("{en_prefix}{}", translate_core_line_en(rest))
+            } else {
+                format!("{en_prefix}{rest}")
+            };
+        }
+    }
+
+    line.to_owned()
+}
 
 pub const ALL_LANGUAGES: [Language; 2] = [Language::ZhCn, Language::EnUs];
 
@@ -388,5 +632,42 @@ mod tests {
             );
             assert_eq!(Language::ZhCn.text(source), *source);
         }
+    }
+
+    #[test]
+    fn cli_translations_has_no_duplicate_keys() {
+        let mut seen = std::collections::HashSet::new();
+        for (source, _) in CLI_TRANSLATIONS {
+            assert!(
+                seen.insert(*source),
+                "duplicate CLI_TRANSLATIONS key: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn translate_core_message_localizes_composed_core_errors_and_warnings() {
+        assert_eq!(
+            translate_core_message(
+                "身份校验失败，恢复已中止，文件移动数 0: 身份侧车格式损坏: invalid json",
+                Language::EnUs,
+            ),
+            "Identity validation failed; restore aborted; files moved: 0: Identity sidecar is corrupted: invalid json"
+        );
+        assert_eq!(
+            translate_core_message(
+                "项目已移动至 \"C:\\tmp\\b.txt\"，写入恢复日志失败: 活动日志必须是独立的普通文件",
+                Language::EnUs,
+            ),
+            "Item moved to \"C:\\tmp\\b.txt\", failed to write restore log: The active log must be a standalone regular file"
+        );
+        assert_eq!(
+            translate_core_message("日志没有身份侧车，按路径兼容恢复", Language::EnUs,),
+            "Log has no identity sidecar; restoring by path for compatibility"
+        );
+        assert_eq!(
+            translate_core_message("源目录项身份已变化，已跳过", Language::ZhCn),
+            "源目录项身份已变化，已跳过"
+        );
     }
 }

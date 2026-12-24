@@ -12,7 +12,7 @@ use onomedit_core::pipeline::{PipelineOutcome, RenamePipeline, RenameResult, res
 use onomedit_platform::{clipboard, editor};
 
 use crate::completion;
-use crate::i18n::{CLI_TRANSLATIONS, Language, current, set_current};
+use crate::i18n::{Language, current, set_current, translate_core_message};
 
 fn write_platform_line(mut writer: impl Write, arguments: std::fmt::Arguments<'_>) {
     let text = arguments.to_string();
@@ -234,7 +234,11 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
         }
     };
     let informational = match &cli.command {
-        Command::Help { .. } | Command::Version | Command::Completion { .. } | Command::Gui => true,
+        Command::Help { .. }
+        | Command::Version
+        | Command::Completion { .. }
+        | Command::Gui
+        | Command::History { .. } => true,
         Command::Config { action: Some(_) } => true,
         Command::Rename(args) => args.help,
         _ => false,
@@ -419,17 +423,23 @@ fn compatible_parse_error(arguments: &[OsString]) -> Option<String> {
         },
         "config" => compatible_config_parse_error(&args),
         "rename" => compatible_rename_parse_error(&args),
-        "history" if args.iter().skip(1).any(|argument| argument != "--all") => {
-            let unexpected = args
-                .iter()
-                .skip(1)
-                .filter(|argument| argument.as_str() != "--all")
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ");
-            Some(format!(
-                "{ROOT_USAGE}\nonomedit: error: unrecognized arguments: {unexpected}"
-            ))
+        "history" => {
+            let mut unexpected = Vec::new();
+            let mut in_clear = false;
+            for argument in args.iter().skip(1) {
+                if !in_clear && argument == "clear" {
+                    in_clear = true;
+                } else if (!in_clear && argument == "--all") || (in_clear && argument == "--yes") {
+                } else {
+                    unexpected.push(argument.as_str());
+                }
+            }
+            (!unexpected.is_empty()).then(|| {
+                format!(
+                    "{ROOT_USAGE}\nonomedit: error: unrecognized arguments: {}",
+                    unexpected.join(" ")
+                )
+            })
         }
         "help" => root_unrecognized(&args, 2),
         "restore" => {
@@ -491,6 +501,9 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
     let mut index = 1;
     while index < args.len() {
         let raw_option = args[index].as_str();
+        if raw_option == "--" {
+            break;
+        }
         let (option, inline_value) = raw_option
             .split_once('=')
             .map_or((raw_option, None), |(option, value)| (option, Some(value)));
@@ -536,15 +549,18 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                 index += consumed;
             }
             "--exclude" => {
-                let mut value_index = index + 1;
                 if let Some(value) = inline_value {
                     if !EXCLUDE_TYPES.contains(&value) {
                         return Some(format!(
-                            "{RENAME_USAGE}\nomonedit rename: error: argument --exclude: invalid choice: {} (choose from 'f', 'file', 'd', 'dir', 'l', 'link', 'r', 'readonly', 'h', 'hidden', 's', 'system')",
+                            "{RENAME_USAGE}\nonomedit rename: error: argument --exclude: invalid choice: {} (choose from 'f', 'file', 'd', 'dir', 'l', 'link', 'r', 'readonly', 'h', 'hidden', 's', 'system')",
                             python_quote(value)
                         ));
                     }
-                } else if value_index == args.len() || args[value_index].starts_with('-') {
+                    index += 1;
+                    continue;
+                }
+                let mut value_index = index + 1;
+                if value_index == args.len() || args[value_index].starts_with('-') {
                     return Some(format!(
                         "{RENAME_USAGE}\nonomedit rename: error: argument --exclude: expected at least one argument"
                     ));
@@ -657,7 +673,7 @@ positional arguments:
 
 positional arguments:
   {bash,zsh,pwsh,fish,psc}
-                        目标 shell（bash / zsh / pwsh / fish）
+                        目标 shell（bash / zsh / pwsh / fish / psc）
 
 示例:
   onomedit completion bash > ~/.local/share/bash-completion/completions/onomedit
@@ -789,9 +805,10 @@ options:
 }
 
 fn localized_error(error: &impl std::fmt::Display) {
+    let text = translate_core_message(&error.to_string(), current());
     match current() {
-        Language::ZhCn => error_line!("错误: {error}"),
-        Language::EnUs => error_line!("Error: {error}"),
+        Language::ZhCn => error_line!("错误: {text}"),
+        Language::EnUs => error_line!("Error: {text}"),
     }
 }
 
@@ -815,7 +832,11 @@ fn localized_config_error(error: &config::ConfigError) {
 }
 
 fn localize_config_validation_message(message: &str) -> String {
-    match current() {
+    localize_config_validation_message_for_language(message, current())
+}
+
+fn localize_config_validation_message_for_language(message: &str, language: Language) -> String {
+    match language {
         Language::EnUs => match message {
             "需要布尔值（true/false/1/0）" => "expected a boolean (true/false/1/0)".into(),
             "subdirs_depth 必须是大于或等于 0 的整数" | "subdirs_depth must be an integer >= 0" => {
@@ -834,7 +855,7 @@ fn localize_config_validation_message(message: &str) -> String {
                 let (key, kind) = value.split_once(" 未知规则种类: ").unwrap();
                 format!(
                     "{key}: {}",
-                    current()
+                    language
                         .text("未知规则种类: {kind}")
                         .replace("{kind}", kind)
                 )
@@ -847,7 +868,7 @@ fn localize_config_validation_message(message: &str) -> String {
                 let (key, position) = value.split_once(" 未知插入位置: ").unwrap();
                 format!(
                     "{key}: {}",
-                    current()
+                    language
                         .text("未知插入位置: {position}")
                         .replace("{position}", position)
                 )
@@ -935,41 +956,11 @@ fn localized_pipeline_error(error: &PipelineError, language: Language) -> String
             message.pop();
             message
         }
-        PipelineError::Absolute(message) => localized_absolute_error(message, language),
-        PipelineError::Template(message) => message.clone(),
+        PipelineError::Absolute(message) => translate_core_message(message, language),
+        PipelineError::Template(message) => translate_core_message(message, language),
         PipelineError::EditFile(onomedit_core::edit_file::EditFileError::Io(error))
-        | PipelineError::Io(error) => error.to_string(),
+        | PipelineError::Io(error) => translate_core_message(&error.to_string(), language),
     }
-}
-
-fn localized_absolute_error(message: &str, language: Language) -> String {
-    let translate = |text: &str| {
-        if language == Language::ZhCn {
-            return text.to_owned();
-        }
-        CLI_TRANSLATIONS
-            .iter()
-            .find_map(|(source, translated)| (*source == text).then_some((*translated).to_owned()))
-            .unwrap_or_else(|| text.to_owned())
-    };
-    let Some(rest) = message.strip_prefix("第 ") else {
-        return translate(message);
-    };
-    let Some((line, rest)) = rest.split_once(" 行: ") else {
-        return translate(message);
-    };
-    let Some((paths, reason)) = rest.rsplit_once(": ") else {
-        return translate(message);
-    };
-    let Some((old, new)) = paths.split_once(" -> ") else {
-        return translate(message);
-    };
-    language
-        .text("第 {line} 行: {old} -> {new}: {reason}")
-        .replace("{line}", line)
-        .replace("{old}", old)
-        .replace("{new}", new)
-        .replace("{reason}", &translate(reason))
 }
 
 fn editor_error_text(error: &editor::EditorError) -> String {
@@ -1184,7 +1175,8 @@ fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
             }
         }
         Some(ConfigAction::SetEditor { command }) => {
-            match config::update_at(&config::config_path(), "editor", &command.join(" ")) {
+            let formatted = format_editor_command(&command);
+            match config::update_at(&config::config_path(), "editor", &formatted) {
                 Ok((settings, _)) => {
                     match current() {
                         Language::ZhCn => output_line!("编辑器已设置为: {}", settings.editor),
@@ -1215,8 +1207,17 @@ fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
 }
 
 fn compatible_config_set_error(key: &str, raw: &str, error: &config::ConfigError) -> String {
+    compatible_config_set_error_for_language(key, raw, error, current())
+}
+
+fn compatible_config_set_error_for_language(
+    key: &str,
+    raw: &str,
+    error: &config::ConfigError,
+    language: Language,
+) -> String {
     let value = raw.trim();
-    let english = current() == Language::EnUs;
+    let english = language == Language::EnUs;
     if matches!(error, config::ConfigError::UnknownKey(_)) {
         return if english {
             format!("Unknown configuration key '{key}'")
@@ -1325,46 +1326,98 @@ fn compatible_config_set_error(key: &str, raw: &str, error: &config::ConfigError
         };
     }
     match error {
-        config::ConfigError::InvalidValue(message) => {
-            let (english_text, chinese_text) = match message.as_str() {
-                "需要布尔值（true/false/1/0）" => (
-                    "expected a boolean (true/false/1/0)",
-                    "需要布尔值（true/false/1/0）",
-                ),
-                "sort_by must be one of default, name, path, mtime, ctime, size" => (
-                    "sort_by must be one of default, name, path, mtime, ctime, size",
-                    "sort_by 必须是以下值之一: default, name, path, mtime, ctime, size",
-                ),
-                "editor_timeout must be a finite number greater than 0" => (
-                    "editor_timeout must be a finite number greater than 0",
-                    "editor_timeout 必须是大于 0 的有限数值",
-                ),
-                "editor_timeout is out of range" => {
-                    ("editor_timeout is out of range", "editor_timeout 超出范围")
-                }
-                other if other.starts_with("unsupported legacy value for key ") => {
-                    let key = other
-                        .trim_start_matches("unsupported legacy value for key ")
-                        .trim_matches('\'');
-                    return if english {
-                        format!(
-                            "{key} contains an unsupported legacy value; update it with config set"
-                        )
-                    } else {
-                        format!("{key} 包含不支持的旧配置值；请使用 config set 更新")
-                    };
-                }
-                _ => {
-                    if let config::ConfigError::InvalidValue(message) = error {
-                        return localize_config_validation_message(message);
-                    }
-                    return error.to_string();
-                }
-            };
-            if english { english_text } else { chinese_text }.to_owned()
+        config::ConfigError::Io(io_error) => {
+            if english {
+                format!("Configuration I/O error: {io_error}")
+            } else {
+                format!("配置 I/O 错误: {io_error}")
+            }
         }
-        _ => error.to_string(),
+        config::ConfigError::Json(json_error) => {
+            if english {
+                format!("Configuration JSON error: {json_error}")
+            } else {
+                format!("配置 JSON 错误: {json_error}")
+            }
+        }
+        config::ConfigError::UnknownKey(_) => {
+            if english {
+                format!("Unknown configuration key '{key}'")
+            } else {
+                format!("未知配置键 '{key}'")
+            }
+        }
+        config::ConfigError::InvalidValue(message) => {
+            if let Some(legacy_key) = message.strip_prefix("unsupported legacy value for key ") {
+                let legacy_key = legacy_key.trim_matches('\'');
+                return if english {
+                    format!(
+                        "{legacy_key} contains an unsupported legacy value; update it with config set"
+                    )
+                } else {
+                    format!("{legacy_key} 包含不支持的旧配置值；请使用 config set 更新")
+                };
+            }
+            localize_config_validation_message_for_language(message, language)
+        }
     }
+}
+
+fn format_editor_command(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|part| quote_editor_arg(part, cfg!(windows)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn quote_editor_arg(arg: &str, windows: bool) -> String {
+    let needs_quoting = arg.is_empty()
+        || arg
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'') || (!windows && ch == '\\'));
+    if !needs_quoting {
+        return arg.to_owned();
+    }
+    if !windows {
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        for ch in arg.chars() {
+            if matches!(ch, '\\' | '"') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        return out;
+    }
+    if !arg.contains('"') {
+        return format!("\"{arg}\"");
+    }
+    if !arg.contains('\'') {
+        return format!("'{arg}'");
+    }
+    let mut out = String::with_capacity(arg.len() + 4);
+    let mut in_double = false;
+    for ch in arg.chars() {
+        if ch == '"' {
+            if in_double {
+                out.push('"');
+                in_double = false;
+            }
+            out.push_str("'\"'");
+        } else {
+            if !in_double {
+                out.push('"');
+                in_double = true;
+            }
+            out.push(ch);
+        }
+    }
+    if in_double {
+        out.push('"');
+    }
+    out
 }
 
 fn localized_rule_validation_error(raw: &str, english: bool) -> Option<String> {
@@ -1736,6 +1789,7 @@ fn print_result(result: &RenameResult, restoring: bool) -> i32 {
         }
     }
     for (old, new, error) in &result.failed {
+        let error = translate_core_message(error, current());
         match current() {
             Language::ZhCn => error_line!("失败: {} -> {}: {error}", old.display(), new.display()),
             Language::EnUs => {
@@ -1744,18 +1798,21 @@ fn print_result(result: &RenameResult, restoring: bool) -> i32 {
         }
     }
     for error in &result.log_errors {
+        let error = translate_core_message(error, current());
         match current() {
             Language::ZhCn => error_line!("日志写入失败: {error}"),
             Language::EnUs => error_line!("Log write failed: {error}"),
         }
     }
     for error in &result.state_errors {
+        let error = translate_core_message(error, current());
         match current() {
             Language::ZhCn => error_line!("撤销状态持久化失败: {error}"),
             Language::EnUs => error_line!("Failed to persist undo state: {error}"),
         }
     }
     for warning in &result.identity_warnings {
+        let warning = translate_core_message(warning, current());
         match current() {
             Language::ZhCn => error_line!("提示: {warning}"),
             Language::EnUs => error_line!("Warning: {warning}"),
@@ -1788,7 +1845,7 @@ fn command_restore(all: bool, partial: bool, yes: bool, settings: &Config) -> i3
         match edit_restore_lines(&snapshot, settings) {
             Ok(lines) => Some(lines),
             Err(error) => {
-                error_line!("{error}");
+                error_line!("{}", translate_core_message(&error, current()));
                 return 1;
             }
         }
@@ -2300,6 +2357,104 @@ mod tests {
                 ],
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn format_editor_command_requotes_whitespace_and_quotes_and_round_trips() {
+        assert_eq!(format_editor_command(&["nvim".into()]), "nvim");
+        assert_eq!(
+            format_editor_command(&["code".into(), "-w".into()]),
+            "code -w"
+        );
+        let parts = vec![
+            r"C:\Program Files\Notepad++\notepad++.exe".to_owned(),
+            "-multiInst".to_owned(),
+            String::new(),
+        ];
+        let formatted = format_editor_command(&parts);
+        assert_eq!(
+            formatted,
+            r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst """#
+        );
+        assert_eq!(editor::split_command(&formatted).unwrap(), parts);
+
+        // Windows & Unix embedded quote cases.
+        assert_eq!(quote_editor_arg(r#"a"b"#, true), r#"'a"b'"#);
+        assert_eq!(quote_editor_arg(r#"a"b'c"#, true), r#""a"'"'"b'c""#);
+        assert_eq!(quote_editor_arg(r#"a"b\c"#, false), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn compatible_parse_error_handles_history_clear_inline_exclude_and_double_dash() {
+        let history_clear_bad = compatible_parse_error(&[
+            OsString::from("history"),
+            OsString::from("clear"),
+            OsString::from("--bad"),
+        ])
+        .unwrap();
+        assert!(
+            history_clear_bad.ends_with("unrecognized arguments: --bad"),
+            "{history_clear_bad}"
+        );
+        assert!(!history_clear_bad.contains("clear --bad"));
+
+        let inline_bad =
+            compatible_parse_error(&[OsString::from("rename"), OsString::from("--exclude=bad")])
+                .unwrap();
+        assert!(
+            inline_bad.contains("onomedit rename: error:"),
+            "{inline_bad}"
+        );
+        assert!(!inline_bad.contains("omonedit"), "{inline_bad}");
+
+        // Valid inline --exclude=h followed by positional file and unknown flag must not misread file as choice.
+        assert!(
+            compatible_parse_error(&[
+                OsString::from("rename"),
+                OsString::from("--exclude=h"),
+                OsString::from("file.txt"),
+                OsString::from("--bogus"),
+            ])
+            .is_none()
+        );
+
+        // Option scanning stops at `--`.
+        assert!(
+            compatible_parse_error(&[
+                OsString::from("rename"),
+                OsString::from("--bogus"),
+                OsString::from("--"),
+                OsString::from("--path-type=bad"),
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn compatible_config_set_error_localizes_io_and_json_errors() {
+        let io_err = config::ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert_eq!(
+            compatible_config_set_error_for_language("editor", "vim", &io_err, Language::EnUs),
+            "Configuration I/O error: denied"
+        );
+        assert_eq!(
+            compatible_config_set_error_for_language("editor", "vim", &io_err, Language::ZhCn),
+            "配置 I/O 错误: denied"
+        );
+
+        let json_err =
+            config::ConfigError::Json(serde_json::from_str::<serde_json::Value>("{").unwrap_err());
+        assert!(
+            compatible_config_set_error_for_language("editor", "vim", &json_err, Language::EnUs)
+                .starts_with("Configuration JSON error: ")
+        );
+        assert!(
+            compatible_config_set_error_for_language("editor", "vim", &json_err, Language::ZhCn)
+                .starts_with("配置 JSON 错误: ")
         );
     }
 }

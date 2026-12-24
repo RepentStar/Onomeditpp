@@ -84,20 +84,40 @@ mod windows_clipboard {
         fn DragQueryFileW(drop: *mut c_void, file: u32, path: *mut u16, size: u32) -> u32;
     }
 
+    const OPEN_ATTEMPTS: usize = 5;
+    const OPEN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+    pub(super) fn open_with_retry(
+        attempts: usize,
+        delay: std::time::Duration,
+        mut try_open: impl FnMut() -> bool,
+    ) -> bool {
+        for attempt in 0..attempts {
+            if try_open() {
+                return true;
+            }
+            if attempt + 1 < attempts {
+                std::thread::sleep(delay);
+            }
+        }
+        false
+    }
+
     struct Clipboard;
 
     impl Clipboard {
         fn open(format: u32) -> Option<Self> {
-            // SAFETY: These calls do not retain the null owner and only query process-global clipboard state.
+            // SAFETY: IsClipboardFormatAvailable only queries process-global clipboard format availability.
             unsafe {
-                if IsClipboardFormatAvailable(format) == 0
-                    || OpenClipboard(std::ptr::null_mut()) == 0
-                {
-                    None
-                } else {
-                    Some(Self)
+                if IsClipboardFormatAvailable(format) == 0 {
+                    return None;
                 }
             }
+            open_with_retry(OPEN_ATTEMPTS, OPEN_RETRY_DELAY, || {
+                // SAFETY: Passing a null owner handle does not retain any window handle.
+                unsafe { OpenClipboard(std::ptr::null_mut()) != 0 }
+            })
+            .then_some(Self)
         }
     }
 
@@ -160,5 +180,31 @@ mod tests {
             parse_path_text("\"C:\\a b\\x.txt\" C:\\d\\y.txt"),
             ["C:\\a b\\x.txt", "C:\\d\\y.txt"]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_with_retry_handles_transient_contention_and_exhaustion() {
+        let mut calls = 0;
+        assert!(windows_clipboard::open_with_retry(
+            5,
+            std::time::Duration::ZERO,
+            || {
+                calls += 1;
+                calls == 3
+            },
+        ));
+        assert_eq!(calls, 3);
+
+        let mut exhausted = 0;
+        assert!(!windows_clipboard::open_with_retry(
+            5,
+            std::time::Duration::ZERO,
+            || {
+                exhausted += 1;
+                false
+            },
+        ));
+        assert_eq!(exhausted, 5);
     }
 }

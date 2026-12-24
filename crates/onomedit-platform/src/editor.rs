@@ -53,6 +53,10 @@ pub enum EditorError {
 }
 
 pub fn split_command(command: &str) -> Result<Vec<String>, EditorError> {
+    split_command_with_platform(command, cfg!(windows))
+}
+
+fn split_command_with_platform(command: &str, windows: bool) -> Result<Vec<String>, EditorError> {
     if command.trim().is_empty() {
         return Err(EditorError::EmptyCommand);
     }
@@ -60,13 +64,17 @@ pub fn split_command(command: &str) -> Result<Vec<String>, EditorError> {
     let mut current = String::new();
     let mut quote = None;
     let mut escaped = false;
+    let mut token_started = false;
     for ch in command.chars() {
-        if escaped && !cfg!(windows) {
+        if escaped && !windows {
             current.push(ch);
             escaped = false;
-        } else if ch == '\\' && !cfg!(windows) {
+            token_started = true;
+        } else if ch == '\\' && !windows && quote != Some('\'') {
             escaped = true;
+            token_started = true;
         } else if matches!(ch, '\'' | '"') {
+            token_started = true;
             if quote == Some(ch) {
                 quote = None;
             } else if quote.is_none() {
@@ -75,11 +83,13 @@ pub fn split_command(command: &str) -> Result<Vec<String>, EditorError> {
                 current.push(ch);
             }
         } else if ch.is_whitespace() && quote.is_none() {
-            if !current.is_empty() {
+            if token_started {
                 args.push(std::mem::take(&mut current));
+                token_started = false;
             }
         } else {
             current.push(ch);
+            token_started = true;
         }
     }
     if quote.is_some() {
@@ -87,14 +97,90 @@ pub fn split_command(command: &str) -> Result<Vec<String>, EditorError> {
     }
     if escaped {
         current.push('\\');
+        token_started = true;
     }
-    if !current.is_empty() {
+    if token_started {
         args.push(current);
     }
     if args.first().is_none_or(|arg| arg.trim().is_empty()) {
         return Err(EditorError::EmptyCommand);
     }
     Ok(args)
+}
+
+fn compute_deadline(started: Instant, timeout: Duration) -> Instant {
+    const MAX_WAIT: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+    started
+        .checked_add(timeout)
+        .or_else(|| started.checked_add(MAX_WAIT))
+        .unwrap_or(started)
+}
+
+fn has_explicit_wait_flag(arguments: &[String]) -> bool {
+    arguments
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-w" | "--wait" | "-W"))
+}
+
+fn is_transient_signature_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33)) {
+        return true;
+    }
+    false
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+    exited: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self {
+            child: Some(child),
+            exited: false,
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        if self.exited {
+            return Ok(None);
+        }
+        let status = self
+            .child
+            .as_mut()
+            .expect("child present while not exited")
+            .try_wait()?;
+        if status.is_some() {
+            self.exited = true;
+        }
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.exited {
+            if let Some(mut child) = self.child.take() {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                let _ = thread::Builder::new()
+                    .name("onomedit-reaper".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+        }
+    }
 }
 
 pub fn launch_and_wait(
@@ -109,14 +195,19 @@ pub fn launch_and_wait(
     let executable =
         resolve_command(&args[0]).ok_or_else(|| EditorError::NotFound(args[0].clone()))?;
     let started = Instant::now();
-    let deadline = started + timeout;
+    let deadline = compute_deadline(started, timeout);
     let mut process =
-        spawn(&executable, &args[1..], edit_path).map_err(|source| EditorError::Launch {
-            command: editor_command.into(),
-            source,
-        })?;
+        ChildGuard::new(spawn(&executable, &args[1..], edit_path).map_err(|source| {
+            EditorError::Launch {
+                command: editor_command.into(),
+                source,
+            }
+        })?);
     let foreground_process_editor = is_foreground_process_editor(&executable);
-    if !foreground_process_editor && (multi_tab || uses_save_polling(&executable)) {
+    let explicit_wait = !multi_tab && has_explicit_wait_flag(&args[1..]);
+    if !foreground_process_editor
+        && (multi_tab || (uses_save_polling(&executable) && !explicit_wait))
+    {
         if multi_tab {
             on_status("编辑器已启动（多标签模式），等待文件保存…");
         } else {
@@ -149,9 +240,15 @@ pub fn launch_and_wait(
             if !status.success() {
                 return Err(EditorError::Exit(status));
             }
+            let unchanged = match signature(edit_path) {
+                Ok(current) => current == original_signature,
+                Err(error) if is_transient_signature_error(&error) => true,
+                Err(error) => return Err(EditorError::Signature(error)),
+            };
             if !foreground_process_editor
+                && !explicit_wait
                 && started.elapsed() < QUICK_EXIT
-                && signature(edit_path)? == original_signature
+                && unchanged
             {
                 on_status("检测到启动器型编辑器，等待文件保存（超时后放弃）…");
                 return poll_save(
@@ -196,7 +293,7 @@ fn poll_save(
     path: &Path,
     original: Signature,
     deadline: Instant,
-    process: &mut Child,
+    process: &mut ChildGuard,
     on_status: &mut impl FnMut(&str),
 ) -> Result<(), EditorError> {
     loop {
@@ -206,7 +303,11 @@ fn poll_save(
                     return Err(EditorError::Exit(status));
                 }
             }
-            Ok(signature(path)? != original)
+            match signature(path) {
+                Ok(current) => Ok(current != original),
+                Err(error) if is_transient_signature_error(&error) => Ok(false),
+                Err(error) => Err(EditorError::Signature(error)),
+            }
         });
         match observed {
             Ok(true) => return Ok(()),
@@ -246,7 +347,9 @@ fn spawn(executable: &Path, arguments: &[String], edit_path: &Path) -> std::io::
     {
         return Command::new("cmd")
             .args(["/D", "/S", "/C"])
-            .raw_arg(windows_batch_command_line(executable, arguments, edit_path))
+            .raw_arg(windows_batch_command_line(
+                executable, arguments, edit_path,
+            )?)
             .spawn();
     }
     Command::new(executable)
@@ -260,7 +363,7 @@ fn windows_batch_command_line(
     executable: &Path,
     arguments: &[String],
     edit_path: &Path,
-) -> OsString {
+) -> std::io::Result<OsString> {
     let mut command = vec![b'"' as u16];
     let values = std::iter::once(executable.as_os_str())
         .chain(arguments.iter().map(OsStr::new))
@@ -269,27 +372,65 @@ fn windows_batch_command_line(
         if index > 0 {
             command.push(b' ' as u16);
         }
-        push_windows_argument(&mut command, value);
+        push_windows_argument(&mut command, value)?;
     }
     command.push(b'"' as u16);
-    OsString::from_wide(&command)
+    Ok(OsString::from_wide(&command))
 }
 
 #[cfg(windows)]
-fn push_windows_argument(command: &mut Vec<u16>, value: &OsStr) {
+fn is_cmd_meta(ch: u16) -> bool {
+    matches!(
+        ch,
+        0x20 // space
+        | 0x09 // tab
+        | 0x22 // "
+        | 0x26 // &
+        | 0x7c // |
+        | 0x3c // <
+        | 0x3e // >
+        | 0x5e // ^
+        | 0x28 // (
+        | 0x29 // )
+        | 0x25 // %
+        | 0x21 // !
+        | 0x3b // ;
+        | 0x2c // ,
+        | 0x3d // =
+    )
+}
+
+#[cfg(windows)]
+fn push_windows_argument(command: &mut Vec<u16>, value: &OsStr) -> std::io::Result<()> {
     let value: Vec<u16> = value.encode_wide().collect();
-    let quoted = value.is_empty() || value.iter().any(|ch| matches!(*ch, 0x20 | 0x09));
-    if quoted {
-        command.push(b'"' as u16);
+    if value.iter().any(|ch| matches!(*ch, 0x00 | 0x0a | 0x0d)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "batch command arguments must not contain CR, LF, or NUL",
+        ));
+    }
+    let quoted = value.is_empty() || value.iter().any(|ch| is_cmd_meta(*ch));
+    if !quoted {
+        command.extend_from_slice(&value);
+        return Ok(());
     }
 
-    let mut backslashes = 0;
+    command.push(b'"' as u16);
+    let mut backslashes = 0usize;
     for ch in value {
         if ch == b'\\' as u16 {
             backslashes += 1;
         } else if ch == b'"' as u16 {
-            command.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2 + 1));
-            command.push(ch);
+            command.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
+            command.push(b'"' as u16);
+            command.push(b'"' as u16);
+            backslashes = 0;
+        } else if ch == b'%' as u16 {
+            command.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
+            command.push(b'"' as u16);
+            command.push(b'^' as u16);
+            command.push(b'%' as u16);
+            command.push(b'"' as u16);
             backslashes = 0;
         } else {
             command.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
@@ -297,38 +438,101 @@ fn push_windows_argument(command: &mut Vec<u16>, value: &OsStr) {
             backslashes = 0;
         }
     }
-    command.extend(std::iter::repeat_n(
-        b'\\' as u16,
-        backslashes * if quoted { 2 } else { 1 },
-    ));
-    if quoted {
-        command.push(b'"' as u16);
+    command.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
+    command.push(b'"' as u16);
+    Ok(())
+}
+
+fn has_path_separator(command: &str) -> bool {
+    #[cfg(windows)]
+    {
+        command.contains('/') || command.contains('\\') || command.as_bytes().get(1) == Some(&b':')
+    }
+    #[cfg(not(windows))]
+    {
+        command.contains('/')
     }
 }
 
-fn resolve_command(command: &str) -> Option<PathBuf> {
-    let direct = PathBuf::from(command);
-    if direct.is_file() {
-        return Some(direct);
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
     }
-    let path = env::var_os("PATH")?;
-    #[cfg(windows)]
-    let extensions: Vec<String> = env::var("PATHEXT")
-        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(windows)]
+fn windows_pathext() -> Vec<String> {
+    let raw = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    let extensions: Vec<String> = raw
         .split(';')
+        .filter(|ext| !ext.is_empty())
         .map(str::to_owned)
         .collect();
-    for directory in env::split_paths(&path) {
-        let candidate = directory.join(command);
-        if candidate.is_file() {
+    if extensions.is_empty() {
+        [".COM", ".EXE", ".BAT", ".CMD"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    } else {
+        extensions
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_candidate(base: &Path, extensions: &[String]) -> Option<PathBuf> {
+    if base.extension().is_some() && is_executable_file(base) {
+        return Some(base.to_path_buf());
+    }
+    let stem = base.as_os_str();
+    for extension in extensions {
+        let mut candidate_os = stem.to_os_string();
+        candidate_os.push(extension);
+        let candidate = PathBuf::from(candidate_os);
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
+    }
+    None
+}
+
+fn resolve_command(command: &str) -> Option<PathBuf> {
+    if command.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let extensions = windows_pathext();
+    if has_path_separator(command) {
+        let direct = PathBuf::from(command);
         #[cfg(windows)]
-        for extension in &extensions {
-            let candidate = directory.join(format!("{command}{extension}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+        return resolve_windows_candidate(&direct, &extensions);
+        #[cfg(not(windows))]
+        return is_executable_file(&direct).then_some(direct);
+    }
+    let path = env::var_os("PATH")?;
+    for directory in env::split_paths(&path) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = directory.join(command);
+        #[cfg(windows)]
+        if let Some(resolved) = resolve_windows_candidate(&candidate, &extensions) {
+            return Some(resolved);
+        }
+        #[cfg(not(windows))]
+        if is_executable_file(&candidate) {
+            return Some(candidate);
         }
     }
     None
@@ -433,5 +637,86 @@ mod tests {
                 "{editor} should not be classified as a foreground terminal editor"
             );
         }
+    }
+
+    #[test]
+    fn split_command_handles_unix_single_quotes_and_empty_quoted_args() {
+        assert_eq!(
+            split_command_with_platform(r#"myeditor 'a\b' --title '' --empty """#, false).unwrap(),
+            ["myeditor", r"a\b", "--title", "", "--empty", ""]
+        );
+        assert_eq!(
+            split_command_with_platform(r#"myeditor "a\"b" c\ d"#, false).unwrap(),
+            ["myeditor", "a\"b", "c d"]
+        );
+        assert_eq!(
+            split_command_with_platform(r#"myeditor --title "" --alt ''"#, true).unwrap(),
+            ["myeditor", "--title", "", "--alt", ""]
+        );
+        assert!(matches!(
+            split_command_with_platform("\"\"", false),
+            Err(EditorError::EmptyCommand)
+        ));
+        assert!(matches!(
+            split_command_with_platform("''", true),
+            Err(EditorError::EmptyCommand)
+        ));
+    }
+
+    #[test]
+    fn compute_deadline_caps_huge_timeouts_without_panicking() {
+        let started = Instant::now();
+        for timeout in [Duration::from_secs_f64(1e15), Duration::MAX] {
+            let deadline = compute_deadline(started, timeout);
+            assert!(deadline > started);
+        }
+    }
+
+    #[test]
+    fn explicit_wait_flags_are_detected() {
+        for args in [
+            vec!["-w".to_owned()],
+            vec!["--wait".to_owned()],
+            vec!["-W".to_owned()],
+            vec!["--reuse-window".to_owned(), "-w".to_owned()],
+        ] {
+            assert!(has_explicit_wait_flag(&args), "{args:?}");
+        }
+        for args in [
+            Vec::<String>::new(),
+            vec!["--no-wait".to_owned()],
+            vec!["-x".to_owned()],
+        ] {
+            assert!(!has_explicit_wait_flag(&args), "{args:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_batch_command_line_quotes_metacharacters_and_rejects_control_chars() {
+        for bad in ["foo\nbar", "foo\rbar", "foo\0bar"] {
+            let err = windows_batch_command_line(
+                Path::new("C:\\bin\\edit.cmd"),
+                &[bad.to_owned()],
+                Path::new("C:\\tmp\\edit.txt"),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        let line = windows_batch_command_line(
+            Path::new("C:\\bin\\edit.cmd"),
+            &[
+                "a&b".to_owned(),
+                "a\"&calc".to_owned(),
+                "a%TEMP%b".to_owned(),
+            ],
+            Path::new("C:\\Users\\A&B\\edit.txt"),
+        )
+        .unwrap();
+        let text = line.to_string_lossy();
+        assert!(text.contains("\"a&b\""), "{text}");
+        assert!(text.contains("\"a\"\"&calc\""), "{text}");
+        assert!(text.contains("\"a\"^%\"TEMP\"^%\"b\""), "{text}");
+        assert!(text.contains("\"C:\\Users\\A&B\\edit.txt\""), "{text}");
     }
 }

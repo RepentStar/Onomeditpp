@@ -7,10 +7,31 @@ const BASH: &str = r#"# bash completion for onomedit
 # 安装到 ~/.bashrc:  source /path/to/onomedit.bash
 _onomedit()
 {
-    local cur prev
+    local cur prev i
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    # 值型选项的取值补全
+    if [ "${COMP_WORDS[1]}" = "rename" ] && [ "$COMP_CWORD" -ge 2 ]; then
+        case "$prev" in
+            --path-type) COMPREPLY=( $(compgen -W "@@PATH_TYPES@@" -- "$cur") ); return 0 ;;
+            --sort-by) COMPREPLY=( $(compgen -W "@@SORT_KEYS@@" -- "$cur") ); return 0 ;;
+            --exclude) COMPREPLY=( $(compgen -W "@@EXCLUDE_TYPES@@" -- "$cur") ); return 0 ;;
+            *) ;;
+        esac
+        if [[ "$cur" != -* ]]; then
+            for (( i = COMP_CWORD - 1; i >= 2; i-- )); do
+                if [[ "${COMP_WORDS[i]}" == -* ]]; then
+                    if [ "${COMP_WORDS[i]}" = "--exclude" ]; then
+                        COMPREPLY=( $(compgen -W "@@EXCLUDE_TYPES@@" -- "$cur") )
+                        return 0
+                    fi
+                    break
+                fi
+            done
+        fi
+    fi
 
     local comps
     if [ "$COMP_CWORD" -eq 1 ]; then
@@ -18,7 +39,7 @@ _onomedit()
     else
         case "${COMP_WORDS[1]}" in
         rename)
-            comps="--dry-run --no-editor --no-gitignore --absolute --multi-tab --reverse -r --recursive --timeout= --depth= --sort-by= --exclude= --path-type="
+            comps="--dry-run --no-editor --no-gitignore --absolute --multi-tab --reverse -r --recursive --timeout --depth --sort-by --exclude --path-type"
             ;;
 
         restore)
@@ -33,26 +54,30 @@ _onomedit()
             ;;
 
         help)
-            comps="@@COMMANDS@@"
-            ;;
-        config)
-            case "$prev" in
-                set) comps="@@CONFIG_KEYS@@" ;;
-                *)    comps="set set-editor reset" ;;
-            esac
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                comps="@@COMMANDS@@"
+            fi
             ;;
 
-            *) comps="" ;;
+        completion)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                comps="bash zsh pwsh fish psc"
+            fi
+            ;;
+
+        config)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                comps="set set-editor reset"
+            elif [ "${COMP_WORDS[2]}" = "set" ] && [ "$COMP_CWORD" -eq 3 ]; then
+                comps="@@CONFIG_KEYS@@"
+            elif [ "${COMP_WORDS[2]}" = "set" ] && [ "$COMP_CWORD" -eq 4 ] && [ "${COMP_WORDS[3]}" = "language" ]; then
+                comps="zh-CN en-US"
+            fi
+            ;;
+
+        *) comps="" ;;
         esac
     fi
-
-    # 值型选项的取值补全
-    case "$prev" in
-        --path-type) COMPREPLY=( $(compgen -W "@@PATH_TYPES@@" -- "$cur") ); return 0 ;;
-        --sort-by) COMPREPLY=( $(compgen -W "@@SORT_KEYS@@" -- "$cur") ); return 0 ;;
-        --exclude) COMPREPLY=( $(compgen -W "@@EXCLUDE_TYPES@@" -- "$cur") ); return 0 ;;
-        *) ;;
-    esac
 
     if [ -n "$comps" ]; then
         COMPREPLY=( $(compgen -W "$comps" -- "$cur") )
@@ -60,7 +85,7 @@ _onomedit()
     return 0
 }
 
-complete -o default -F _onomedit onomedit onomedit-cli onomedit-cli.exe
+complete -o default -F _onomedit onomedit onomedit.exe onomedit-cli onomedit-cli.exe
 "#;
 
 const ZSH: &str = r#"#compdef onomedit
@@ -101,7 +126,7 @@ _onomedit() {
                 '--depth=[目录搜索深度]:层级' \
                 '--path-type=[路径类型]:类型:(@@PATH_TYPES@@)' \
                 '--sort-by=[重命名顺序]:键:(@@SORT_KEYS@@)' \
-                '--exclude=[排除类型]:类型:(@@EXCLUDE_TYPES@@)' \
+                '*--exclude=[排除类型]:类型:(@@EXCLUDE_TYPES@@)' \
                 '*:文件:_files'
             ;;
         restore)
@@ -115,13 +140,29 @@ _onomedit() {
             fi
             ;;
         config)
-            _arguments -s                 'set:设置配置项'                 'set-editor:设置编辑器'                 'reset:重置默认配置'
+            local -a config_actions
+            config_actions=(
+                'set:设置配置项'
+                'set-editor:设置编辑器'
+                'reset:重置默认配置'
+            )
+            if (( CURRENT == 3 )); then
+                _describe -t actions 'config 操作' config_actions
+            elif [[ "$words[3]" == set ]]; then
+                if (( CURRENT == 4 )); then
+                    _values '配置键' @@CONFIG_KEYS@@
+                elif (( CURRENT == 5 )) && [[ "$words[4]" == language ]]; then
+                    _values '语言' zh-CN en-US
+                fi
+            fi
             ;;
         completion)
             _arguments -s '1:shell:(bash zsh pwsh fish psc)'
             ;;
         help)
-            _values 'topic' completion config gui help history rename restore version
+            if (( CURRENT == 3 )); then
+                _values 'topic' completion config gui help history rename restore version
+            fi
             ;;
     esac
 }
@@ -156,19 +197,27 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
       } else {
           $tokens.Count - 1
       }
+      $argIdx = $prevIdx + 1
       $last = if ($prevIdx -ge 0) { $tokens[$prevIdx] } else { '' }
-      for ($i = $prevIdx; $i -gt 1; $i--) {
-          if ($tokens[$i].StartsWith('-')) {
-              if ($tokens[$i] -eq '--exclude') { $last = '--exclude' }
-              break
+      if ($cmd -eq 'rename' -and -not $wordToComplete.StartsWith('-')) {
+          for ($i = $prevIdx; $i -gt 1; $i--) {
+              if ($tokens[$i].StartsWith('-')) {
+                  if ($tokens[$i] -eq '--exclude') { $last = '--exclude' }
+                  break
+              }
           }
       }
       if ($cmd -eq 'config' -and $tokens.Count -gt 2 -and $tokens[2] -eq 'set') {
-          '@@CONFIG_KEYS@@'.Split(' ') | Where-Object { $_ -like "$wordToComplete*" } |
-              ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+          if ($argIdx -eq 3) {
+              '@@CONFIG_KEYS@@'.Split(' ') | Where-Object { $_ -like "$wordToComplete*" } |
+                  ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+          } elseif ($argIdx -eq 4 -and $tokens[3] -eq 'language') {
+              'zh-CN','en-US' | Where-Object { $_ -like "$wordToComplete*" } |
+                  ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+          }
           return
       }
-      if ($valueMap.ContainsKey($last)) {
+      if ($cmd -eq 'rename' -and $valueMap.ContainsKey($last) -and -not $wordToComplete.StartsWith('-')) {
           $valueMap[$last] | Where-Object { $_ -like "$wordToComplete*" } |
               ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
           return
@@ -186,10 +235,10 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
               if ($tokens.Count -gt 2 -and $tokens[2] -eq 'clear') { $candidates = '--yes' }
               else { $candidates = '--all','clear' }
           }
-          'config'  { $candidates = 'set','set-editor','reset' }
-          'completion' { $candidates = 'bash','zsh','pwsh','fish','psc' }
-          'help'    { $candidates = '@@COMMANDS@@'.Split(' ') }
-          default   { $candidates = @() }
+          'config'     { if ($argIdx -eq 2) { $candidates = 'set','set-editor','reset' } }
+          'completion' { if ($argIdx -eq 2) { $candidates = 'bash','zsh','pwsh','fish','psc' } }
+          'help'       { if ($argIdx -eq 2) { $candidates = '@@COMMANDS@@'.Split(' ') } }
+          default      { $candidates = @() }
       }
 @@TWO_SPACES@@
       $candidates | Where-Object { $_ -like "$wordToComplete*" } |
@@ -210,32 +259,33 @@ complete -c onomedit -f -n '__fish_use_subcommand' -a 'rename'
 complete -c onomedit -f -n '__fish_use_subcommand' -a 'restore'
 complete -c onomedit -f -n '__fish_use_subcommand' -a 'version'
 
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l dry-run -d '--dry-run'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l no-editor -d '--no-editor'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l no-gitignore -d '包含 Git 忽略的路径'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l absolute -d '使用绝对路径编辑（仅适用于 full）'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l multi-tab -d '--multi-tab'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l reverse -d '--reverse'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l recursive -d '递归匹配通配符'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -s r -d '递归匹配通配符'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l path-type -x -a 'full name stem ext' -d 'path-type'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l sort-by -x -a 'default name path mtime ctime size' -d 'sort-by'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l exclude -x -a 'f file d dir l link r readonly h hidden s system' -d 'exclude'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l timeout -r -d 'timeout'
-complete -c onomedit -f -n '__fish_seen_subcommand_from rename' -l depth -r -d 'depth'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l dry-run -d '--dry-run'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l no-editor -d '--no-editor'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l no-gitignore -d '包含 Git 忽略的路径'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l absolute -d '使用绝对路径编辑（仅适用于 full）'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l multi-tab -d '--multi-tab'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l reverse -d '--reverse'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l recursive -d '递归匹配通配符'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -s r -d '递归匹配通配符'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l path-type -x -a 'full name stem ext' -d 'path-type'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l sort-by -x -a 'default name path mtime ctime size' -d 'sort-by'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l exclude -x -a 'f file d dir l link r readonly h hidden s system' -d 'exclude'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l timeout -r -d 'timeout'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l depth -r -d 'depth'
 
 complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l all -d '--all'
 complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l partial -d '--partial'
 complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l yes -d '--yes'
 
 complete -c onomedit -f -n '__fish_seen_subcommand_from history; and not __fish_seen_subcommand_from clear' -l all -d '--all'
-complete -c onomedit -f -n '__fish_seen_subcommand_from history; and not __fish_seen_subcommand_from clear' -a 'clear' -d '清空历史'
+complete -c onomedit -f -n '__fish_seen_subcommand_from history; and not __fish_seen_subcommand_from clear; and __fish_is_nth_token 2' -a 'clear' -d '清空历史'
 complete -c onomedit -f -n '__fish_seen_subcommand_from history; and __fish_seen_subcommand_from clear' -l yes -d '跳过清空确认'
 
-
-complete -c onomedit -f -n '__fish_seen_subcommand_from config' -a 'set set-editor reset'
-complete -c onomedit -f -n '__fish_seen_subcommand_from completion' -a 'bash zsh pwsh fish psc'
-complete -c onomedit -f -n '__fish_seen_subcommand_from help' -a 'completion config gui help history rename restore version'
+complete -c onomedit -f -n '__fish_seen_subcommand_from config; and __fish_is_nth_token 2' -a 'set set-editor reset'
+complete -c onomedit -f -n '__fish_seen_subcommand_from config; and __fish_seen_subcommand_from set; and __fish_is_nth_token 3' -a '@@CONFIG_KEYS@@'
+complete -c onomedit -f -n '__fish_seen_subcommand_from config; and __fish_seen_subcommand_from set; and __fish_seen_subcommand_from language; and __fish_is_nth_token 4' -a 'zh-CN en-US'
+complete -c onomedit -f -n '__fish_seen_subcommand_from completion; and __fish_is_nth_token 2' -a 'bash zsh pwsh fish psc'
+complete -c onomedit -f -n '__fish_seen_subcommand_from help; and __fish_is_nth_token 2' -a 'completion config gui help history rename restore version'
 "#;
 
 const PSC: &str = r#"# PSCompletions completion for onomedit
@@ -245,8 +295,6 @@ const PSC: &str = r#"# PSCompletions completion for onomedit
 
 Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, onomedit-cli.exe -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-
-    [Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.Utf8Encoding]::new()
 
     # 已敲入的完成参数；不含正在补全的半截词，由 prevIdx 处理。
     $tokens = $commandAst.CommandElements | ForEach-Object { $_.Extent.Text }
@@ -323,8 +371,28 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
     } else {
         $tokens.Count - 1
     }
+    $argIdx = $prevIdx + 1
     $last = if ($prevIdx -ge 0) { $tokens[$prevIdx] } else { '' }
-    if ($valueMap.ContainsKey($last)) {
+    if ($cmd -eq 'rename' -and -not $wordToComplete.StartsWith('-')) {
+        for ($i = $prevIdx; $i -gt 1; $i--) {
+            if ($tokens[$i].StartsWith('-')) {
+                if ($tokens[$i] -eq '--exclude') { $last = '--exclude' }
+                break
+            }
+        }
+    }
+    if ($cmd -eq 'config' -and $tokens.Count -gt 2 -and $tokens[2] -eq 'set') {
+        if ($argIdx -eq 3) {
+            '@@CONFIG_KEYS@@'.Split(' ') | Where-Object { $_ -like "$wordToComplete*" } |
+                ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+        } elseif ($argIdx -eq 4 -and $tokens[3] -eq 'language') {
+            @(@{ name='zh-CN'; tip='简体中文' }, @{ name='en-US'; tip='English' }) |
+                Where-Object { $_.name -like "$wordToComplete*" } |
+                ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.name, $_.name, 'ParameterValue', $_.tip) }
+        }
+        return
+    }
+    if ($cmd -eq 'rename' -and $valueMap.ContainsKey($last) -and -not $wordToComplete.StartsWith('-')) {
         $valueMap[$last] | Where-Object { $_.name -like "$wordToComplete*" } |
             ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.name, $_.name, 'ParameterValue', $_.tip) }
         return
@@ -342,15 +410,27 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
                 $candidates = @(@{ name='--all'; tip='查看全部历史' }, @{ name='clear'; tip='清空历史' })
             }
         }
-        'config'     { $candidates = @(@{ name='set'; tip='设置配置项' }, @{ name='set-editor'; tip='设置编辑器' }, @{ name='reset'; tip='重置默认配置' }) }
-        'completion' { $candidates = @(
-            @{ name='bash'; tip='生成 bash 补全' }
-            @{ name='zsh'; tip='生成 zsh 补全' }
-            @{ name='pwsh'; tip='生成 pwsh 补全' }
-            @{ name='fish'; tip='生成 fish 补全' }
-            @{ name='psc'; tip='生成 psc 补全' }
-        ) }
-        'help'       { $candidates = $commands }
+        'config'     {
+            if ($argIdx -eq 2) {
+                $candidates = @(@{ name='set'; tip='设置配置项' }, @{ name='set-editor'; tip='设置编辑器' }, @{ name='reset'; tip='重置默认配置' })
+            }
+        }
+        'completion' {
+            if ($argIdx -eq 2) {
+                $candidates = @(
+                    @{ name='bash'; tip='生成 bash 补全' }
+                    @{ name='zsh'; tip='生成 zsh 补全' }
+                    @{ name='pwsh'; tip='生成 pwsh 补全' }
+                    @{ name='fish'; tip='生成 fish 补全' }
+                    @{ name='psc'; tip='生成 psc 补全' }
+                )
+            }
+        }
+        'help'       {
+            if ($argIdx -eq 2) {
+                $candidates = $commands
+            }
+        }
         default      { $candidates = @() }
     }
 
@@ -358,6 +438,180 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
         ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.name, $_.name, 'ParameterValue', $_.tip) }
 }
 "#;
+
+const EN_REPLACEMENTS: &[(&str, &str)] = &[
+    (
+        "# 生成: onomedit completion bash",
+        "# Generate with: onomedit completion bash",
+    ),
+    (
+        "# 安装到 ~/.bashrc:  source /path/to/onomedit.bash",
+        "# Install in ~/.bashrc:  source /path/to/onomedit.bash",
+    ),
+    (
+        "# 生成: onomedit completion zsh",
+        "# Generate with: onomedit completion zsh",
+    ),
+    (
+        "# 安装: 放到 fpath, 如 ~/.zfunc/_onomedit, 并确保 ~/.zfunc 在 fpath 中",
+        "# Install in fpath, for example ~/.zfunc/_onomedit; ensure ~/.zfunc is in fpath",
+    ),
+    ("#       然后 compinit.", "#       Then run compinit."),
+    (
+        "# 生成: onomedit completion pwsh",
+        "# Generate with: onomedit completion pwsh",
+    ),
+    (
+        "# 安装: 把下面内容写入 $PROFILE (或单独文件后在 profile 中 . 或 Import)",
+        "# Install by adding this content to $PROFILE, or dot-source/import a separate file",
+    ),
+    (
+        "# 已敲入的参数（不含最后一个补全中的词）",
+        "# Entered arguments, excluding the word currently being completed",
+    ),
+    (
+        "# 已知子命令；只有完整命中才视为子命令。否则视为第一级补全——CommandElements",
+        "# A command is recognized only on a full match; otherwise complete top-level commands.",
+    ),
+    (
+        "# 会把正在补全的半截词也算作元素，直接取 $tokens[1] 会让一级子命令补全失效。",
+        "# CommandElements includes the partial word; using $tokens[1] directly breaks top-level completion.",
+    ),
+    (
+        "# 值型选项的取值补全",
+        "# Complete values for value-taking options",
+    ),
+    (
+        "# 值型选项的取值",
+        "# Value candidates for value-taking options",
+    ),
+    (
+        "# 当前补全目标前一个参数（用于值型选项）",
+        "# Previous argument for value-taking options",
+    ),
+    (
+        "# 生成: onomedit completion fish",
+        "# Generate with: onomedit completion fish",
+    ),
+    (
+        "# 安装到 ~/.config/fish/completions/onomedit.fish",
+        "# Install in ~/.config/fish/completions/onomedit.fish",
+    ),
+    (
+        "# 生成: onomedit completion psc",
+        "# Generate with: onomedit completion psc",
+    ),
+    (
+        "# 用法: 配合 PSCompletions 模块（候选带 tip 提示）。把本脚本存为独立文件后在",
+        "# Usage: use with the PSCompletions module, which shows candidate tips. Save as a separate file and",
+    ),
+    (
+        "#       $PROFILE 中 . 加载，或按 PSCompletions 的做法放置为补全文件。",
+        "#       dot-source it in $PROFILE or install it as a PSCompletions file.",
+    ),
+    (
+        "# 已敲入的完成参数；不含正在补全的半截词，由 prevIdx 处理。",
+        "# Entered arguments, excluding the partial word handled by prevIdx.",
+    ),
+    (
+        "# 仅当 $tokens[1] 完整命中已知子命令才视为子命令；否则视为第一级补全——",
+        "# Recognize a command only on a full match; otherwise complete top-level commands.",
+    ),
+    (
+        "# CommandElements 会把正在补全的半截词也算作元素，直接取 $tokens[1] 会让",
+        "# CommandElements includes the partial word; using $tokens[1] directly breaks",
+    ),
+    ("# 一级子命令补全失效。", "# top-level command completion."),
+    ("# 子命令候选（带 tip）", "# Command candidates with tips"),
+    (
+        "# 值型选项 -> 取值候选（带 tip）",
+        "# Value-taking options and their value candidates with tips",
+    ),
+    (
+        "# rename 子命令的选项候选（带 tip）；布尔选项与值型选项",
+        "# rename option candidates with tips: flags and value-taking options",
+    ),
+    (
+        "# 值型选项判断：末位已是完成选项看末位；末位是正补的取值则看前一个。",
+        "# For value-taking options, inspect the last token or its preceding option.",
+    ),
+    ("跳过编辑器直接重命名", "Rename directly without an editor"),
+    (
+        "包含 Git 忽略的路径",
+        "Include Git-ignored paths for this invocation",
+    ),
+    ("多标签编辑器适配", "Adapt to multi-tab editors"),
+    ("编辑器等待超时（秒）", "Editor wait timeout (seconds)"),
+    ("目录搜索深度（层级）", "Directory search depth (levels)"),
+    ("排除的类型", "Excluded types"),
+    ("用编辑器筛选日志行", "Select log entries in the editor"),
+    ("生成 shell 补全脚本", "Generate a shell completion script"),
+    ("查看/设置配置", "View or change configuration"),
+    ("启动图形界面", "Start the graphical interface"),
+    ("显示帮助信息", "Show help"),
+    ("查看重命名日志", "View rename history"),
+    ("编辑器模式批量重命名", "Batch rename in editor mode"),
+    ("恢复重命名", "Restore renames"),
+    ("版本信息", "Version information"),
+    ("设置配置项", "Set a configuration value"),
+    ("设置编辑器", "Set the editor command"),
+    ("重置默认配置", "Reset configuration defaults"),
+    ("onomedit 子命令", "onomedit commands"),
+    ("config 操作", "config actions"),
+    ("配置键", "config key"),
+    ("简体中文", "Simplified Chinese"),
+    ("语言", "language"),
+    ("预览不执行", "Preview without applying"),
+    ("跳过编辑器", "Skip the editor"),
+    (
+        "使用绝对路径编辑（仅适用于 full）",
+        "Edit absolute paths (requires full)",
+    ),
+    ("多标签编辑器", "Multi-tab editor"),
+    ("反转排序顺序", "Reverse sort order"),
+    ("反转顺序", "Reverse order"),
+    ("编辑器等待超时", "Editor wait timeout"),
+    ("目录搜索深度", "Directory search depth"),
+    ("路径类型", "Path type"),
+    ("重命名顺序", "Rename order"),
+    ("排除类型", "Excluded path types"),
+    ("秒", "seconds"),
+    ("层级", "levels"),
+    ("类型", "type"),
+    ("键", "key"),
+    ("查看全部历史", "View all history"),
+    ("跳过清空确认", "Skip clear confirmation"),
+    ("清空历史", "Clear history"),
+    ("操作", "action"),
+    ("恢复全部历史", "Restore all history"),
+    ("编辑器筛选日志行", "Select log entries in the editor"),
+    ("跳过恢复确认", "Skip restore confirmation"),
+    ("生成 bash 补全", "Generate bash completions"),
+    ("生成 zsh 补全", "Generate zsh completions"),
+    ("生成 pwsh 补全", "Generate pwsh completions"),
+    ("生成 fish 补全", "Generate fish completions"),
+    ("生成 psc 补全", "Generate psc completions"),
+    (
+        "相对当前位置的完整路径",
+        "Full path relative to the current location",
+    ),
+    ("完整文件名", "File name"),
+    ("不含扩展名", "File name without extension"),
+    ("仅扩展名", "Extension only"),
+    ("默认", "Default"),
+    ("名称", "Name"),
+    ("路径", "Path"),
+    ("修改时间", "Modified time"),
+    ("创建时间", "Creation time"),
+    ("大小", "Size"),
+    ("文件", "File"),
+    ("目录", "Directory"),
+    ("链接", "Link"),
+    ("只读", "Read-only"),
+    ("隐藏", "Hidden"),
+    ("系统", "System"),
+    ("递归匹配通配符", "Match globs recursively"),
+];
 
 pub fn generate(shell: &str) -> Option<String> {
     let script = match shell {
@@ -386,232 +640,13 @@ pub fn generate(shell: &str) -> Option<String> {
     if current() == Language::ZhCn {
         return Some(script);
     }
-    let replacements = [
-        ("跳过编辑器直接重命名", "Rename directly without an editor"),
-        (
-            "包含 Git 忽略的路径",
-            "Include Git-ignored paths for this invocation",
-        ),
-        ("多标签编辑器适配", "Adapt to multi-tab editors"),
-        ("编辑器等待超时（秒）", "Editor wait timeout (seconds)"),
-        ("目录搜索深度（层级）", "Directory search depth (levels)"),
-        ("排除的类型", "Excluded types"),
-        ("用编辑器筛选日志行", "Select log entries in the editor"),
-        ("生成 shell 补全脚本", "Generate a shell completion script"),
-        ("查看/设置配置", "View or change configuration"),
-        ("启动图形界面", "Start the graphical interface"),
-        ("显示帮助信息", "Show help"),
-        ("查看重命名日志", "View rename history"),
-        ("编辑器模式批量重命名", "Batch rename in editor mode"),
-        ("恢复重命名", "Restore renames"),
-        ("版本信息", "Version information"),
-        ("设置配置项", "Set a configuration value"),
-        ("设置编辑器", "Set the editor command"),
-        ("重置默认配置", "Reset configuration defaults"),
-        (
-            "# 生成: onomedit completion bash",
-            "# Generate with: onomedit completion bash",
-        ),
-        (
-            "# 安装到 ~/.bashrc:  source /path/to/onomedit.bash",
-            "# Install in ~/.bashrc:  source /path/to/onomedit.bash",
-        ),
-        (
-            "# 生成: onomedit completion zsh",
-            "# Generate with: onomedit completion zsh",
-        ),
-        (
-            "# 安装: 放到 fpath, 如 ~/.zfunc/_onomedit, 并确保 ~/.zfunc 在 fpath 中",
-            "# Install in fpath, for example ~/.zfunc/_onomedit; ensure ~/.zfunc is in fpath",
-        ),
-        ("#       然后 compinit.", "#       Then run compinit."),
-        (
-            "# 生成: onomedit completion pwsh",
-            "# Generate with: onomedit completion pwsh",
-        ),
-        (
-            "# 安装: 把下面内容写入 $PROFILE (或单独文件后在 profile 中 . 或 Import)",
-            "# Install by adding this content to $PROFILE, or dot-source/import a separate file",
-        ),
-        (
-            "# 已敲入的参数（不含最后一个补全中的词）",
-            "# Entered arguments, excluding the word currently being completed",
-        ),
-        (
-            "# 已知子命令；只有完整命中才视为子命令。否则视为第一级补全——CommandElements",
-            "# A command is recognized only on a full match; otherwise complete top-level commands.",
-        ),
-        (
-            "# 会把正在补全的半截词也算作元素，直接取 $tokens[1] 会让一级子命令补全失效。",
-            "# CommandElements includes the partial word; using $tokens[1] directly breaks top-level completion.",
-        ),
-        (
-            "# 值型选项的取值补全",
-            "# Complete values for value-taking options",
-        ),
-        (
-            "# 值型选项的取值",
-            "# Value candidates for value-taking options",
-        ),
-        (
-            "# 当前补全目标前一个参数（用于值型选项）",
-            "# Previous argument for value-taking options",
-        ),
-        (
-            "#       当前补全目标前一个参数（用于值型选项）",
-            "#       Previous argument for value-taking options",
-        ),
-        (
-            "# 生成: onomedit completion fish",
-            "# Generate with: onomedit completion fish",
-        ),
-        (
-            "# 安装到 ~/.config/fish/completions/onomedit.fish",
-            "# Install in ~/.config/fish/completions/onomedit.fish",
-        ),
-        (
-            "# 生成: onomedit completion psc",
-            "# Generate with: onomedit completion psc",
-        ),
-        (
-            "# 用法: 配合 PSCompletions 模块（候选带 tip 提示）。把本脚本存为独立文件后在",
-            "# Usage: use with the PSCompletions module, which shows candidate tips. Save as a separate file and",
-        ),
-        (
-            "#       $PROFILE 中 . 加载，或按 PSCompletions 的做法放置为补全文件。",
-            "#       dot-source it in $PROFILE or install it as a PSCompletions file.",
-        ),
-        (
-            "# 已敲入的完成参数；不含正在补全的半截词，由 prevIdx 处理。",
-            "# Entered arguments, excluding the partial word handled by prevIdx.",
-        ),
-        (
-            "# 仅当 $tokens[1] 完整命中已知子命令才视为子命令；否则视为第一级补全——",
-            "# Recognize a command only on a full match; otherwise complete top-level commands.",
-        ),
-        (
-            "# CommandElements 会把正在补全的半截词也算作元素，直接取 $tokens[1] 会让",
-            "# CommandElements includes the partial word; using $tokens[1] directly breaks",
-        ),
-        ("# 一级子命令补全失效。", "# top-level command completion."),
-        ("# 子命令候选（带 tip）", "# Command candidates with tips"),
-        (
-            "# 值型选项 -> 取值候选（带 tip）",
-            "# Value-taking options and their value candidates with tips",
-        ),
-        (
-            "# rename 子命令的选项候选（带 tip）；布尔选项与值型选项",
-            "# rename option candidates with tips: flags and value-taking options",
-        ),
-        (
-            "# 值型选项判断：末位已是完成选项看末位；末位是正补的取值则看前一个。",
-            "# For value-taking options, inspect the last token or its preceding option.",
-        ),
-        (
-            "# 当前补全目标前一个参数（用于值型选项）",
-            "# Previous argument for value-taking options",
-        ),
-        (
-            "# 仅当 $tokens[1] 完整命中已知子命令才视为子命令；否则视为第一级补全——",
-            "# Recognize a command only on a full match; otherwise complete top-level commands.",
-        ),
-        (
-            "# 生成 shell 补全脚本",
-            "Generate a shell completion script",
-        ),
-        ("# 查看/设置配置", "View or change configuration"),
-        ("# 启动图形界面", "Start the graphical interface"),
-        ("# 显示帮助信息", "Show help"),
-        ("# 查看重命名日志", "View rename history"),
-        ("# 编辑器模式批量重命名", "Batch rename in editor mode"),
-        ("# 恢复重命名", "Restore renames"),
-        ("# 版本信息", "Version information"),
-        (
-            "# 值型选项的取值补全",
-            "# Complete values for value-taking options",
-        ),
-        ("onomedit 子命令", "onomedit commands"),
-        ("预览不执行", "Preview without applying"),
-        ("跳过编辑器", "Skip the editor"),
-        (
-            "使用绝对路径编辑（仅适用于 full）",
-            "Edit absolute paths (requires full)",
-        ),
-        ("多标签编辑器", "Multi-tab editor"),
-        ("反转顺序", "Reverse order"),
-        ("编辑器等待超时", "Editor wait timeout"),
-        ("目录搜索深度", "Directory search depth"),
-        ("路径类型", "Path type"),
-        ("重命名顺序", "Rename order"),
-        ("排除类型", "Excluded path types"),
-        ("秒", "seconds"),
-        ("层级", "levels"),
-        ("类型", "type"),
-        ("键", "key"),
-        ("查看全部历史", "View all history"),
-        ("跳过清空确认", "Skip clear confirmation"),
-        ("清空历史", "Clear history"),
-        ("操作", "action"),
-        ("恢复全部历史", "Restore all history"),
-        ("编辑器筛选日志行", "Select log entries in the editor"),
-        ("跳过恢复确认", "Skip restore confirmation"),
-        ("查看/设置配置", "View or change configuration"),
-        ("设置配置项", "Set a configuration value"),
-        ("设置编辑器", "Set the editor command"),
-        ("重置默认配置", "Reset configuration defaults"),
-        ("生成 bash 补全", "Generate bash completions"),
-        ("生成 zsh 补全", "Generate zsh completions"),
-        ("生成 pwsh 补全", "Generate pwsh completions"),
-        ("生成 fish 补全", "Generate fish completions"),
-        ("生成 psc 补全", "Generate psc completions"),
-        (
-            "相对当前位置的完整路径",
-            "Full path relative to the current location",
-        ),
-        ("完整文件名", "File name"),
-        ("不含扩展名", "File name without extension"),
-        ("仅扩展名", "Extension only"),
-        ("默认", "Default"),
-        ("名称", "Name"),
-        ("路径", "Path"),
-        ("修改时间", "Modified time"),
-        ("创建时间", "Creation time"),
-        ("大小", "Size"),
-        ("文件", "File"),
-        ("目录", "Directory"),
-        ("链接", "Link"),
-        ("只读", "Read-only"),
-        ("隐藏", "Hidden"),
-        ("系统", "System"),
-        ("递归匹配通配符", "Match globs recursively"),
-        ("跳过编辑器直接重命名", "Rename directly without an editor"),
-        ("多标签编辑器适配", "Adapt to multi-tab editors"),
-        ("反转排序顺序", "Reverse sort order"),
-        ("编辑器等待超时（秒）", "Editor wait timeout (seconds)"),
-        ("目录搜索深度（层级）", "Directory search depth (levels)"),
-        ("重命名顺序", "Rename order"),
-        ("排除的类型", "Excluded types"),
-        ("递归匹配通配符", "Match globs recursively"),
-        ("生成 shell 补全脚本", "Generate a shell completion script"),
-    ];
-    let mut replacements = replacements;
+    let mut replacements = EN_REPLACEMENTS.to_vec();
     replacements.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
     Some(
         replacements
             .into_iter()
             .fold(script, |text, (from, to)| text.replace(from, to)),
     )
-}
-
-pub fn usage() -> &'static str {
-    match current() {
-        Language::ZhCn => {
-            "示例:\n  onomedit completion bash > ~/.local/share/bash-completion/completions/onomedit\n  onomedit completion zsh  > ~/.zfunc/_onomedit\n  onomedit completion pwsh > \"$HOME\\Documents\\PowerShell\\onomedit.ps1\"\n  onomedit completion fish > ~/.config/fish/completions/onomedit.fish\n  onomedit completion psc  > \"$HOME\\Documents\\PowerShell\\onomedit.psc.ps1\""
-        }
-        Language::EnUs => {
-            "Examples:\n  onomedit completion bash > ~/.local/share/bash-completion/completions/onomedit\n  onomedit completion zsh  > ~/.zfunc/_onomedit\n  onomedit completion pwsh > \"$HOME\\Documents\\PowerShell\\onomedit.ps1\"\n  onomedit completion fish > ~/.config/fish/completions/onomedit.fish\n  onomedit completion psc  > \"$HOME\\Documents\\PowerShell\\onomedit.psc.ps1\""
-        }
-    }
 }
 
 #[cfg(test)]
@@ -647,11 +682,33 @@ mod tests {
         assert!(bash.contains(
             "history)\n            case \"$prev\" in\n                clear) comps=\"--yes\""
         ));
+        assert!(bash.contains("completion)\n            if [ \"$COMP_CWORD\" -eq 2 ]; then"));
+        assert!(bash.contains("help)\n            if [ \"$COMP_CWORD\" -eq 2 ]; then"));
+        assert!(bash.contains("--timeout --depth --sort-by --exclude --path-type"));
+        assert!(!bash.contains("--path-type="));
+        assert!(bash.contains(
+            "complete -o default -F _onomedit onomedit onomedit.exe onomedit-cli onomedit-cli.exe"
+        ));
+
         let zsh = generate("zsh").unwrap();
         assert!(zsh.contains("1:操作:(clear)"));
         assert!(zsh.contains("--yes[跳过清空确认]"));
+        assert!(zsh.contains("*--exclude="));
+        assert!(zsh.contains("_describe -t actions 'config 操作' config_actions"));
+        assert!(zsh.contains("if (( CURRENT == 4 )); then"));
+        assert!(zsh.contains("if (( CURRENT == 3 )); then\n                _values 'topic'"));
+
         let pwsh = generate("pwsh").unwrap();
         assert!(pwsh.contains("$tokens[2] -eq 'clear'"));
+        assert!(pwsh.contains("Register-ArgumentCompleter -Native"));
+        assert!(pwsh.contains("-CommandName onomedit, onomedit.exe"));
+        assert!(pwsh.contains("$prevIdx = if ($tokens.Count -gt 1 -and $tokens[-1] -eq $wordToComplete -and $wordToComplete -ne '')"));
+        assert!(pwsh.contains("$tokens.Count - 2"));
+        assert!(pwsh.contains("$last = if ($prevIdx -ge 0) { $tokens[$prevIdx] } else { '' }"));
+        assert!(pwsh.contains("if ($argIdx -eq 3)"));
+        assert!(pwsh.contains("elseif ($argIdx -eq 4 -and $tokens[3] -eq 'language')"));
+        assert!(pwsh.contains("if ($cmd -eq 'rename' -and -not $wordToComplete.StartsWith('-'))"));
+
         let fish = generate("fish").unwrap();
         assert!(fish.contains("-a 'clear' -d '"));
         assert!(fish.contains(
@@ -659,23 +716,38 @@ mod tests {
         ));
         assert!(!fish.contains("__fish_seen_subcommand_from history' -l all"));
         assert!(fish.contains("__fish_seen_subcommand_from clear' -l yes"));
+        assert!(!fish.contains("-f -n '__fish_seen_subcommand_from rename'"));
+        assert!(fish.contains("__fish_is_nth_token 2"));
+        assert!(fish.contains("__fish_is_nth_token 3"));
+        assert!(fish.contains("__fish_is_nth_token 4"));
+
         let psc = generate("psc").unwrap();
         assert!(psc.contains("name='clear'; tip='"));
         assert!(psc.contains("name='--yes'; tip='"));
-        for value in ["full", "name", "stem", "ext", "mtime", "readonly", "system"] {
-            assert!(bash.contains(value));
-        }
-        let pwsh = generate("pwsh").unwrap();
-        assert!(pwsh.contains("Register-ArgumentCompleter -Native"));
-        assert!(pwsh.contains("-CommandName onomedit, onomedit.exe"));
-        assert!(pwsh.contains("$prevIdx = if ($tokens.Count -gt 1 -and $tokens[-1] -eq $wordToComplete -and $wordToComplete -ne '')"));
-        assert!(pwsh.contains("$tokens.Count - 2"));
-        assert!(pwsh.contains("$last = if ($prevIdx -ge 0) { $tokens[$prevIdx] } else { '' }"));
-        let psc = generate("psc").unwrap();
         assert!(psc.contains("Register-ArgumentCompleter -CommandName onomedit, onomedit.exe"));
         assert!(!psc.contains("Register-ArgumentCompleter -Native"));
+        assert!(!psc.contains("[Console]::InputEncoding"));
+        assert!(!psc.contains("OutputEncoding"));
         assert!(psc.contains("tip='生成 shell 补全脚本'"));
         assert!(psc.contains("tip='编辑器模式批量重命名'"));
         assert!(psc.contains("tip='相对当前位置的完整路径'"));
+        assert!(psc.contains("if ($argIdx -eq 3)"));
+        assert!(psc.contains("if ($cmd -eq 'rename' -and -not $wordToComplete.StartsWith('-'))"));
+    }
+
+    #[test]
+    fn en_replacements_has_no_duplicates_or_dead_entries() {
+        let mut seen = std::collections::HashSet::new();
+        let all_templates = [BASH, ZSH, PWSH, FISH, PSC].join("\n");
+        for (source, _) in EN_REPLACEMENTS {
+            assert!(
+                seen.insert(*source),
+                "duplicate EN_REPLACEMENTS key: {source}"
+            );
+            assert!(
+                all_templates.contains(source),
+                "dead EN_REPLACEMENTS key not found in any template: {source}"
+            );
+        }
     }
 }
