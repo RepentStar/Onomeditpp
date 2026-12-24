@@ -221,8 +221,8 @@
     {
       "name": "completion_bash",
       "args": ["completion", "bash"],
-      "stdout_len": 3145,
-      "stdout_fnv1a64": "d453095e4614ca1b"
+      "stdout_len": 3216,
+      "stdout_fnv1a64": "698c690665de6646"
     },
     {
       "name": "completion_zsh",

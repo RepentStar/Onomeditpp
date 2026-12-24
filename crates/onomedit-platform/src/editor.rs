@@ -339,6 +339,9 @@ fn observe_before_deadline<T>(
     result
 }
 
+#[cfg(windows)]
+const WINDOWS_BATCH_CMD_ARGS: [&str; 4] = ["/V:OFF", "/D", "/S", "/C"];
+
 fn spawn(executable: &Path, arguments: &[String], edit_path: &Path) -> std::io::Result<Child> {
     #[cfg(windows)]
     if executable
@@ -346,7 +349,7 @@ fn spawn(executable: &Path, arguments: &[String], edit_path: &Path) -> std::io::
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
     {
         return Command::new("cmd")
-            .args(["/D", "/S", "/C"])
+            .args(WINDOWS_BATCH_CMD_ARGS)
             .raw_arg(windows_batch_command_line(
                 executable, arguments, edit_path,
             )?)
@@ -703,12 +706,14 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
+        assert_eq!(WINDOWS_BATCH_CMD_ARGS, ["/V:OFF", "/D", "/S", "/C"]);
         let line = windows_batch_command_line(
             Path::new("C:\\bin\\edit.cmd"),
             &[
                 "a&b".to_owned(),
                 "a\"&calc".to_owned(),
                 "a%TEMP%b".to_owned(),
+                "a!TEMP!b".to_owned(),
             ],
             Path::new("C:\\Users\\A&B\\edit.txt"),
         )
@@ -717,6 +722,7 @@ mod tests {
         assert!(text.contains("\"a&b\""), "{text}");
         assert!(text.contains("\"a\"\"&calc\""), "{text}");
         assert!(text.contains("\"a\"^%\"TEMP\"^%\"b\""), "{text}");
+        assert!(text.contains("\"a!TEMP!b\""), "{text}");
         assert!(text.contains("\"C:\\Users\\A&B\\edit.txt\""), "{text}");
     }
 }

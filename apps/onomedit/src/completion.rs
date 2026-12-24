@@ -47,10 +47,11 @@ _onomedit()
             ;;
 
         history)
-            case "$prev" in
-                clear) comps="--yes" ;;
-                *) comps="--all clear" ;;
-            esac
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                comps="--all clear"
+            elif [ "$COMP_CWORD" -eq 3 ] && [ "$prev" = "clear" ]; then
+                comps="--yes"
+            fi
             ;;
 
         help)
@@ -680,8 +681,9 @@ mod tests {
         }
         let bash = generate("bash").unwrap();
         assert!(bash.contains(
-            "history)\n            case \"$prev\" in\n                clear) comps=\"--yes\""
+            "history)\n            if [ \"$COMP_CWORD\" -eq 2 ]; then\n                comps=\"--all clear\"\n            elif [ \"$COMP_CWORD\" -eq 3 ] && [ \"$prev\" = \"clear\" ]; then\n                comps=\"--yes\"\n            fi"
         ));
+        assert!(!bash.contains("*) comps=\"--all clear\""));
         assert!(bash.contains("completion)\n            if [ \"$COMP_CWORD\" -eq 2 ]; then"));
         assert!(bash.contains("help)\n            if [ \"$COMP_CWORD\" -eq 2 ]; then"));
         assert!(bash.contains("--timeout --depth --sort-by --exclude --path-type"));

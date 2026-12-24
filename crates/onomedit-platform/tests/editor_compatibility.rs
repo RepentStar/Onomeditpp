@@ -693,3 +693,50 @@ fn windows_batch_metacharacters_in_paths_and_args_do_not_inject_commands() {
     assert!(!sentinel.exists(), "cmd metacharacter injection occurred!");
     assert!(fs::read_to_string(&edit_path).unwrap().contains("saved"));
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_batch_arguments_preserve_exclamation_vars_without_delayed_expansion() {
+    let _environment_guard = ENVIRONMENT_LOCK.lock().expect("lock process environment");
+    let fake_editor = test_editor();
+    let root = tempfile::tempdir().unwrap();
+    let edit_path = root.path().join("edit.txt");
+    fs::write(&edit_path, "line1\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&edit_path).unwrap();
+
+    let script = root.path().join("wrap.cmd");
+    fs::write(
+        &script,
+        format!("@echo off\r\n\"{}\" %*\r\n", fake_editor.display()),
+    )
+    .unwrap();
+
+    let previous = std::env::var_os("ONOMEDIT_DELAYED_TEST");
+    unsafe {
+        std::env::set_var("ONOMEDIT_DELAYED_TEST", "expanded");
+    }
+    let command = format!(
+        "{} set 1 a!ONOMEDIT_DELAYED_TEST!b",
+        command_arg(&script.to_string_lossy())
+    );
+    let result = onomedit_platform::editor::launch_and_wait(
+        &command,
+        &edit_path,
+        before,
+        false,
+        Duration::from_secs(5),
+        |_| {},
+    );
+    unsafe {
+        match previous {
+            Some(value) => std::env::set_var("ONOMEDIT_DELAYED_TEST", value),
+            None => std::env::remove_var("ONOMEDIT_DELAYED_TEST"),
+        }
+    }
+
+    result.expect("batch wrapper with !VAR! argument should succeed");
+    assert_eq!(
+        fs::read_to_string(&edit_path).unwrap(),
+        "a!ONOMEDIT_DELAYED_TEST!b\n"
+    );
+}
