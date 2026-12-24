@@ -123,17 +123,18 @@ fn has_explicit_wait_flag(arguments: &[String]) -> bool {
 }
 
 fn is_transient_signature_error(error: &std::io::Error) -> bool {
-    if matches!(
+    let common = matches!(
         error.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-    ) {
-        return true;
-    }
+    );
     #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(32 | 33)) {
-        return true;
+    {
+        common || matches!(error.raw_os_error(), Some(32 | 33))
     }
-    false
+    #[cfg(not(windows))]
+    {
+        common
+    }
 }
 
 struct ChildGuard {
