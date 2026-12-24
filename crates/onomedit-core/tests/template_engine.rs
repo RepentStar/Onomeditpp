@@ -660,3 +660,24 @@ fn integers_and_sequences_support_arbitrary_decimal_precision() {
         ["-9223372036854775809", "-9223372036854775811"]
     );
 }
+
+#[test]
+fn urldecode_rejects_multibyte_and_plus_escapes_without_panicking() {
+    for bad in [
+        "${urldecode(\"%中\")}",
+        "${urldecode(\"50%折扣.jpg\")}",
+        "${urldecode(\"%+a\")}",
+        "${urldecode(\"%a\")}",
+        "${urldecode(\"%\")}",
+        "${urldecode(\"%ZZ\")}",
+    ] {
+        let error = evaluate(&[bad, "plain"]).unwrap_err();
+        assert_eq!(error.message, "invalid URL escape", "{bad}");
+    }
+    let error = evaluate(&["${urldecode(\"%FF\")}", "plain"]).unwrap_err();
+    assert_eq!(error.message, "URL escape is not UTF-8");
+    assert_eq!(
+        evaluate(&["${urldecode(\"%E4%B8%AD%20a\")}", "plain"]).unwrap()[0],
+        "中 a"
+    );
+}

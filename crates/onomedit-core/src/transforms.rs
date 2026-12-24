@@ -18,12 +18,11 @@ pub fn title(text: &str) -> String {
     let mut previous_is_cased = false;
     let mut output = String::with_capacity(text.len());
     for ch in text.chars() {
-        let mapping = if previous_is_cased {
-            unicode_case_mapping::to_lowercase(ch).to_vec()
+        if previous_is_cased {
+            push_mapping(&mut output, ch, &unicode_case_mapping::to_lowercase(ch));
         } else {
-            unicode_case_mapping::to_titlecase(ch).to_vec()
-        };
-        push_mapping(&mut output, ch, &mapping);
+            push_mapping(&mut output, ch, &unicode_case_mapping::to_titlecase(ch));
+        }
         previous_is_cased = is_cased(ch);
     }
     output
@@ -51,24 +50,28 @@ fn push_mapping(output: &mut String, original: char, mapping: &[u32]) {
     );
 }
 
+pub(crate) fn fullwidth_char(ch: char) -> char {
+    match ch {
+        ' ' => '\u{3000}',
+        '!'..='~' => char::from_u32(ch as u32 + 0xfee0).unwrap_or(ch),
+        _ => ch,
+    }
+}
+
+pub(crate) fn halfwidth_char(ch: char) -> char {
+    match ch {
+        '\u{3000}' => ' ',
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
+        _ => ch,
+    }
+}
+
 pub fn fullwidth(text: &str) -> String {
-    text.chars()
-        .map(|ch| match ch {
-            ' ' => '\u{3000}',
-            '!'..='~' => char::from_u32(ch as u32 + 0xfee0).unwrap_or(ch),
-            _ => ch,
-        })
-        .collect()
+    text.chars().map(fullwidth_char).collect()
 }
 
 pub fn halfwidth(text: &str) -> String {
-    text.chars()
-        .map(|ch| match ch {
-            '\u{3000}' => ' ',
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
-            _ => ch,
-        })
-        .collect()
+    text.chars().map(halfwidth_char).collect()
 }
 
 pub fn url_decode(text: &str) -> String {
@@ -78,7 +81,7 @@ pub fn url_decode(text: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+            && let (Some(high), Some(low)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
         {
             decoded.push(high * 16 + low);
             i += 3;
@@ -90,7 +93,7 @@ pub fn url_decode(text: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn hex(value: u8) -> Option<u8> {
+pub(crate) fn hex_nibble(value: u8) -> Option<u8> {
     match value {
         b'0'..=b'9' => Some(value - b'0'),
         b'a'..=b'f' => Some(value - b'a' + 10),

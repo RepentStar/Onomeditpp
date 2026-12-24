@@ -31,6 +31,17 @@ impl Identity {
             reparse_tag: u32::try_from(*reparse_tag).ok()?,
         })
     }
+
+    pub(crate) fn is_dir(self) -> bool {
+        #[cfg(any(windows, unix))]
+        {
+            self.kind == 0o040000
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            self.kind != 0
+        }
+    }
 }
 
 pub(crate) fn is_redirect(metadata: &Metadata) -> bool {
@@ -78,7 +89,11 @@ pub(crate) fn identity(path: &Path, follow: bool) -> io::Result<Identity> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     };
-    let tag = windows::file_tag(&file)?;
+    let tag = if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        windows::file_tag(&file)?
+    } else {
+        0
+    };
     let kind = if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag == 0xA000_000C {
         0o120000
     } else if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
@@ -139,6 +154,73 @@ pub(crate) fn log_options(options: &mut OpenOptions) {
         windows::flags(options, false);
         options.share_mode(FILE_SHARE_READ);
     }
+}
+
+pub(crate) fn log_read_options(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        windows::flags(options, false);
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn path_is_case_insensitive(path: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let owned;
+    let target = if path.is_absolute() {
+        path
+    } else {
+        owned = std::env::current_dir().unwrap_or_default().join(path);
+        &owned
+    };
+    let start = target.parent().unwrap_or(target);
+    for ancestor in start.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(guard) = cache.lock()
+            && let Some(&insensitive) = guard.get(ancestor)
+        {
+            return insensitive;
+        }
+        let Ok(c_path) = CString::new(ancestor.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // SAFETY: c_path owns a valid NUL-terminated buffer for the duration of the call.
+        let result = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        if result == 0 || result == 1 {
+            let insensitive = result == 0;
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= 4096 {
+                    guard.clear();
+                }
+                guard.insert(ancestor.to_path_buf(), insensitive);
+            }
+            return insensitive;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn path_is_case_insensitive(_path: &Path) -> bool {
+    false
 }
 
 pub(crate) struct LockedFile {

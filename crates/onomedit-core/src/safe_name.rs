@@ -21,11 +21,19 @@ pub fn sanitize_name(name: &str, replacement: &str) -> String {
     if cleaned.is_empty() {
         return replacement.to_owned();
     }
-    let stem = cleaned.split('.').next().unwrap_or(cleaned);
-    if RESERVED.iter().any(|v| stem.eq_ignore_ascii_case(v)) {
+    if is_windows_device_name(cleaned) {
         format!("_{cleaned}")
     } else {
         cleaned.to_owned()
+    }
+}
+
+pub(crate) fn sanitize_non_empty(name: &str, replacement: &str) -> String {
+    let sanitized = sanitize_name(name, replacement);
+    if sanitized.is_empty() {
+        replacement.to_owned()
+    } else {
+        sanitized
     }
 }
 
@@ -47,7 +55,18 @@ fn path_entry_exists(path: &Path) -> bool {
 }
 
 pub(crate) fn numbered_path(target: &Path, number: u64) -> PathBuf {
+    numbered_path_for(target, number, false)
+}
+
+pub(crate) fn numbered_path_for(target: &Path, number: u64, is_dir: bool) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    if is_dir {
+        let name = target
+            .file_name()
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return parent.join(format!("{name} ({number})"));
+    }
     let stem = target
         .file_stem()
         .map(|v| v.to_string_lossy().into_owned())
@@ -59,7 +78,6 @@ pub(crate) fn numbered_path(target: &Path, number: u64) -> PathBuf {
     parent.join(format!("{stem} ({number}){suffix}"))
 }
 
-#[cfg(windows)]
 pub(crate) fn is_windows_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     RESERVED
@@ -85,6 +103,33 @@ mod tests {
         assert_eq!(sanitize_name("CON.txt", "_"), "_CON.txt");
         assert_eq!(sanitize_name("...", "_"), "_");
         assert_eq!(sanitize_name("", "_"), "");
+    }
+
+    #[test]
+    fn sanitizes_extended_windows_device_names_and_trailing_spaces() {
+        for (input, expected) in [
+            ("CONIN$", "_CONIN$"),
+            ("conout$.txt", "_conout$.txt"),
+            ("COM¹", "_COM¹"),
+            ("com².log", "_com².log"),
+            ("LPT³.txt", "_LPT³.txt"),
+            ("CON .txt", "_CON .txt"),
+            ("nul  .txt", "_nul  .txt"),
+        ] {
+            assert_eq!(sanitize_name(input, "_"), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn numbered_path_for_preserves_dots_in_directory_names() {
+        assert_eq!(
+            numbered_path_for(Path::new("parent/v1.2"), 1, true),
+            PathBuf::from("parent/v1.2 (1)")
+        );
+        assert_eq!(
+            numbered_path_for(Path::new("parent/v1.2"), 1, false),
+            PathBuf::from("parent/v1 (1).2")
+        );
     }
 
     #[test]

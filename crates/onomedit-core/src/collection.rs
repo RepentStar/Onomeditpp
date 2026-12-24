@@ -469,7 +469,7 @@ pub fn path_key(path: &Path) -> String {
         }
     }
     let key = normalized.to_string_lossy().into_owned();
-    if cfg!(windows) {
+    if cfg!(windows) || crate::native_move::path_is_case_insensitive(&normalized) {
         key.to_lowercase()
     } else {
         key

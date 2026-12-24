@@ -169,7 +169,7 @@ impl CompiledBatch {
 
 pub fn compile_batch(lines: &[String]) -> Result<CompiledBatch, TemplateError> {
     let mut rows = Vec::with_capacity(lines.len());
-    let mut seq_defs: HashMap<String, (BigInt, usize, BigInt, usize, usize)> = HashMap::new();
+    let mut seq_defs: HashMap<String, (BigInt, usize, BigInt)> = HashMap::new();
     let mut has_expressions = false;
     for (ri, line) in lines.iter().enumerate() {
         let row = ri + 1;
@@ -640,7 +640,7 @@ fn integer_text(value: &BigInt, row: usize) -> Result<String, TemplateError> {
 }
 fn collect_seq(
     e: &Expr,
-    defs: &mut HashMap<String, (BigInt, usize, BigInt, usize, usize)>,
+    defs: &mut HashMap<String, (BigInt, usize, BigInt)>,
     row: usize,
 ) -> Result<(), TemplateError> {
     if let Expr::Call(f, args) = e {
@@ -664,7 +664,7 @@ fn collect_seq(
                 "width",
             )?;
             let step = seq_int(args, "step", 3).unwrap_or_else(|| 1.into());
-            if let Some((a, b, c, _, _)) = defs.get(&name) {
+            if let Some((a, b, c)) = defs.get(&name) {
                 if (a, *b, c) != (&start, width, &step) {
                     return Err(TemplateError::new(
                         row,
@@ -674,7 +674,7 @@ fn collect_seq(
                     ));
                 }
             } else {
-                defs.insert(name, (start, width, step, row, 1));
+                defs.insert(name, (start, width, step));
             }
         }
     }
@@ -918,30 +918,12 @@ fn evaluate_call(
                 }
                 "title" => bounded_python_title(text, row)?,
                 "trim" => text.trim().to_owned(),
-                "fullwidth" => collect_bounded(
-                    text.chars().map(|c| {
-                        if ('!'..='~').contains(&c) {
-                            char::from_u32(c as u32 + 0xFEE0).unwrap()
-                        } else if c == ' ' {
-                            '　'
-                        } else {
-                            c
-                        }
-                    }),
-                    row,
-                )?,
-                "halfwidth" => collect_bounded(
-                    text.chars().map(|c| {
-                        if ('！'..='～').contains(&c) {
-                            char::from_u32(c as u32 - 0xFEE0).unwrap()
-                        } else if c == '　' {
-                            ' '
-                        } else {
-                            c
-                        }
-                    }),
-                    row,
-                )?,
+                "fullwidth" => {
+                    collect_bounded(text.chars().map(crate::transforms::fullwidth_char), row)?
+                }
+                "halfwidth" => {
+                    collect_bounded(text.chars().map(crate::transforms::halfwidth_char), row)?
+                }
                 _ => url_decode(text)?,
             };
             check_output(result.chars().count(), result.len(), row)?;
@@ -1436,21 +1418,22 @@ fn python_regex_fold(character: char) -> char {
 }
 fn url_decode(s: &str) -> Result<String, TemplateError> {
     let b = s.as_bytes();
-    let mut o = Vec::new();
+    let mut o = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
-            if i + 2 >= b.len() {
+            if i + 2 >= b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit() {
                 return Err(TemplateError::new(1, 1, 1, "invalid URL escape"));
             }
-            o.push(
-                u8::from_str_radix(&s[i + 1..i + 3], 16)
-                    .map_err(|_| TemplateError::new(1, 1, 1, "invalid URL escape"))?,
-            );
-            i += 3
+            let high = crate::transforms::hex_nibble(b[i + 1])
+                .ok_or_else(|| TemplateError::new(1, 1, 1, "invalid URL escape"))?;
+            let low = crate::transforms::hex_nibble(b[i + 2])
+                .ok_or_else(|| TemplateError::new(1, 1, 1, "invalid URL escape"))?;
+            o.push((high << 4) | low);
+            i += 3;
         } else {
             o.push(b[i]);
-            i += 1
+            i += 1;
         }
     }
     String::from_utf8(o).map_err(|_| TemplateError::new(1, 1, 1, "URL escape is not UTF-8"))

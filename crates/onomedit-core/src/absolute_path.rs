@@ -236,6 +236,12 @@ pub(crate) fn key(path: &Path) -> PathBuf {
     if let Some(path) = path.to_str() {
         return PathBuf::from(path.replace('/', "\\").to_lowercase());
     }
+    #[cfg(target_os = "macos")]
+    if crate::native_move::path_is_case_insensitive(path)
+        && let Some(text) = path.to_str()
+    {
+        return PathBuf::from(text.to_lowercase());
+    }
     path.to_owned()
 }
 

@@ -138,6 +138,22 @@ impl<T: Into<PathBuf>> From<T> for PathItem {
     }
 }
 
+pub(crate) fn join_name_target(dir: &Path, name: &str, sanitize: bool) -> std::io::Result<PathBuf> {
+    if sanitize {
+        Ok(dir.join(crate::safe_name::sanitize_non_empty(name, "_")))
+    } else if name.is_empty()
+        || matches!(name, "." | "..")
+        || name.ends_with(std::path::is_separator)
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "目标文件名不能为空或指向目录",
+        ))
+    } else {
+        Ok(dir.join(name))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

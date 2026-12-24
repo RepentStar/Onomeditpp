@@ -1,11 +1,11 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::native_move::{
-    Identity, LockedFile, check_log_file, entry_identity, lock_log, log_options,
+    Identity, LockedFile, check_log_file, entry_identity, lock_log, log_options, log_read_options,
 };
 
 pub const SEPARATOR: &str = "<-->";
@@ -342,11 +342,7 @@ impl RenameLogger {
     }
 
     fn read_undo_bytes(&self) -> io::Result<Option<Vec<u8>>> {
-        let bytes = read_optional(&self.undo_path)?;
-        if bytes.is_some() {
-            drop(open_log(&self.undo_path, false)?);
-        }
-        Ok(bytes)
+        read_optional(&self.undo_path)
     }
 
     fn read_undo_state(&self) -> io::Result<UndoState> {
@@ -492,12 +488,9 @@ impl RenameLogger {
         &self,
         pairs: &[(PathBuf, PathBuf)],
     ) -> io::Result<(Vec<Option<Identity>>, Vec<String>)> {
-        let sidecar_exists = match fs::symlink_metadata(&self.identity_path) {
-            Ok(_) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
-        };
-        if !sidecar_exists {
+        let Some(bytes) = read_optional(&self.identity_path)
+            .map_err(|error| io::Error::new(error.kind(), format!("身份侧车无法读取: {error}")))?
+        else {
             return Ok((
                 vec![None; pairs.len()],
                 if pairs.is_empty() {
@@ -506,9 +499,13 @@ impl RenameLogger {
                     vec!["日志没有身份侧车，按路径兼容恢复".to_owned()]
                 },
             ));
-        }
-        let contents = fs::read_to_string(&self.identity_path)
-            .map_err(|error| io::Error::new(error.kind(), format!("身份侧车无法读取: {error}")))?;
+        };
+        let contents = String::from_utf8(bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("身份侧车无法读取: {error}"),
+            )
+        })?;
         let mut records = Vec::<(PathBuf, PathBuf, Option<Identity>)>::new();
         for line in contents.lines().filter(|line| !line.is_empty()) {
             let parsed: io::Result<(PathBuf, PathBuf, Option<Identity>)> = (|| {
@@ -598,16 +595,9 @@ impl RenameLogger {
         let mut last = lock_log(open_log(&self.last_path, false)?)?;
         let error = Some(open_log(&self.error_path, true)?);
         let mut history = open_log(&self.history_path, true)?;
-        // Validate the sidecar before resetting logs. When creating one, mark
-        // existing path-only records explicitly before archiving or appending.
-        let identity_exists = match fs::symlink_metadata(&self.identity_path) {
-            Ok(_) => {
-                drop(open_log(&self.identity_path, true)?);
-                true
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
-        };
+        // Validate existing undo state and identity sidecar before archiving, rotating, or resetting.
+        drop(open_existing_log(&self.undo_path)?);
+        let identity_exists = open_existing_log(&self.identity_path)?.is_some();
         let (legacy_history, legacy_last) = if identity_exists {
             (Vec::new(), Vec::new())
         } else {
@@ -616,6 +606,9 @@ impl RenameLogger {
                 read_pairs_checked(&self.last_path)?,
             )
         };
+        if reset {
+            self.prepare_new_session()?;
+        }
         if history.metadata()?.len() > ROTATE_BYTES {
             drop(history);
             self.rotate()?;
@@ -637,7 +630,6 @@ impl RenameLogger {
             }
         }
         if reset {
-            self.prepare_new_session()?;
             last.file.set_len(0)?;
             self.finish_new_session()?;
         } else {
@@ -867,7 +859,7 @@ fn parse_undo_state(bytes: Option<&[u8]>) -> io::Result<UndoState> {
 }
 
 fn write_undo_state(log_dir: &Path, path: &Path, state: &UndoState) -> io::Result<()> {
-    drop(open_log(path, false)?);
+    drop(open_existing_log(path)?);
     let mut json = serde_json::to_vec_pretty(state)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     json.push(b'\n');
@@ -878,6 +870,20 @@ fn write_undo_state(log_dir: &Path, path: &Path, state: &UndoState) -> io::Resul
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+fn open_existing_log(path: &Path) -> io::Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    log_read_options(&mut options);
+    match options.open(path) {
+        Ok(file) => {
+            check_log_file(&file)?;
+            Ok(Some(file))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn open_log(path: &Path, append: bool) -> io::Result<File> {
@@ -894,13 +900,39 @@ fn open_log(path: &Path, append: bool) -> io::Result<File> {
     Ok(file)
 }
 
+pub(crate) fn check_target_log_safety(target: &Path) -> io::Result<()> {
+    let text = target
+        .to_str()
+        .ok_or_else(|| io::Error::other("路径无法编码为 UTF-8"))?;
+    if text.contains(['\0', '\r', '\n']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "目标路径包含换行符或 NUL，无法安全写入日志",
+        ));
+    }
+    if text.contains(SEPARATOR) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("目标路径包含日志分隔符 {SEPARATOR}，无法安全写入日志"),
+        ));
+    }
+    Ok(())
+}
+
 fn record_line(old: &Path, new: &Path) -> io::Result<String> {
     let old = old
         .to_str()
         .ok_or_else(|| io::Error::other("路径无法编码为 UTF-8"))?;
+    check_target_log_safety(new)?;
     let new = new
         .to_str()
         .ok_or_else(|| io::Error::other("路径无法编码为 UTF-8"))?;
+    if old.contains(['\0', '\r', '\n']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "源路径包含换行符或 NUL，无法安全写入日志",
+        ));
+    }
     Ok(format!("{old}{SEPARATOR}{new}\n"))
 }
 
@@ -937,11 +969,12 @@ fn read_pairs(path: &Path) -> Vec<(PathBuf, PathBuf)> {
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => fs::read(path).map(Some),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    let Some(mut file) = open_existing_log(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 fn read_pairs_checked(path: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
@@ -1234,5 +1267,70 @@ mod tests {
                 .to_string()
                 .contains(&logger.last_path.display().to_string())
         );
+    }
+
+    #[test]
+    fn write_undo_state_does_not_create_empty_file_on_write_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let missing_dir = root.path().join("missing-dir");
+        let undo_path = root.path().join("undo.json");
+        let error = write_undo_state(&missing_dir, &undo_path, &UndoState::default()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !undo_path.exists(),
+            "failed undo write must not leave a 0-byte undo.json"
+        );
+    }
+
+    #[test]
+    fn legacy_history_larger_than_rotate_bytes_is_archived_before_rotation() {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        let mut content = String::new();
+        let mut expected_count = 0usize;
+        while content.len() <= ROTATE_BYTES as usize {
+            content.push_str(&format!(
+                "old_{expected_count:06}_padding_text.txt<-->new_{expected_count:06}_padding_text.txt\n"
+            ));
+            expected_count += 1;
+        }
+        fs::write(&logger.history_path, &content).unwrap();
+
+        let session = logger.begin_checked_session(true).unwrap();
+        drop(session);
+
+        assert!(logger.log_dir.join("history.1.log").exists());
+        let snapshot = logger.snapshot(true).unwrap();
+        assert_eq!(snapshot.entries().len(), expected_count);
+        assert_eq!(
+            snapshot.entries().first().unwrap(),
+            &(
+                PathBuf::from("old_000000_padding_text.txt"),
+                PathBuf::from("new_000000_padding_text.txt")
+            )
+        );
+    }
+
+    #[test]
+    fn record_line_rejects_separator_in_target_and_newlines() {
+        assert!(record_line(Path::new("old<-->.txt"), Path::new("new.txt")).is_ok());
+        assert!(record_line(Path::new("old.txt"), Path::new("bad<-->target.txt")).is_err());
+        assert!(record_line(Path::new("old.txt"), Path::new("bad\ntarget.txt")).is_err());
+        assert!(record_line(Path::new("old.txt"), Path::new("bad\rtarget.txt")).is_err());
+        assert!(record_line(Path::new("bad\nold.txt"), Path::new("new.txt")).is_err());
+    }
+
+    #[test]
+    fn snapshot_rejects_hard_linked_log_files() {
+        for name in ["last.log", "history.log", "identity.jsonl", "undo.json"] {
+            let root = tempfile::tempdir().unwrap();
+            let logger = RenameLogger::new(root.path().join("logs"));
+            fs::create_dir_all(&logger.log_dir).unwrap();
+            let external = root.path().join("external");
+            fs::write(&external, "a<-->b\n").unwrap();
+            fs::hard_link(&external, logger.log_dir.join(name)).unwrap();
+            assert!(logger.snapshot(true).is_err(), "{name}");
+        }
     }
 }

@@ -7,7 +7,7 @@ use crate::absolute_path::{self, DirectoryIdentity, Parent, Source, key};
 use crate::journal::{CheckedSession, RenameLogger, RestoreEntryRef};
 use crate::model::{PipelineError, RenamePair, RenameResult};
 use crate::native_move::{self, Identity, entry_identity, occupied, rename_no_replace};
-use crate::safe_name::numbered_path;
+use crate::safe_name::numbered_path_for;
 
 struct Move {
     row: usize,
@@ -212,13 +212,26 @@ impl MovePlan {
     }
 
     pub fn execute(self, reset_log: bool) -> Result<RenameResult, PipelineError> {
-        self.execute_with_log(reset_log, None)
+        self.execute_inner(reset_log, None, false)
+    }
+
+    pub(crate) fn execute_exact(self, reset_log: bool) -> Result<RenameResult, PipelineError> {
+        self.execute_inner(reset_log, None, true)
     }
 
     pub(crate) fn execute_with_log(
         self,
         reset_log: bool,
         checked: Option<&mut CheckedSession>,
+    ) -> Result<RenameResult, PipelineError> {
+        self.execute_inner(reset_log, checked, false)
+    }
+
+    fn execute_inner(
+        self,
+        reset_log: bool,
+        checked: Option<&mut CheckedSession>,
+        exact_targets: bool,
     ) -> Result<RenameResult, PipelineError> {
         let Self {
             moves,
@@ -231,6 +244,7 @@ impl MovePlan {
         let mut runner = Runner {
             reserved,
             created: HashMap::new(),
+            exact_targets,
         };
         let mut opened_log;
         let log = if checked.is_some() {
@@ -291,6 +305,7 @@ fn same_entry(
 struct Runner {
     reserved: HashSet<PathBuf>,
     created: HashMap<PathBuf, DirectoryIdentity>,
+    exact_targets: bool,
 }
 
 impl Runner {
@@ -339,14 +354,23 @@ impl Runner {
             }
         }
 
-        for (index, movement) in moves.iter().enumerate() {
-            if movement.skipped {
-                result.skipped.push(movement.source.path.clone());
+        let mut done = vec![false; moves.len()];
+        let mut failed_dependencies = stage_failures.clone();
+
+        for start in 0..moves.len() {
+            if done[start] {
+                continue;
+            }
+            if moves[start].skipped {
+                done[start] = true;
+                result.skipped.push(moves[start].source.path.clone());
                 if let Some(log) = log.as_deref_mut()
                     && log.is_restore()
                 {
                     let recorded = log.record_restore(
-                        movement.restore_entry.expect("absolute restore entry ref"),
+                        moves[start]
+                            .restore_entry
+                            .expect("absolute restore entry ref"),
                     );
                     if let Err(error) = recorded {
                         result
@@ -356,68 +380,232 @@ impl Runner {
                 }
                 continue;
             }
-            if stage_failures.contains(&index) {
+            if stage_failures.contains(&start) {
+                done[start] = true;
                 continue;
             }
-            let temp = staged.remove(&index);
-            let source_path = temp
-                .clone()
-                .unwrap_or_else(|| physical_entry(&movement.source.parent, &movement.source.path));
-            let dependency = dependencies[index];
-            let operation = if dependency.is_some_and(|index| stage_failures.contains(&index)) {
-                Err(io::Error::other("待移动的目标占用项暂存失败"))
-            } else {
-                self.place(movement, &source_path, dependency.is_some())
-            };
-            match operation {
-                Ok(actual) => {
-                    let recorded = log.as_deref_mut().map_or(Ok(()), |log| {
-                        if log.is_restore() {
-                            log.record_restore(
-                                movement.restore_entry.expect("absolute restore entry ref"),
-                            )
-                        } else {
-                            log.record(&movement.source.path, &actual)
-                        }
-                    });
-                    if let Err(error) = recorded {
-                        let errors = if log.as_ref().is_some_and(|log| log.is_restore()) {
-                            &mut result.state_errors
-                        } else {
-                            &mut result.log_errors
-                        };
-                        errors.push(format!(
-                            "项目已移动至 \"{}\"，写入恢复日志失败: {error}",
-                            actual.display()
-                        ));
-                    }
-                    result.success.push((movement.source.path.clone(), actual));
+
+            let mut chain = Vec::new();
+            let mut visited = HashMap::new();
+            let mut current = start;
+            let mut cycle_start = None;
+            while !done[current] && !moves[current].skipped && !stage_failures.contains(&current) {
+                if let Some(&pos) = visited.get(&current) {
+                    cycle_start = Some(pos);
+                    break;
                 }
-                Err(error) => {
-                    let mut reason = if error.kind() == io::ErrorKind::CrossesDevices {
-                        format!("跨卷移动需要在同一卷内执行 ({error})")
-                    } else {
-                        error.to_string()
-                    };
-                    if let Some(temp) = temp {
-                        let restore = self.check_source(movement, &temp).and_then(|()| {
-                            rename_no_replace(
-                                &temp,
-                                &physical_entry(&movement.source.parent, &movement.source.path),
-                            )
-                        });
-                        if let Err(error) = restore {
-                            reason.push_str(&format!(
-                                "\n暂存恢复失败，恢复路径: \"{}\"；{error}",
-                                temp.display()
-                            ));
-                        }
-                    }
-                    report_failure(&mut result, log.as_deref_mut(), movement, reason);
+                visited.insert(current, chain.len());
+                chain.push(current);
+                if let Some(dep) = dependencies[current] {
+                    current = dep;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(pos) = cycle_start {
+                let cycle = &chain[pos..];
+                for &idx in cycle {
+                    done[idx] = true;
+                }
+                self.run_cycle(
+                    cycle,
+                    &moves,
+                    &mut staged,
+                    &mut failed_dependencies,
+                    &mut result,
+                    log.as_deref_mut(),
+                );
+                for &idx in chain[..pos].iter().rev() {
+                    done[idx] = true;
+                    self.run_single(
+                        idx,
+                        &moves,
+                        &dependencies,
+                        &mut staged,
+                        &mut failed_dependencies,
+                        &mut result,
+                        log.as_deref_mut(),
+                    );
+                }
+            } else {
+                for &idx in chain.iter().rev() {
+                    done[idx] = true;
+                    self.run_single(
+                        idx,
+                        &moves,
+                        &dependencies,
+                        &mut staged,
+                        &mut failed_dependencies,
+                        &mut result,
+                        log.as_deref_mut(),
+                    );
                 }
             }
         }
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_single(
+        &mut self,
+        index: usize,
+        moves: &[Move],
+        dependencies: &[Option<usize>],
+        staged: &mut HashMap<usize, PathBuf>,
+        failed_dependencies: &mut HashSet<usize>,
+        result: &mut RenameResult,
+        log: Option<&mut CheckedSession>,
+    ) {
+        let movement = &moves[index];
+        let temp = staged.remove(&index);
+        let source_path = temp
+            .clone()
+            .unwrap_or_else(|| physical_entry(&movement.source.parent, &movement.source.path));
+        let dependency = dependencies[index];
+        let operation = if dependency.is_some_and(|dep| failed_dependencies.contains(&dep)) {
+            Err(io::Error::other("待移动的目标占用项暂存或放置失败"))
+        } else {
+            self.place(movement, &source_path, dependency.is_some())
+        };
+        match operation {
+            Ok(actual) => {
+                record_success(result, log, movement, actual);
+            }
+            Err(error) => {
+                failed_dependencies.insert(index);
+                let mut reason = format_move_error(error);
+                if let Some(temp) = temp {
+                    self.rollback_staged(movement, &temp, &mut reason);
+                }
+                report_failure(result, log, movement, reason);
+            }
+        }
+    }
+
+    fn run_cycle(
+        &mut self,
+        cycle: &[usize],
+        moves: &[Move],
+        staged: &mut HashMap<usize, PathBuf>,
+        failed_dependencies: &mut HashSet<usize>,
+        result: &mut RenameResult,
+        mut log: Option<&mut CheckedSession>,
+    ) {
+        let temps: Vec<(usize, PathBuf)> = cycle
+            .iter()
+            .map(|&idx| (idx, staged.remove(&idx).expect("cycle member is staged")))
+            .collect();
+
+        // Pre-validate every cycle member before placing any member so all source
+        // slots remain free for clean rollback if any member cannot be placed.
+        let mut precheck_failure: Option<(usize, io::Error)> = None;
+        for &(idx, ref temp) in &temps {
+            let movement = &moves[idx];
+            let check = (|| -> io::Result<()> {
+                self.check_source(movement, temp)?;
+                let parent = parent_of(&movement.target);
+                self.check_parent(parent, &movement.parent, true)?;
+                let actual = physical_entry(&movement.parent, &movement.target);
+                let actual = absolute_path::target(&actual, true)?;
+                if entry_identity(&actual)?.is_some() {
+                    return Err(io::Error::other("待移动的目标占用项已变化"));
+                }
+                Ok(())
+            })();
+            if let Err(error) = check {
+                precheck_failure = Some((idx, error));
+                break;
+            }
+        }
+
+        if let Some((failed_idx, error)) = precheck_failure {
+            let failed_message = format_move_error(error);
+            for (idx, temp) in temps {
+                failed_dependencies.insert(idx);
+                let movement = &moves[idx];
+                let mut reason = if idx == failed_idx {
+                    failed_message.clone()
+                } else {
+                    "交换环中其他项目验证失败，已回滚".into()
+                };
+                self.rollback_staged(movement, &temp, &mut reason);
+                report_failure(result, log.as_deref_mut(), movement, reason);
+            }
+            return;
+        }
+
+        let mut placed: Vec<(usize, PathBuf, PathBuf)> = Vec::with_capacity(temps.len());
+        let mut placement_failure: Option<(usize, io::Error)> = None;
+        for &(idx, ref temp) in &temps {
+            let movement = &moves[idx];
+            match self.place(movement, temp, true) {
+                Ok(actual) => placed.push((idx, actual, temp.clone())),
+                Err(error) => {
+                    placement_failure = Some((idx, error));
+                    break;
+                }
+            }
+        }
+
+        if let Some((failed_idx, error)) = placement_failure {
+            // Move already-placed members back to their temporary paths first so
+            // all original source slots are free for full cycle rollback.
+            let mut undo_errors: HashMap<usize, String> = HashMap::new();
+            for (idx, candidate, temp) in placed.into_iter().rev() {
+                let movement = &moves[idx];
+                let actual = physical_entry(&movement.parent, &candidate);
+                let undone = self
+                    .check_source(movement, &actual)
+                    .and_then(|()| rename_no_replace(&actual, &temp));
+                if let Err(undo_error) = undone {
+                    undo_errors.insert(
+                        idx,
+                        format!(
+                            "回滚已放置项失败，当前路径: \"{}\"；{undo_error}",
+                            actual.display()
+                        ),
+                    );
+                }
+            }
+            let failed_message = format_move_error(error);
+            for (idx, temp) in temps {
+                failed_dependencies.insert(idx);
+                let movement = &moves[idx];
+                let mut reason = if idx == failed_idx {
+                    failed_message.clone()
+                } else {
+                    "交换环中其他项目放置失败，已尝试回滚".into()
+                };
+                if let Some(undo_error) = undo_errors.get(&idx) {
+                    reason.push('\n');
+                    reason.push_str(undo_error);
+                } else {
+                    self.rollback_staged(movement, &temp, &mut reason);
+                }
+                report_failure(result, log.as_deref_mut(), movement, reason);
+            }
+            return;
+        }
+
+        for (idx, actual, _) in placed {
+            record_success(result, log.as_deref_mut(), &moves[idx], actual);
+        }
+    }
+
+    fn rollback_staged(&mut self, movement: &Move, temp: &Path, reason: &mut String) {
+        let restore = self.check_source(movement, temp).and_then(|()| {
+            rename_no_replace(
+                temp,
+                &physical_entry(&movement.source.parent, &movement.source.path),
+            )
+        });
+        if let Err(error) = restore {
+            reason.push_str(&format!(
+                "\n暂存恢复失败，恢复路径: \"{}\"；{error}",
+                temp.display()
+            ));
+        }
     }
 
     fn check_parent(&mut self, path: &Path, expected: &Parent, create: bool) -> io::Result<()> {
@@ -503,7 +691,7 @@ impl Runner {
             let candidate = if index == 0 {
                 movement.target.clone()
             } else {
-                numbered_path(&movement.target, index)
+                numbered_path_for(&movement.target, index, movement.source.identity.is_dir())
             };
             let candidate = absolute_path::target(&candidate, true)?;
             let candidate_key = movement.parent.child_key(&candidate);
@@ -529,9 +717,47 @@ impl Runner {
             if has_dependency {
                 return Err(io::Error::other("待移动的目标占用项已变化"));
             }
+            if self.exact_targets {
+                return Err(io::Error::other("预览目标已被占用，请重新生成计划"));
+            }
         }
         unreachable!()
     }
+}
+
+fn format_move_error(error: io::Error) -> String {
+    if error.kind() == io::ErrorKind::CrossesDevices {
+        format!("跨卷移动需要在同一卷内执行 ({error})")
+    } else {
+        error.to_string()
+    }
+}
+
+fn record_success(
+    result: &mut RenameResult,
+    mut log: Option<&mut CheckedSession>,
+    movement: &Move,
+    actual: PathBuf,
+) {
+    let recorded = log.as_deref_mut().map_or(Ok(()), |log| {
+        if log.is_restore() {
+            log.record_restore(movement.restore_entry.expect("absolute restore entry ref"))
+        } else {
+            log.record(&movement.source.path, &actual)
+        }
+    });
+    if let Err(error) = recorded {
+        let errors = if log.as_ref().is_some_and(|log| log.is_restore()) {
+            &mut result.state_errors
+        } else {
+            &mut result.log_errors
+        };
+        errors.push(format!(
+            "项目已移动至 \"{}\"，写入恢复日志失败: {error}",
+            actual.display()
+        ));
+    }
+    result.success.push((movement.source.path.clone(), actual));
 }
 
 fn report_failure(
@@ -624,5 +850,63 @@ mod tests {
         assert_eq!(fs::read_to_string(&first).unwrap(), "first");
         assert_eq!(fs::read_to_string(&second).unwrap(), "replacement");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn absolute_chain_failure_rolls_back_staged_entries_without_stranding_temps() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        let c = root.path().join("c.txt");
+        let missing_parent = root.path().join("future-parent");
+        let d = missing_parent.join("d.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        fs::write(&c, "C").unwrap();
+
+        let movement = plan(&[
+            RenamePair::new(&a, &b),
+            RenamePair::new(&b, &c),
+            RenamePair::new(&c, &d),
+        ]);
+        // Externally create missing_parent after MovePlan::build so step 2 fails parent check.
+        fs::create_dir(&missing_parent).unwrap();
+
+        let result = movement.execute(true).unwrap();
+        assert!(result.success.is_empty(), "{result:?}");
+        assert_eq!(result.failed.len(), 3, "{result:?}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&c).unwrap(), "C");
+        assert!(!d.exists());
+        assert!(
+            !fs::read_dir(root.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".__onomedit_tmp_")),
+            "no temporary staged files may be stranded"
+        );
+    }
+
+    #[test]
+    fn absolute_move_numbers_colliding_dotted_directories_as_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("old.dir");
+        let occupied = root.path().join("v1.2");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("inside.txt"), "payload").unwrap();
+        fs::create_dir(&occupied).unwrap();
+
+        let movement = plan(&[RenamePair::new(&source, &occupied)]);
+        let result = movement.execute(true).unwrap();
+        let expected = root.path().join("v1.2 (1)");
+        assert_eq!(result.success, [(source, expected.clone())]);
+        assert!(result.failed.is_empty());
+        assert_eq!(
+            fs::read_to_string(expected.join("inside.txt")).unwrap(),
+            "payload"
+        );
+        assert!(occupied.is_dir());
     }
 }

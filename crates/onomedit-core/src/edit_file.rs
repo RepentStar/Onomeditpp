@@ -58,7 +58,18 @@ impl EditFile {
     }
 
     pub fn read_lines(&self, expected: usize) -> Result<Vec<String>, EditFileError> {
+        self.read_lines_for_path_type(expected, PathType::Stem)
+    }
+
+    pub fn read_lines_for_path_type(
+        &self,
+        expected: usize,
+        path_type: PathType,
+    ) -> Result<Vec<String>, EditFileError> {
         let contents = read_utf8_text(self.path())?;
+        if contents.is_empty() && expected == 1 && path_type == PathType::Ext {
+            return Ok(vec![String::new()]);
+        }
         let lines: Vec<String> = contents.lines().map(str::to_owned).collect();
         if lines.len() != expected {
             return Err(EditFileError::LineCount {
@@ -156,5 +167,42 @@ mod tests {
             session.read_lines(1),
             Err(EditFileError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
         ));
+    }
+
+    #[test]
+    fn read_lines_for_path_type_allows_empty_file_only_for_single_ext_item() {
+        let directory = tempfile::tempdir().unwrap();
+        let item_path = directory.path().join("source.txt");
+        fs::write(&item_path, "source").unwrap();
+        let session = EditFile::create(&[PathItem::new(&item_path)], PathType::Ext, None).unwrap();
+
+        for empty in ["", "\u{feff}"] {
+            fs::write(session.path(), empty).unwrap();
+            assert_eq!(
+                session.read_lines_for_path_type(1, PathType::Ext).unwrap(),
+                [""]
+            );
+            assert!(matches!(
+                session.read_lines_for_path_type(1, PathType::Stem),
+                Err(EditFileError::LineCount {
+                    actual: 0,
+                    expected: 1
+                })
+            ));
+            assert!(matches!(
+                session.read_lines_for_path_type(2, PathType::Ext),
+                Err(EditFileError::LineCount {
+                    actual: 0,
+                    expected: 2
+                })
+            ));
+            assert!(matches!(
+                session.read_lines(1),
+                Err(EditFileError::LineCount {
+                    actual: 0,
+                    expected: 1
+                })
+            ));
+        }
     }
 }
