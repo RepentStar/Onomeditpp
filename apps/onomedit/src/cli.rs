@@ -2375,9 +2375,15 @@ mod tests {
             String::new(),
         ];
         let formatted = format_editor_command(&parts);
+        #[cfg(windows)]
         assert_eq!(
             formatted,
             r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst """#
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            formatted,
+            r#""C:\\Program Files\\Notepad++\\notepad++.exe" -multiInst """#
         );
         assert_eq!(editor::split_command(&formatted).unwrap(), parts);
 

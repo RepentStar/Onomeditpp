@@ -148,13 +148,10 @@ pub(crate) fn target_structure(path: &Path) -> io::Result<PathBuf> {
 
 pub(crate) fn target(path: &Path, final_name: bool) -> io::Result<PathBuf> {
     let normalized = target_structure(path)?;
-    let text = check_text(path)?;
-    #[cfg(windows)]
-    let rest = &text[windows_root(text)?..];
-    #[cfg(not(windows))]
-    let rest = text;
     #[cfg(windows)]
     {
+        let text = check_text(path)?;
+        let rest = &text[windows_root(text)?..];
         let (parent, name) = rest
             .rsplit_once(std::path::is_separator)
             .expect("root separator");
@@ -169,7 +166,10 @@ pub(crate) fn target(path: &Path, final_name: bool) -> io::Result<PathBuf> {
         }
     }
     #[cfg(not(windows))]
-    let _ = final_name;
+    {
+        let _ = check_text(path)?;
+        let _ = final_name;
+    }
     Ok(normalized)
 }
 

@@ -374,15 +374,18 @@ fn git_relative_directory(probe: &Path, root: &Path) -> Option<PathBuf> {
         .map(Path::to_owned)
 }
 
+#[cfg(windows)]
 fn git_command() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = std::process::Command::new("git");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    command.creation_flags(CREATE_NO_WINDOW);
     command
+}
+
+#[cfg(not(windows))]
+fn git_command() -> std::process::Command {
+    std::process::Command::new("git")
 }
 
 fn git_working_tree(probe: &Path) -> Option<PathBuf> {
