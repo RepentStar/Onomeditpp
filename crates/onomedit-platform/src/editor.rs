@@ -581,7 +581,11 @@ mod tests {
     fn splits_plain_and_quoted_commands() {
         assert_eq!(split_command("code -w").unwrap(), ["code", "-w"]);
         assert_eq!(
-            split_command("\"C:\\Program Files\\edit.exe\" -w").unwrap(),
+            split_command("\"/opt/My Editors/edit\" -w").unwrap(),
+            ["/opt/My Editors/edit", "-w"]
+        );
+        assert_eq!(
+            split_command_with_platform("\"C:\\Program Files\\edit.exe\" -w", true).unwrap(),
             ["C:\\Program Files\\edit.exe", "-w"]
         );
         assert!(matches!(
