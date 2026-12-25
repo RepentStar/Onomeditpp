@@ -167,6 +167,24 @@ impl CompiledBatch {
     }
 }
 
+pub fn has_template_expression(line: &str) -> bool {
+    let mut index = 0;
+    while index < line.len() {
+        let remaining = &line[index..];
+        if remaining.starts_with("$$") {
+            index += 2;
+        } else if remaining.starts_with("${") {
+            return true;
+        } else {
+            let Some(ch) = remaining.chars().next() else {
+                break;
+            };
+            index += ch.len_utf8();
+        }
+    }
+    false
+}
+
 pub fn compile_batch(lines: &[String]) -> Result<CompiledBatch, TemplateError> {
     let mut rows = Vec::with_capacity(lines.len());
     let mut seq_defs: HashMap<String, (BigInt, usize, BigInt)> = HashMap::new();

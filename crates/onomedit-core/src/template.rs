@@ -9,6 +9,7 @@ use rand::Rng;
 mod strict;
 pub use strict::{
     BatchContext, CompiledBatch, ProjectContext, RandomSource, TemplateError, compile_batch,
+    has_template_expression,
 };
 
 pub const DEFAULT_DATE_FORMAT: &str = "yyyy-MM-dd HH:mm:ss";

@@ -17,7 +17,9 @@ use crate::native_move::{Identity, entry_identity, occupied, rename_no_replace};
 use crate::path::{PathItem, PathType};
 use crate::rules;
 use crate::safe_name::{numbered_path_for, sanitize_name, sanitize_non_empty};
-use crate::template::{BatchContext, ProjectContext, RandomSource, compile_batch};
+use crate::template::{
+    BatchContext, ProjectContext, RandomSource, compile_batch, has_template_expression,
+};
 use chrono::{DateTime, FixedOffset, Local};
 
 pub use crate::model::{DuplicateTargetError, PipelineError, RenamePair, RenameResult};
@@ -328,7 +330,7 @@ impl RenamePipeline {
         // sanitization or explicit non-empty validation handles them cleanly.
         let has_any_expression = edited_rows
             .iter()
-            .any(|row| row.compile_text.contains("${"));
+            .any(|row| has_template_expression(&row.compile_text));
         let compile_lines: Vec<_> = edited_rows
             .iter()
             .map(|row| {
@@ -1863,23 +1865,19 @@ fn restore_absolute_session(
         entry_ref: RestoreEntryRef,
     }
     let mut candidates = Vec::with_capacity(reverse_pairs.len());
+    let mut preflight_failures: Vec<(&RenamePair, String)> = Vec::new();
     for ((pair, expected_id), entry_ref) in reverse_pairs.iter().zip(&expected).zip(&entry_refs) {
         let mut source = match Source::read(&pair.old, &cwd) {
             Ok(source) => source,
             Err(error) => {
-                record_restore_failure(&mut result, checked, pair, error.to_string());
+                preflight_failures.push((pair, error.to_string()));
                 continue;
             }
         };
         if let Some(expected_id) = expected_id
             && source.identity != *expected_id
         {
-            record_restore_failure(
-                &mut result,
-                checked,
-                pair,
-                "源目录项身份已变化，已跳过".into(),
-            );
+            preflight_failures.push((pair, "源目录项身份已变化，已跳过".into()));
             continue;
         }
         if !seen.insert(source.key()) {
@@ -1898,7 +1896,6 @@ fn restore_absolute_session(
     }
 
     if has_duplicate_source {
-        let mut seq_result = RenameResult::default();
         for ((pair, expected_id), entry_ref) in reverse_pairs.iter().zip(expected).zip(entry_refs) {
             restore_single_absolute_entry(
                 logger,
@@ -1907,10 +1904,14 @@ fn restore_absolute_session(
                 pair,
                 expected_id,
                 entry_ref,
-                &mut seq_result,
+                &mut result,
             )?;
         }
-        return Ok(seq_result);
+        return Ok(result);
+    }
+
+    for (pair, reason) in preflight_failures {
+        record_restore_failure(&mut result, checked, pair, reason);
     }
 
     if candidates.is_empty() {
@@ -2168,6 +2169,77 @@ mod tests {
             pairs[0].requested_new.file_name().unwrap(),
             "${uuid()}-$.txt"
         );
+    }
+
+    #[test]
+    fn template_escaped_rows_with_empty_row_match_ordinary_mode() {
+        for path_type in [PathType::Stem, PathType::Name] {
+            let (_dir, pipeline, session) = template_test_session(&["$${uuid()}", ""], path_type);
+            let PlanOutcome::Ordinary(pairs) = pipeline.finish_plan_outcome(&session).unwrap()
+            else {
+                panic!("expected ordinary flow for escaped-only batch ({path_type:?})")
+            };
+            let (_plain_dir, plain_pipeline, plain_session) =
+                template_test_session(&["plain", ""], path_type);
+            let PlanOutcome::Ordinary(plain_pairs) =
+                plain_pipeline.finish_plan_outcome(&plain_session).unwrap()
+            else {
+                panic!()
+            };
+            let expected_first = match path_type {
+                PathType::Stem => "${uuid()}.txt",
+                PathType::Name => "${uuid()}",
+                _ => unreachable!(),
+            };
+            assert_eq!(pairs[0].requested_new.file_name().unwrap(), expected_first);
+            assert_eq!(
+                pairs[1].requested_new.file_name().unwrap(),
+                plain_pairs[1].requested_new.file_name().unwrap()
+            );
+
+            let mut unsanitized_config = pipeline.config.clone();
+            unsanitized_config.safety.sanitize = false;
+            let unsanitized = RenamePipeline::new(unsanitized_config);
+            let outcome = unsanitized.finish_plan_outcome(&session);
+            let plain_unsanitized = RenamePipeline::new(unsanitized.config.clone());
+            let plain_outcome = plain_unsanitized.finish_plan_outcome(&plain_session);
+            assert_eq!(outcome.is_ok(), plain_outcome.is_ok(), "{path_type:?}");
+            match (outcome, plain_outcome) {
+                (Ok(PlanOutcome::Ordinary(escaped)), Ok(PlanOutcome::Ordinary(plain))) => {
+                    assert_eq!(
+                        escaped[0].requested_new.file_name().unwrap(),
+                        expected_first
+                    );
+                    assert_eq!(
+                        escaped[1].requested_new.file_name().unwrap(),
+                        plain[1].requested_new.file_name().unwrap()
+                    );
+                }
+                (Err(escaped_err), Err(plain_err)) => {
+                    assert!(
+                        !escaped_err
+                            .to_string()
+                            .contains("expanded row cannot be empty"),
+                        "{escaped_err}"
+                    );
+                    assert_eq!(escaped_err.to_string(), plain_err.to_string());
+                }
+                _ => panic!("unexpected outcome mismatch"),
+            }
+        }
+
+        // An unescaped expression (including odd `$` prefixes like `$$${stem}`) with an empty
+        // row must still fail under strict template rules.
+        for expr in ["${stem}", "$$${stem}"] {
+            let (_dir, pipeline, session) = template_test_session(&[expr, ""], PathType::Stem);
+            let Err(err) = pipeline.finish_plan_outcome(&session) else {
+                panic!("expected template error for {expr}");
+            };
+            assert!(
+                err.to_string().contains("expanded row cannot be empty"),
+                "{expr}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -4228,6 +4300,90 @@ mod tests {
         assert_eq!(
             logger.snapshot(false).unwrap().entries(),
             &[(old_b.clone(), new_b.clone())]
+        );
+    }
+
+    #[test]
+    fn absolute_restore_duplicate_source_fallback_records_each_failure_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig_ok = dir.path().join("orig_ok.txt");
+        let ok = dir.path().join("ok.txt");
+        let orig_first = dir.path().join("orig_first.txt");
+        let orig_second = dir.path().join("orig_second.txt");
+        let dup = dir.path().join("dup.txt");
+        let orig_missing = dir.path().join("orig_missing.txt");
+        let missing = dir.path().join("missing.txt");
+        fs::write(&ok, "OK").unwrap();
+        fs::write(&dup, "DUP").unwrap();
+
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        // Entries are restored in reverse order: missing fails preflight first,
+        // then the two duplicate-source entries trigger the sequential fallback.
+        fs::write(
+            &logger.last_path,
+            format!(
+                "{}<-->{}\n{}<-->{}\n{}<-->{}\n{}<-->{}\n",
+                orig_ok.display(),
+                ok.display(),
+                orig_first.display(),
+                dup.display(),
+                orig_second.display(),
+                dup.display(),
+                orig_missing.display(),
+                missing.display(),
+            ),
+        )
+        .unwrap();
+
+        let result = restore(&logger, false, None).unwrap();
+        assert_eq!(
+            result.success,
+            [
+                (dup.clone(), orig_second.clone()),
+                (ok.clone(), orig_ok.clone())
+            ],
+            "{result:?}"
+        );
+        assert_eq!(result.failed.len(), 2, "{result:?}");
+        assert_eq!(result.failed[0].0, missing);
+        assert_eq!(result.failed[0].1, orig_missing);
+        assert_eq!(result.failed[1].0, dup);
+        assert_eq!(result.failed[1].1, orig_first);
+        assert!(result.log_errors.is_empty(), "{result:?}");
+        assert!(result.state_errors.is_empty(), "{result:?}");
+
+        // Verify file tree and exact placement.
+        assert_eq!(fs::read_to_string(&orig_ok).unwrap(), "OK");
+        assert_eq!(fs::read_to_string(&orig_second).unwrap(), "DUP");
+        assert!(!ok.exists());
+        assert!(!dup.exists());
+        assert!(!orig_first.exists());
+        assert!(!orig_missing.exists());
+
+        // Verify error.log has no duplicate lines for the earlier preflight failure.
+        let error_lines: Vec<_> = fs::read_to_string(&logger.error_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(error_lines.len(), 2, "{error_lines:?}");
+        assert_eq!(
+            error_lines
+                .iter()
+                .filter(|line| line.contains(&missing.display().to_string()))
+                .count(),
+            1,
+            "{error_lines:?}"
+        );
+
+        // Verify undo.json consumed only succeeded entries and retained failed entries.
+        assert_eq!(
+            logger.snapshot(false).unwrap().entries(),
+            &[
+                (orig_first.clone(), dup.clone()),
+                (orig_missing.clone(), missing.clone()),
+            ]
         );
     }
 

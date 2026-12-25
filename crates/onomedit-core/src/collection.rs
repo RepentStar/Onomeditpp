@@ -249,7 +249,8 @@ struct GitRootCache<F> {
 impl<F: FnMut(&Path) -> Option<PathBuf>> GitRootCache<F> {
     fn new(discover: F) -> Self {
         let force_discover = std::env::var_os("GIT_DIR").is_some_and(|value| !value.is_empty())
-            || std::env::var_os("GIT_WORK_TREE").is_some_and(|value| !value.is_empty());
+            || std::env::var_os("GIT_WORK_TREE").is_some_and(|value| !value.is_empty())
+            || std::env::var_os("GIT_CEILING_DIRECTORIES").is_some_and(|value| !value.is_empty());
         Self::with_force_discover(discover, force_discover)
     }
 
@@ -276,7 +277,52 @@ impl<F: FnMut(&Path) -> Option<PathBuf>> GitRootCache<F> {
         }
         let mut visited = Vec::new();
         let mut discovered = None;
+        let mut hit_link = false;
         for dir in probe.ancestors() {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            if let Some(cached) = self.cache.get(dir) {
+                discovered = cached.clone();
+                break;
+            }
+            visited.push(dir.to_owned());
+            if dir.file_name().is_some_and(|name| name == ".git") {
+                discovered = None;
+                break;
+            }
+            if fs::symlink_metadata(dir.join(".git")).is_ok() {
+                discovered = (self.discover)(dir);
+                break;
+            }
+            if is_link(dir) {
+                hit_link = true;
+                break;
+            }
+        }
+        if hit_link {
+            // Crossing a symlink or Windows junction changes the real ancestor chain;
+            // resolve the physical path and cache only `probe` (plus canonical ancestors),
+            // never polluting lexical ancestors outside the target tree.
+            discovered = fs::canonicalize(probe)
+                .ok()
+                .and_then(|canonical| self.find_canonical(&canonical));
+            self.cache.insert(probe.to_owned(), discovered.clone());
+            return discovered;
+        }
+        for dir in visited {
+            self.cache.insert(dir, discovered.clone());
+        }
+        discovered
+    }
+
+    fn find_canonical(&mut self, canonical: &Path) -> Option<PathBuf> {
+        if let Some(cached) = self.cache.get(canonical) {
+            return cached.clone();
+        }
+        let mut visited = Vec::new();
+        let mut discovered = None;
+        for dir in canonical.ancestors() {
             if dir.as_os_str().is_empty() {
                 break;
             }
@@ -315,7 +361,8 @@ fn filter_gitignored_with_discovery(
         } else {
             current_dir.join(item.full())
         };
-        let probe = if item.is_dir() {
+        let is_real_dir = item.is_dir() && !is_link(&absolute);
+        let probe = if is_real_dir {
             absolute.clone()
         } else {
             absolute.parent().unwrap_or(&absolute).to_owned()
@@ -330,9 +377,7 @@ fn filter_gitignored_with_discovery(
             continue;
         };
         let mut relative = prefix.clone();
-        if !item.is_dir()
-            && let Some(name) = absolute.file_name()
-        {
+        if !is_real_dir && let Some(name) = absolute.file_name() {
             relative.push(name);
         }
         if relative.as_os_str().is_empty() {
@@ -1454,6 +1499,86 @@ mod tests {
         assert_eq!(cache.find(&sub), Some(sub.clone()));
         assert_eq!(cache.find(&sub), Some(sub));
         assert_eq!(calls, 1);
+    }
+
+    fn create_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    #[test]
+    fn gitignore_filters_files_through_external_and_cross_repo_dir_links() {
+        let workspace = tempfile::tempdir().unwrap();
+        let repo = workspace.path().join("repo");
+        let sub = repo.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        git(&repo, &["init", "-q"]);
+        fs::write(repo.join(".gitignore"), "*.log\nlink_out\n").unwrap();
+        fs::write(sub.join("ignored.log"), "drop").unwrap();
+        fs::write(sub.join("keep.txt"), "keep").unwrap();
+
+        let outside = workspace.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("outside.log"), "keep outside").unwrap();
+
+        let link_sub = outside.join("link_sub");
+        if !create_dir_link(&link_sub, &sub) {
+            return;
+        }
+        let link_out = repo.join("link_out");
+        assert!(create_dir_link(&link_out, &outside));
+
+        // Cross-repo link inside an outer repo pointing to an inner repo subdirectory.
+        let outer = workspace.path().join("outer");
+        fs::create_dir_all(&outer).unwrap();
+        git(&outer, &["init", "-q"]);
+        fs::write(outer.join(".gitignore"), "*.outer\n").unwrap();
+        fs::write(sub.join("keep.outer"), "keep in inner").unwrap();
+        let cross_link = outer.join("cross_sub");
+        assert!(create_dir_link(&cross_link, &sub));
+
+        let kept_via_link = PathItem::new(link_sub.join("keep.txt"));
+        let kept_link_entry = PathItem::new(&link_sub);
+        let kept_outside = PathItem::new(outside.join("outside.log"));
+        let kept_via_out_link = PathItem::new(link_out.join("outside.log"));
+        let kept_cross_outer = PathItem::new(cross_link.join("keep.outer"));
+        let items = vec![
+            PathItem::new(link_sub.join("ignored.log")),
+            kept_via_link.clone(),
+            kept_link_entry.clone(),
+            kept_outside.clone(),
+            PathItem::new(&link_out),
+            kept_via_out_link.clone(),
+            PathItem::new(cross_link.join("ignored.log")),
+            kept_cross_outer.clone(),
+        ];
+
+        assert_eq!(
+            filter_gitignored(items),
+            vec![
+                kept_via_link,
+                kept_link_entry,
+                kept_outside,
+                kept_via_out_link,
+                kept_cross_outer,
+            ]
+        );
     }
 
     #[test]
