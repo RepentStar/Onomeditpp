@@ -301,9 +301,23 @@ fn load_unlocked_with_detector(
             }
             save_unlocked(&config, path)?;
             config.loaded_bytes = Some(fs::read(path)?);
+            crate::debug_event!(
+                "core.config",
+                "load status=created_default path={:?} editor={:?}",
+                path.display(),
+                config.editor
+            );
             return Ok(config);
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            crate::debug_warn!(
+                "core.config",
+                "load status=io_error path={:?} err={}",
+                path.display(),
+                error
+            );
+            return Err(error.into());
+        }
     };
     let parsed = std::str::from_utf8(strip_utf8_bom(&bytes))
         .ok()
@@ -312,7 +326,10 @@ fn load_unlocked_with_detector(
     match parsed {
         Some(mut config) => {
             let mut changed = false;
+            let mut migrated_from = None;
+            let mut editor_detected = false;
             if config.version < CONFIG_VERSION {
+                migrated_from = Some(config.version);
                 config.version = CONFIG_VERSION;
                 changed = true;
             }
@@ -320,6 +337,7 @@ fn load_unlocked_with_detector(
                 let detected = detect_editor();
                 if !detected.is_empty() && detected != config.editor {
                     config.editor = detected;
+                    editor_detected = true;
                     changed = true;
                 }
             }
@@ -329,11 +347,20 @@ fn load_unlocked_with_detector(
             } else {
                 config.loaded_bytes = Some(bytes);
             }
+            crate::debug_event!(
+                "core.config",
+                "load status=loaded path={:?} version={} migrated_from={:?} editor_detected={} saved={}",
+                path.display(),
+                config.version,
+                migrated_from,
+                editor_detected,
+                changed
+            );
             Ok(config)
         }
         None => {
             let backup = path.with_extension("json.bak");
-            fs::rename(path, backup)?;
+            fs::rename(path, &backup)?;
             let mut config = Config::default();
             let detected = detect_editor();
             if !detected.is_empty() {
@@ -341,6 +368,13 @@ fn load_unlocked_with_detector(
             }
             save_unlocked(&config, path)?;
             config.loaded_bytes = Some(fs::read(path)?);
+            crate::debug_warn!(
+                "core.config",
+                "load status=corrupt_backed_up path={:?} backup={:?} editor={:?}",
+                path.display(),
+                backup.display(),
+                config.editor
+            );
             Ok(config)
         }
     }
@@ -363,6 +397,7 @@ fn lock_config(path: &Path) -> Result<crate::native_move::LockedFile, ConfigErro
     fs::create_dir_all(parent)?;
     let lock_path = path.with_extension("json.lock");
     let started = Instant::now();
+    let mut retries = 0usize;
     loop {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -372,15 +407,35 @@ fn lock_config(path: &Path) -> Result<crate::native_move::LockedFile, ConfigErro
             crate::native_move::lock_log(file)
         });
         match attempt {
-            Ok(file) => return Ok(file),
+            Ok(file) => {
+                crate::debug_event!(
+                    "core.config",
+                    "lock_config status=acquired path={:?} retries={} elapsed_ms={}",
+                    lock_path.display(),
+                    retries,
+                    started.elapsed().as_millis()
+                );
+                return Ok(file);
+            }
             Err(error)
                 if started.elapsed() < Duration::from_secs(2)
                     && (error.kind() == std::io::ErrorKind::WouldBlock
                         || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))) =>
             {
+                retries += 1;
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                crate::debug_warn!(
+                    "core.config",
+                    "lock_config status=failed path={:?} retries={} elapsed_ms={} err={}",
+                    lock_path.display(),
+                    retries,
+                    started.elapsed().as_millis(),
+                    error
+                );
+                return Err(error.into());
+            }
         }
     }
 }
@@ -434,6 +489,12 @@ fn save_unlocked(config: &Config, path: &Path) -> Result<(), ConfigError> {
     temporary.write_all(json.as_bytes())?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
+    crate::debug_event!(
+        "core.config",
+        "save_unlocked path={:?} bytes={}",
+        path.display(),
+        json.len()
+    );
     Ok(())
 }
 
@@ -451,6 +512,13 @@ pub fn update_at(path: &Path, key: &str, raw: &str) -> Result<(Config, String), 
     }
     save_unlocked(&config, path)?;
     config.loaded_bytes = Some(fs::read(path)?);
+    crate::debug_event!(
+        "core.config",
+        "update_at status=ok path={:?} key={:?} result={:?}",
+        path.display(),
+        key,
+        description
+    );
     Ok((config, description))
 }
 
@@ -460,6 +528,11 @@ pub fn commit_candidate_at(mut config: Config, path: &Path) -> Result<Config, Co
     if let Some(expected) = &config.loaded_bytes
         && fs::read(path)? != *expected
     {
+        crate::debug_warn!(
+            "core.config",
+            "commit_candidate_at status=external_change path={:?}",
+            path.display()
+        );
         return Err(ConfigError::InvalidValue(
             "Configuration changed externally; reopen Settings before saving".into(),
         ));
@@ -467,6 +540,11 @@ pub fn commit_candidate_at(mut config: Config, path: &Path) -> Result<Config, Co
     validate(&config)?;
     save_unlocked(&config, path)?;
     config.loaded_bytes = Some(fs::read(path)?);
+    crate::debug_event!(
+        "core.config",
+        "commit_candidate_at status=ok path={:?}",
+        path.display()
+    );
     Ok(config)
 }
 
@@ -557,34 +635,67 @@ pub fn detect_default_editor() -> String {
     let editor_from_env = env::var("EDITOR").unwrap_or_default();
     let editor_from_env = editor_from_env.trim();
     if !editor_from_env.is_empty() {
+        crate::debug_event!(
+            "core.config",
+            "detect_default_editor source=env matched={:?}",
+            editor_from_env
+        );
         return editor_from_env.into();
     }
 
     if cfg!(windows) {
         for (command, result) in [("notepad", "notepad"), ("code", "code -w")] {
             if command_exists(command) {
+                crate::debug_event!(
+                    "core.config",
+                    "detect_default_editor source=windows candidate={:?} matched={:?}",
+                    command,
+                    result
+                );
                 return result.into();
             }
         }
     } else if cfg!(target_os = "macos") {
         if Path::new("/System/Applications/TextEdit.app").exists() {
+            crate::debug_event!(
+                "core.config",
+                "detect_default_editor source=macos candidate=\"TextEdit.app\" matched=\"open -W -a TextEdit\""
+            );
             return "open -W -a TextEdit".into();
         }
         for command in ["subl", "code"] {
             if command_exists(command) {
-                return format!("{command} -w");
+                let result = format!("{command} -w");
+                crate::debug_event!(
+                    "core.config",
+                    "detect_default_editor source=macos candidate={:?} matched={:?}",
+                    command,
+                    result
+                );
+                return result;
             }
         }
         if command_exists("vim") {
+            crate::debug_event!(
+                "core.config",
+                "detect_default_editor source=macos candidate=\"vim\" matched=\"vim\""
+            );
             return "vim".into();
         }
     } else {
         for command in ["nano", "vi", "kate"] {
             if command_exists(command) {
+                crate::debug_event!(
+                    "core.config",
+                    "detect_default_editor source=unix candidate={:?} matched={:?}",
+                    command,
+                    command
+                );
                 return command.into();
             }
         }
     }
+    crate::debug_event!("core.config", "detect_default_editor source=none");
     String::new()
 }
 

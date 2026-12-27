@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 use glob::{MatchOptions, glob_with};
 
@@ -30,12 +31,16 @@ pub(crate) fn collect_absolute_paths(raw_paths: &[String], recursive: bool) -> V
 }
 
 fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf> {
+    let started = crate::debug_log::is_enabled().then(Instant::now);
     let options = MatchOptions {
         case_sensitive: !cfg!(windows),
         require_literal_separator: false,
         require_literal_leading_dot: true,
     };
     let mut output = Vec::new();
+    let mut literal_count = 0usize;
+    let mut glob_count = 0usize;
+    let mut recursive_rewrites = 0usize;
     let exists = |path: &Path| {
         if absolute {
             fs::symlink_metadata(entry_path(path)).is_ok()
@@ -47,10 +52,12 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
     for raw in raw_paths {
         let literal = PathBuf::from(raw);
         if exists(&literal) {
+            literal_count += 1;
             output.push(literal);
             continue;
         }
         if has_magic(raw) {
+            glob_count += 1;
             let recursive_glob = recursive
                 || Path::new(raw)
                     .components()
@@ -66,6 +73,13 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
                     .rfind(std::path::is_separator)
                     .map_or(0, |index| index + 1);
                 pattern.insert_str(name_start, "**/");
+                recursive_rewrites += 1;
+                crate::debug_event!(
+                    "core.collection",
+                    "collect recursive_glob_rewrite raw={:?} pattern={:?}",
+                    raw,
+                    pattern
+                );
             }
             let base = without_trailing_globstars(&pattern);
             if base.len() < pattern.len() {
@@ -94,6 +108,18 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
             }
         }
     }
+    crate::debug_event!(
+        "core.collection",
+        "collect patterns={} literals={} globs={} recursive={} rewrites={} absolute={} matched={} elapsed_ms={}",
+        raw_paths.len(),
+        literal_count,
+        glob_count,
+        recursive,
+        recursive_rewrites,
+        absolute,
+        output.len(),
+        started.map_or(0, |t| t.elapsed().as_millis())
+    );
     output
 }
 
@@ -148,7 +174,18 @@ pub fn expand_subdirs(items: Vec<PathItem>, depth: i32) -> Vec<PathItem> {
 }
 
 pub(crate) fn expand(items: Vec<PathItem>, depth: i32, absolute: bool) -> Vec<PathItem> {
+    let started = crate::debug_log::is_enabled().then(Instant::now);
+    let before = items.len();
     if depth <= 0 {
+        crate::debug_event!(
+            "core.collection",
+            "expand before={} after={} depth={} absolute={} elapsed_ms={}",
+            before,
+            before,
+            depth,
+            absolute,
+            started.map_or(0, |t| t.elapsed().as_millis())
+        );
         return items;
     }
     let mut output = Vec::new();
@@ -159,6 +196,15 @@ pub(crate) fn expand(items: Vec<PathItem>, depth: i32, absolute: bool) -> Vec<Pa
             output.push(item);
         }
     }
+    crate::debug_event!(
+        "core.collection",
+        "expand before={} after={} depth={} absolute={} elapsed_ms={}",
+        before,
+        output.len(),
+        depth,
+        absolute,
+        started.map_or(0, |t| t.elapsed().as_millis())
+    );
     output
 }
 
@@ -215,12 +261,20 @@ fn expand_directory(directory: &Path, level: i32, depth: i32, output: &mut Vec<P
 }
 
 pub fn dedupe_items(items: Vec<PathItem>) -> Vec<PathItem> {
+    let before = items.len();
     let current_dir = std::env::current_dir().unwrap_or_default();
     let mut seen = HashSet::new();
-    items
+    let output: Vec<_> = items
         .into_iter()
         .filter(|item| seen.insert(path_key_with_cwd(item.full(), &current_dir)))
-        .collect()
+        .collect();
+    crate::debug_event!(
+        "core.collection",
+        "dedupe_items before={} after={}",
+        before,
+        output.len()
+    );
+    output
 }
 
 /// Remove candidates ignored by Git, preserving the original item order and spelling.
@@ -351,6 +405,8 @@ fn filter_gitignored_with_discovery(
     items: Vec<PathItem>,
     mut discover: impl FnMut(&Path) -> Option<PathBuf>,
 ) -> Vec<PathItem> {
+    let started = crate::debug_log::is_enabled().then(Instant::now);
+    let before = items.len();
     let current_dir = std::env::current_dir().unwrap_or_default();
     let mut batches: HashMap<String, (PathBuf, Vec<(usize, PathBuf)>)> = HashMap::new();
     let mut roots = HashMap::new();
@@ -391,19 +447,36 @@ fn filter_gitignored_with_discovery(
             .push((index, relative));
     }
 
+    let repo_count = batches.len();
     let mut ignored = HashSet::new();
     for (_, (root, candidates)) in batches {
         let Some(ignored_indices) = check_gitignored(&root, &candidates) else {
+            crate::debug_warn!(
+                "core.collection",
+                "filter_gitignored repo_check_failed_fallback root={:?} candidates={}",
+                root.display(),
+                candidates.len()
+            );
             continue;
         };
         ignored.extend(ignored_indices);
     }
 
-    items
+    let kept: Vec<_> = items
         .into_iter()
         .enumerate()
         .filter_map(|(index, item)| (!ignored.contains(&index)).then_some(item))
-        .collect()
+        .collect();
+    crate::debug_event!(
+        "core.collection",
+        "filter_gitignored repos={} before={} after={} ignored={} elapsed_ms={}",
+        repo_count,
+        before,
+        kept.len(),
+        ignored.len(),
+        started.map_or(0, |t| t.elapsed().as_millis())
+    );
+    kept
 }
 
 fn git_relative_directory(probe: &Path, root: &Path) -> Option<PathBuf> {
@@ -492,6 +565,7 @@ fn check_gitignored(root: &Path, candidates: &[(usize, PathBuf)]) -> Option<Vec<
         })
     };
     let mut output = run(input, has_pathspec_magic)?;
+    let mut used_dot_slash_fallback = false;
     if has_pathspec_magic
         && !output.status.success()
         && output
@@ -501,6 +575,13 @@ fn check_gitignored(root: &Path, candidates: &[(usize, PathBuf)]) -> Option<Vec<
     {
         // Older Git versions reject --literal-pathspecs for check-ignore. A ./
         // prefix protects the original relative spelling from pathspec parsing.
+        used_dot_slash_fallback = true;
+        crate::debug_event!(
+            "core.collection",
+            "filter_gitignored literal_pathspecs_fallback=./ root={:?} candidates={}",
+            root.display(),
+            candidates.len()
+        );
         let mut fallback_input = Vec::new();
         for (_, path) in candidates {
             fallback_input.extend_from_slice(b"./");
@@ -510,6 +591,13 @@ fn check_gitignored(root: &Path, candidates: &[(usize, PathBuf)]) -> Option<Vec<
         output = run(fallback_input, false)?;
     }
     if !output.status.success() && output.status.code() != Some(1) {
+        crate::debug_warn!(
+            "core.collection",
+            "filter_gitignored git_exit_error root={:?} candidates={} status={}",
+            root.display(),
+            candidates.len(),
+            output.status
+        );
         return None;
     }
 
@@ -524,6 +612,20 @@ fn check_gitignored(root: &Path, candidates: &[(usize, PathBuf)]) -> Option<Vec<
             ignored.extend(indices);
         }
     }
+    crate::debug_event!(
+        "core.collection",
+        "filter_gitignored repo={:?} candidates={} ignored={} pathspec_mode={}",
+        root.display(),
+        candidates.len(),
+        ignored.len(),
+        if used_dot_slash_fallback {
+            "dot_slash_fallback"
+        } else if has_pathspec_magic {
+            "literal_pathspecs"
+        } else {
+            "standard"
+        }
+    );
     Some(ignored)
 }
 
@@ -542,7 +644,14 @@ fn git_path_key(path: &str) -> String {
 }
 
 pub fn filter_overlapping_directories(items: Vec<PathItem>) -> Vec<PathItem> {
+    let before = items.len();
     if !items.iter().any(PathItem::is_dir) {
+        crate::debug_event!(
+            "core.collection",
+            "filter_overlapping_directories before={} after={}",
+            before,
+            before
+        );
         return items;
     }
     let current_dir = std::env::current_dir().unwrap_or_default();
@@ -581,7 +690,7 @@ pub fn filter_overlapping_directories(items: Vec<PathItem>) -> Vec<PathItem> {
                 .filter(|ancestor| resolved_directories.contains(ancestor)),
         );
     }
-    items
+    let output: Vec<_> = items
         .into_iter()
         .zip(identities)
         .filter(|(item, (lexical, resolved))| {
@@ -589,7 +698,14 @@ pub fn filter_overlapping_directories(items: Vec<PathItem>) -> Vec<PathItem> {
                 || !lexical_overlaps.contains(lexical) && !resolved_overlaps.contains(resolved)
         })
         .map(|(item, _)| item)
-        .collect()
+        .collect();
+    crate::debug_event!(
+        "core.collection",
+        "filter_overlapping_directories before={} after={}",
+        before,
+        output.len()
+    );
+    output
 }
 
 fn candidate_path_keys(
@@ -658,6 +774,7 @@ pub(crate) fn filter(
     exclude: &ExcludeOptions,
     absolute: bool,
 ) -> Vec<PathItem> {
+    let before = items.len();
     if !exclude.files
         && !exclude.dirs
         && !exclude.symlinks
@@ -665,9 +782,16 @@ pub(crate) fn filter(
         && !exclude.hidden
         && !exclude.system
     {
+        crate::debug_event!(
+            "core.collection",
+            "filter flags=none before={} after={} absolute={}",
+            before,
+            before,
+            absolute
+        );
         return items;
     }
-    items
+    let output: Vec<_> = items
         .into_iter()
         .filter(|item| {
             let path = item.full();
@@ -694,7 +818,43 @@ pub(crate) fn filter(
                 || exclude.hidden && is_hidden(path, link_meta.as_ref(), absolute)
                 || exclude.system && is_system(link_meta.as_ref()))
         })
-        .collect()
+        .collect();
+    crate::debug_event!(
+        "core.collection",
+        "filter flags={} before={} after={} absolute={}",
+        active_exclude_flags(exclude),
+        before,
+        output.len(),
+        absolute
+    );
+    output
+}
+
+fn active_exclude_flags(exclude: &ExcludeOptions) -> String {
+    let mut flags = Vec::new();
+    if exclude.files {
+        flags.push("files");
+    }
+    if exclude.dirs {
+        flags.push("dirs");
+    }
+    if exclude.symlinks {
+        flags.push("symlinks");
+    }
+    if exclude.readonly {
+        flags.push("readonly");
+    }
+    if exclude.hidden {
+        flags.push("hidden");
+    }
+    if exclude.system {
+        flags.push("system");
+    }
+    if flags.is_empty() {
+        "none".to_owned()
+    } else {
+        flags.join(",")
+    }
 }
 
 fn entry_path(path: &Path) -> &Path {
@@ -715,13 +875,30 @@ fn is_link(path: &Path) -> bool {
 }
 
 pub fn sort_items(mut items: Vec<PathItem>, sort_by: &str, reverse: bool) -> Vec<PathItem> {
+    let started = crate::debug_log::is_enabled().then(Instant::now);
     if items.len() <= 1 {
+        crate::debug_event!(
+            "core.collection",
+            "sort_items sort_by={:?} reverse={} count={} elapsed_ms={}",
+            sort_by,
+            reverse,
+            items.len(),
+            started.map_or(0, |t| t.elapsed().as_millis())
+        );
         return items;
     }
     if sort_by == "default" || !SORT_BY_CHOICES.contains(&sort_by) {
         if reverse {
             items.reverse();
         }
+        crate::debug_event!(
+            "core.collection",
+            "sort_items sort_by={:?} reverse={} count={} elapsed_ms={}",
+            sort_by,
+            reverse,
+            items.len(),
+            started.map_or(0, |t| t.elapsed().as_millis())
+        );
         return items;
     }
     match sort_by {
@@ -738,6 +915,14 @@ pub fn sort_items(mut items: Vec<PathItem>, sort_by: &str, reverse: bool) -> Vec
     if reverse {
         items.reverse();
     }
+    crate::debug_event!(
+        "core.collection",
+        "sort_items sort_by={:?} reverse={} count={} elapsed_ms={}",
+        sort_by,
+        reverse,
+        items.len(),
+        started.map_or(0, |t| t.elapsed().as_millis())
+    );
     items
 }
 

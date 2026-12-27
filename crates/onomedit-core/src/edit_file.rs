@@ -44,9 +44,15 @@ impl EditFile {
             file.write_all(b"\n")?;
         }
         file.flush()?;
-        Ok(Self {
-            path: file.into_temp_path(),
-        })
+        let path = file.into_temp_path();
+        crate::debug_event!(
+            "core.edit_file",
+            "create path={:?} lines={} path_type={:?}",
+            path.display(),
+            items.len(),
+            path_type
+        );
+        Ok(Self { path })
     }
 
     pub fn path(&self) -> &Path {
@@ -66,17 +72,43 @@ impl EditFile {
         expected: usize,
         path_type: PathType,
     ) -> Result<Vec<String>, EditFileError> {
-        let contents = read_utf8_text(self.path())?;
+        let (contents, bom_stripped) = read_utf8_text_with_bom(self.path())?;
         if contents.is_empty() && expected == 1 && path_type == PathType::Ext {
+            crate::debug_event!(
+                "core.edit_file",
+                "read_lines status=ok path={:?} path_type={:?} bom_stripped={} actual=1 expected={}",
+                self.path().display(),
+                path_type,
+                bom_stripped,
+                expected
+            );
             return Ok(vec![String::new()]);
         }
         let lines: Vec<String> = contents.lines().map(str::to_owned).collect();
         if lines.len() != expected {
+            crate::debug_warn!(
+                "core.edit_file",
+                "read_lines status=line_count_mismatch path={:?} path_type={:?} bom_stripped={} actual={} expected={}",
+                self.path().display(),
+                path_type,
+                bom_stripped,
+                lines.len(),
+                expected
+            );
             return Err(EditFileError::LineCount {
                 actual: lines.len(),
                 expected,
             });
         }
+        crate::debug_event!(
+            "core.edit_file",
+            "read_lines status=ok path={:?} path_type={:?} bom_stripped={} actual={} expected={}",
+            self.path().display(),
+            path_type,
+            bom_stripped,
+            lines.len(),
+            expected
+        );
         Ok(lines)
     }
 
@@ -88,11 +120,16 @@ impl EditFile {
 }
 
 pub fn read_utf8_text(path: &Path) -> io::Result<String> {
+    read_utf8_text_with_bom(path).map(|(contents, _)| contents)
+}
+
+fn read_utf8_text_with_bom(path: &Path) -> io::Result<(String, bool)> {
     let mut contents = fs::read_to_string(path)?;
-    if contents.starts_with('\u{feff}') {
+    let bom_stripped = contents.starts_with('\u{feff}');
+    if bom_stripped {
         contents.drain(..'\u{feff}'.len_utf8());
     }
-    Ok(contents)
+    Ok((contents, bom_stripped))
 }
 
 pub fn signature(path: &Path) -> io::Result<Signature> {

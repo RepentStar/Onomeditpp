@@ -2,6 +2,7 @@ mod absolute_path;
 mod absolute_rename;
 pub mod collection;
 pub mod config;
+pub mod debug_log;
 pub mod diff;
 pub mod edit_file;
 pub mod journal;

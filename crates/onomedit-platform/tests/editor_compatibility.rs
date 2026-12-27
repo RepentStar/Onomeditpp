@@ -740,3 +740,52 @@ fn windows_batch_arguments_preserve_exclamation_vars_without_delayed_expansion()
         "a!ONOMEDIT_DELAYED_TEST!b\n"
     );
 }
+
+#[test]
+fn launch_and_wait_emits_editor_events_into_debug_log() {
+    let fake_editor = test_editor();
+    let root = tempfile::tempdir().unwrap();
+    let edit_path = root.path().join("edit.txt");
+    let debug_path = root.path().join("debug.log");
+    fs::write(&edit_path, "old_name\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&edit_path).unwrap();
+
+    let guard = onomedit_core::debug_log::start_session(onomedit_core::debug_log::DebugOptions {
+        console_stderr: false,
+        file_path: Some(debug_path.clone()),
+        binary: "onomedit-platform-test".into(),
+        mode: "cli".into(),
+        args: vec!["--debug".into()],
+    });
+    assert!(guard.file_init_error().is_none());
+
+    let command = format!(
+        "{} set 1 new_name",
+        command_arg(&fake_editor.to_string_lossy())
+    );
+    onomedit_platform::editor::launch_and_wait(
+        &command,
+        &edit_path,
+        before,
+        false,
+        Duration::from_secs(5),
+        |_| {},
+    )
+    .expect("mock editor should update edit file");
+
+    drop(guard);
+
+    let content = fs::read_to_string(&debug_path).unwrap();
+    assert!(
+        content.contains("[platform.editor] launch status=spawned"),
+        "missing launch event:\n{content}"
+    );
+    assert!(
+        content.contains("strategy=process_wait"),
+        "missing strategy field:\n{content}"
+    );
+    assert!(
+        content.contains("[platform.editor] wait status=exited_ok"),
+        "missing exit completion event:\n{content}"
+    );
+}

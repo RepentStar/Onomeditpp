@@ -164,10 +164,22 @@ impl RestoreSnapshot {
             || read_optional(&logger.identity_path)? != self.identity_bytes
             || logger.read_undo_bytes()? != self.undo_bytes
         {
+            crate::debug_warn!(
+                "core.journal",
+                "verify status=mismatch dir={:?} entries={}",
+                logger.log_dir.display(),
+                self.entries.len()
+            );
             return Err(io::Error::other(
                 "Restore log changed; review the entries and confirm again",
             ));
         }
+        crate::debug_event!(
+            "core.journal",
+            "verify status=ok dir={:?} entries={}",
+            logger.log_dir.display(),
+            self.entries.len()
+        );
         Ok(())
     }
 }
@@ -215,6 +227,8 @@ impl RenameLogger {
 
     pub fn clear_history(&self) -> io::Result<()> {
         let _operation = self.lock_operation()?;
+        let mut removed = 0usize;
+        let mut missing = 0usize;
         for name in [
             "last.log",
             "history.log",
@@ -229,9 +243,17 @@ impl RenameLogger {
         ] {
             let path = self.log_dir.join(name);
             match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => missing += 1,
                 Err(error) => {
+                    crate::debug_warn!(
+                        "core.journal",
+                        "clear_history status=failed path={:?} removed={} missing={} err={}",
+                        path.display(),
+                        removed,
+                        missing,
+                        error
+                    );
                     return Err(io::Error::new(
                         error.kind(),
                         format!("{}: {error}", path.display()),
@@ -239,6 +261,13 @@ impl RenameLogger {
                 }
             }
         }
+        crate::debug_event!(
+            "core.journal",
+            "clear_history status=ok dir={:?} removed={} missing={}",
+            self.log_dir.display(),
+            removed,
+            missing
+        );
         Ok(())
     }
 
@@ -316,6 +345,16 @@ impl RenameLogger {
                 UndoCursor::Session(_) | UndoCursor::Done => {}
             }
         }
+        crate::debug_event!(
+            "core.journal",
+            "snapshot dir={:?} all_history={} cursor={:?} undo_initialized={} entries={} legacy_source={:?}",
+            self.log_dir.display(),
+            all_history,
+            undo.cursor,
+            undo_initialized,
+            entries.len(),
+            legacy_source
+        );
         Ok(RestoreSnapshot {
             entries,
             entry_refs,
@@ -332,13 +371,24 @@ impl RenameLogger {
         if let Ok(metadata) = fs::symlink_metadata(&self.log_dir)
             && (!metadata.is_dir() || crate::native_move::is_redirect(&metadata))
         {
+            crate::debug_warn!(
+                "core.journal",
+                "lock_operation status=rejected_non_dir dir={:?}",
+                self.log_dir.display()
+            );
             return Err(io::Error::other(
                 "Log directory must be an ordinary directory",
             ));
         }
         fs::create_dir_all(&self.log_dir)?;
         let lock = open_log(&self.log_dir.join("operation.lock"), false)?;
-        lock_log(lock)
+        let locked = lock_log(lock)?;
+        crate::debug_event!(
+            "core.journal",
+            "lock_operation status=acquired dir={:?}",
+            self.log_dir.display()
+        );
+        Ok(locked)
     }
 
     fn read_undo_bytes(&self) -> io::Result<Option<Vec<u8>>> {
@@ -416,7 +466,7 @@ impl RenameLogger {
         Ok(Self::push_session(state, pairs, identities))
     }
 
-    fn prepare_new_session(&self) -> io::Result<()> {
+    fn prepare_new_session(&self) -> io::Result<Option<u64>> {
         let undo_bytes = self.read_undo_bytes()?;
         let import_legacy_history = undo_bytes.as_ref().is_none_or(|bytes| bytes.is_empty());
         let mut state = parse_undo_state(undo_bytes.as_deref())?;
@@ -428,9 +478,10 @@ impl RenameLogger {
             if let Some(id) = archived {
                 state.cursor = UndoCursor::Session(id);
                 write_undo_state(&self.log_dir, &self.undo_path, &state)?;
+                return Ok(Some(id));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn finish_new_session(&self) -> io::Result<()> {
@@ -606,15 +657,20 @@ impl RenameLogger {
                 read_pairs_checked(&self.last_path)?,
             )
         };
-        if reset {
-            self.prepare_new_session()?;
-        }
+        let archived_session = if reset {
+            self.prepare_new_session()?
+        } else {
+            None
+        };
+        let mut rotated = false;
         if history.metadata()?.len() > ROTATE_BYTES {
             drop(history);
             self.rotate()?;
+            rotated = true;
             history = open_log(&self.history_path, true)?;
         }
         let mut identity = open_log(&self.identity_path, true)?;
+        let mut legacy_backfilled = 0usize;
         if !identity_exists {
             let suffix = legacy_history
                 .len()
@@ -622,10 +678,12 @@ impl RenameLogger {
                 .filter(|&start| legacy_history[start..] == legacy_last);
             for (old, new) in &legacy_history {
                 write_legacy_identity(&mut identity, old, new)?;
+                legacy_backfilled += 1;
             }
             if suffix.is_none() {
                 for (old, new) in &legacy_last {
                     write_legacy_identity(&mut identity, old, new)?;
+                    legacy_backfilled += 1;
                 }
             }
         }
@@ -635,6 +693,15 @@ impl RenameLogger {
         } else {
             last.file.seek(SeekFrom::End(0))?;
         }
+        crate::debug_event!(
+            "core.journal",
+            "begin_locked_session status=ok dir={:?} reset={} archived_session={:?} rotated={} legacy_backfilled={}",
+            self.log_dir.display(),
+            reset,
+            archived_session,
+            rotated,
+            legacy_backfilled
+        );
         Ok(CheckedSession {
             _operation: operation,
             last: Some(last),

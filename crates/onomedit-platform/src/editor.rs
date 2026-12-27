@@ -193,22 +193,59 @@ pub fn launch_and_wait(
     mut on_status: impl FnMut(&str),
 ) -> Result<(), EditorError> {
     let args = split_command(editor_command)?;
-    let executable =
-        resolve_command(&args[0]).ok_or_else(|| EditorError::NotFound(args[0].clone()))?;
+    let executable = match resolve_command(&args[0]) {
+        Some(executable) => executable,
+        None => {
+            onomedit_core::debug_warn!(
+                "platform.editor",
+                "launch status=not_found command={:?}",
+                args[0]
+            );
+            return Err(EditorError::NotFound(args[0].clone()));
+        }
+    };
     let started = Instant::now();
     let deadline = compute_deadline(started, timeout);
-    let mut process =
-        ChildGuard::new(spawn(&executable, &args[1..], edit_path).map_err(|source| {
-            EditorError::Launch {
-                command: editor_command.into(),
-                source,
-            }
-        })?);
+    let child = spawn(&executable, &args[1..], edit_path).map_err(|source| {
+        onomedit_core::debug_warn!(
+            "platform.editor",
+            "launch status=spawn_failed exe={:?} arg_count={} err={}",
+            executable.display(),
+            args.len().saturating_sub(1),
+            source
+        );
+        EditorError::Launch {
+            command: editor_command.into(),
+            source,
+        }
+    })?;
+    let pid = child.id();
+    let mut process = ChildGuard::new(child);
     let foreground_process_editor = is_foreground_process_editor(&executable);
     let explicit_wait = !multi_tab && has_explicit_wait_flag(&args[1..]);
-    if !foreground_process_editor
-        && (multi_tab || (uses_save_polling(&executable) && !explicit_wait))
-    {
+    let save_polling_editor = uses_save_polling(&executable);
+    let strategy = if foreground_process_editor {
+        "foreground_process"
+    } else if multi_tab {
+        "multi_tab"
+    } else if explicit_wait {
+        "explicit_wait"
+    } else if save_polling_editor {
+        "save_poll"
+    } else {
+        "process_wait"
+    };
+    onomedit_core::debug_event!(
+        "platform.editor",
+        "launch status=spawned exe={:?} arg_count={} strategy={} pid={} multi_tab={} timeout_ms={}",
+        executable.display(),
+        args.len().saturating_sub(1),
+        strategy,
+        pid,
+        multi_tab,
+        timeout.as_millis()
+    );
+    if !foreground_process_editor && (multi_tab || (save_polling_editor && !explicit_wait)) {
         if multi_tab {
             on_status("编辑器已启动（多标签模式），等待文件保存…");
         } else {
@@ -217,7 +254,9 @@ pub fn launch_and_wait(
         poll_save(
             edit_path,
             original_signature,
+            started,
             deadline,
+            pid,
             &mut process,
             &mut on_status,
         )?;
@@ -232,6 +271,13 @@ pub fn launch_and_wait(
         });
         let status = match observed {
             Err(EditorError::Timeout) => {
+                onomedit_core::debug_warn!(
+                    "platform.editor",
+                    "wait status=timeout pid={} strategy={} elapsed_ms={}",
+                    pid,
+                    strategy,
+                    started.elapsed().as_millis()
+                );
                 on_status("等待编辑器超时，操作已中止");
                 return Err(EditorError::Timeout);
             }
@@ -239,6 +285,13 @@ pub fn launch_and_wait(
         };
         if let Some(status) = status {
             if !status.success() {
+                onomedit_core::debug_warn!(
+                    "platform.editor",
+                    "wait status=exit_error pid={} exit={} elapsed_ms={}",
+                    pid,
+                    status,
+                    started.elapsed().as_millis()
+                );
                 return Err(EditorError::Exit(status));
             }
             let unchanged = match signature(edit_path) {
@@ -251,19 +304,40 @@ pub fn launch_and_wait(
                 && started.elapsed() < QUICK_EXIT
                 && unchanged
             {
+                onomedit_core::debug_event!(
+                    "platform.editor",
+                    "wait status=quick_exit_fallback pid={} transition=save_poll elapsed_ms={}",
+                    pid,
+                    started.elapsed().as_millis()
+                );
                 on_status("检测到启动器型编辑器，等待文件保存（超时后放弃）…");
                 return poll_save(
                     edit_path,
                     original_signature,
+                    started,
                     deadline,
+                    pid,
                     &mut process,
                     &mut on_status,
                 );
             }
             if Instant::now() >= deadline {
+                onomedit_core::debug_warn!(
+                    "platform.editor",
+                    "wait status=timeout_after_exit pid={} elapsed_ms={}",
+                    pid,
+                    started.elapsed().as_millis()
+                );
                 on_status("等待编辑器超时，操作已中止");
                 return Err(EditorError::Timeout);
             }
+            onomedit_core::debug_event!(
+                "platform.editor",
+                "wait status=exited_ok pid={} exit={} elapsed_ms={}",
+                pid,
+                status,
+                started.elapsed().as_millis()
+            );
             return Ok(());
         }
         thread::sleep(
@@ -293,7 +367,9 @@ fn is_foreground_process_editor(executable: &Path) -> bool {
 fn poll_save(
     path: &Path,
     original: Signature,
+    started: Instant,
     deadline: Instant,
+    pid: u32,
     process: &mut ChildGuard,
     on_status: &mut impl FnMut(&str),
 ) -> Result<(), EditorError> {
@@ -311,13 +387,47 @@ fn poll_save(
             }
         });
         match observed {
-            Ok(true) => return Ok(()),
+            Ok(true) => {
+                onomedit_core::debug_event!(
+                    "platform.editor",
+                    "poll_save status=hit pid={} path={:?} elapsed_ms={}",
+                    pid,
+                    path.display(),
+                    started.elapsed().as_millis()
+                );
+                return Ok(());
+            }
             Ok(false) => {}
             Err(EditorError::Timeout) => {
+                onomedit_core::debug_warn!(
+                    "platform.editor",
+                    "poll_save status=timeout pid={} elapsed_ms={}",
+                    pid,
+                    started.elapsed().as_millis()
+                );
                 on_status("等待保存超时，已中止");
                 return Err(EditorError::Timeout);
             }
-            Err(error) => return Err(error),
+            Err(EditorError::Exit(status)) => {
+                onomedit_core::debug_warn!(
+                    "platform.editor",
+                    "poll_save status=exit_error pid={} exit={} elapsed_ms={}",
+                    pid,
+                    status,
+                    started.elapsed().as_millis()
+                );
+                return Err(EditorError::Exit(status));
+            }
+            Err(error) => {
+                onomedit_core::debug_warn!(
+                    "platform.editor",
+                    "poll_save status=error pid={} err={} elapsed_ms={}",
+                    pid,
+                    error,
+                    started.elapsed().as_millis()
+                );
+                return Err(error);
+            }
         }
         thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }

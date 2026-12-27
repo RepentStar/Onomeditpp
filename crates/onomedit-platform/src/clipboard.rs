@@ -32,18 +32,63 @@ fn split_quoted(line: &str) -> Vec<String> {
 pub fn get_paths() -> Vec<String> {
     #[cfg(windows)]
     if let Some(paths) = windows_clipboard::get_hdrop() {
+        onomedit_core::debug_event!(
+            "platform.clipboard",
+            "get_paths source=windows_cf_hdrop count={}",
+            paths.len()
+        );
         return paths;
     }
-    get_text().map_or_else(Vec::new, |text| parse_path_text(&text))
+    let paths = get_text().map_or_else(Vec::new, |text| parse_path_text(&text));
+    onomedit_core::debug_event!(
+        "platform.clipboard",
+        "get_paths source=text_fallback count={}",
+        paths.len()
+    );
+    paths
 }
 
 pub fn get_text() -> Option<String> {
     #[cfg(windows)]
-    return windows_clipboard::get_text();
+    {
+        let text = windows_clipboard::get_text();
+        onomedit_core::debug_event!(
+            "platform.clipboard",
+            "get_text source=windows_cf_unicodetext available={} len={}",
+            text.is_some(),
+            text.as_ref().map_or(0, String::len)
+        );
+        return text;
+    }
     #[cfg(target_os = "macos")]
-    return run(&["pbpaste"]);
+    {
+        let text = run(&["pbpaste"]);
+        onomedit_core::debug_event!(
+            "platform.clipboard",
+            "get_text source=pbpaste available={} len={}",
+            text.is_some(),
+            text.as_ref().map_or(0, String::len)
+        );
+        return text;
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    return run(&["xclip", "-o", "-selection", "clipboard"]).or_else(|| run(&["xsel", "-b"]));
+    {
+        let (source, text) = if let Some(text) = run(&["xclip", "-o", "-selection", "clipboard"]) {
+            ("xclip", Some(text))
+        } else if let Some(text) = run(&["xsel", "-b"]) {
+            ("xsel", Some(text))
+        } else {
+            ("none", None)
+        };
+        onomedit_core::debug_event!(
+            "platform.clipboard",
+            "get_text source={} available={} len={}",
+            source,
+            text.is_some(),
+            text.as_ref().map_or(0, String::len)
+        );
+        return text;
+    }
     #[allow(unreachable_code)]
     None
 }

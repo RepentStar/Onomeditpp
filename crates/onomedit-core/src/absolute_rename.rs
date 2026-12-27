@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::absolute_path::{self, DirectoryIdentity, Parent, Source, key};
 use crate::journal::{CheckedSession, RenameLogger, RestoreEntryRef};
@@ -142,6 +143,13 @@ impl MovePlan {
                         .occupant
                         .is_some_and(|entry| log_entries.contains(&entry))
                 {
+                    crate::debug_warn!(
+                        "core.absolute_rename",
+                        "build active_log_conflict row={} source={:?} target={:?}",
+                        movement.row,
+                        movement.source.path.display(),
+                        movement.target.display()
+                    );
                     return Err(PipelineError::Absolute(
                         movement.describe("路径与活动日志目录冲突"),
                     ));
@@ -150,6 +158,13 @@ impl MovePlan {
             ancestors.extend(movement.source.parent.ancestors(source_parent));
             if !movement.skipped {
                 if let Some(previous) = goals.insert(target_key.clone(), index) {
+                    crate::debug_warn!(
+                        "core.absolute_rename",
+                        "build duplicate_target row={} prev_row={} target={:?}",
+                        movement.row,
+                        moves[previous].row,
+                        movement.target.display()
+                    );
                     let reason = "检测到目标重名";
                     return Err(PipelineError::Absolute(format!(
                         "{}\n{}",
@@ -166,12 +181,27 @@ impl MovePlan {
             if ancestors.contains(&movement.source.key())
                 || ancestors.contains(&movement.target_key())
             {
+                crate::debug_warn!(
+                    "core.absolute_rename",
+                    "build directory_dependency row={} source={:?} target={:?}",
+                    movement.row,
+                    movement.source.path.display(),
+                    movement.target.display()
+                );
                 return Err(PipelineError::Absolute(
                     movement.describe("存在目录依赖，请拆成多次执行"),
                 ));
             }
         }
         reserved.extend(ancestors);
+        crate::debug_event!(
+            "core.absolute_rename",
+            "build status=ok moves={} skipped={} log_protection={} protected_log_entries={}",
+            moves.len(),
+            moves.iter().filter(|m| m.skipped).count(),
+            logs.is_some(),
+            log_entries.len()
+        );
         Ok(Self {
             moves,
             reserved,
@@ -194,6 +224,13 @@ impl MovePlan {
         let (skipped, case_only) = same_entry(&source, &target, &parent, occupant)?;
         if !skipped {
             if source.parent.device() != parent.device() {
+                crate::debug_warn!(
+                    "core.absolute_rename",
+                    "check_move cross_volume row={} source_dev={} target_dev={}",
+                    row,
+                    source.parent.device(),
+                    parent.device()
+                );
                 return Err(io::Error::other("跨卷移动需要在同一卷内执行"));
             }
             absolute_path::target(&physical_entry(&source.parent, &source.path), true)?;
@@ -310,6 +347,7 @@ struct Runner {
 
 impl Runner {
     fn run(&mut self, moves: Vec<Move>, mut log: Option<&mut CheckedSession>) -> RenameResult {
+        let started = crate::debug_log::is_enabled().then(Instant::now);
         let mut result = RenameResult::default();
         let moving: HashMap<_, _> = moves
             .iter()
@@ -339,9 +377,23 @@ impl Runner {
             if stage_indices.contains(&index) {
                 match self.stage(movement) {
                     Ok(path) => {
+                        crate::debug_event!(
+                            "core.absolute_rename",
+                            "run stage_ok row={} from={:?} to={:?}",
+                            movement.row,
+                            movement.source.path.display(),
+                            path.display()
+                        );
                         staged.insert(index, path);
                     }
                     Err(error) => {
+                        crate::debug_warn!(
+                            "core.absolute_rename",
+                            "run stage_failed row={} path={:?} err={}",
+                            movement.row,
+                            movement.source.path.display(),
+                            error
+                        );
                         stage_failures.insert(index);
                         report_failure(
                             &mut result,
@@ -353,6 +405,14 @@ impl Runner {
                 }
             }
         }
+        crate::debug_event!(
+            "core.absolute_rename",
+            "run stage_summary total_moves={} to_stage={} staged_ok={} stage_failed={}",
+            moves.len(),
+            stage_indices.len(),
+            staged.len(),
+            stage_failures.len()
+        );
 
         let mut done = vec![false; moves.len()];
         let mut failed_dependencies = stage_failures.clone();
@@ -363,6 +423,12 @@ impl Runner {
             }
             if moves[start].skipped {
                 done[start] = true;
+                crate::debug_event!(
+                    "core.absolute_rename",
+                    "run skip row={} path={:?}",
+                    moves[start].row,
+                    moves[start].source.path.display()
+                );
                 result.skipped.push(moves[start].source.path.clone());
                 if let Some(log) = log.as_deref_mut()
                     && log.is_restore()
@@ -405,6 +471,12 @@ impl Runner {
 
             if let Some(pos) = cycle_start {
                 let cycle = &chain[pos..];
+                crate::debug_event!(
+                    "core.absolute_rename",
+                    "run cycle_detected cycle_len={} prefix_len={}",
+                    cycle.len(),
+                    pos
+                );
                 for &idx in cycle {
                     done[idx] = true;
                 }
@@ -429,6 +501,13 @@ impl Runner {
                     );
                 }
             } else {
+                if chain.len() > 1 {
+                    crate::debug_event!(
+                        "core.absolute_rename",
+                        "run chain_detected chain_len={}",
+                        chain.len()
+                    );
+                }
                 for &idx in chain.iter().rev() {
                     done[idx] = true;
                     self.run_single(
@@ -443,6 +522,18 @@ impl Runner {
                 }
             }
         }
+        crate::debug_event!(
+            "core.absolute_rename",
+            "run done moves={} exact_targets={} success={} skipped={} failed={} log_errors={} state_errors={} elapsed_ms={}",
+            moves.len(),
+            self.exact_targets,
+            result.success.len(),
+            result.skipped.len(),
+            result.failed.len(),
+            result.log_errors.len(),
+            result.state_errors.len(),
+            started.map_or(0, |t| t.elapsed().as_millis())
+        );
         result
     }
 
@@ -470,6 +561,13 @@ impl Runner {
         };
         match operation {
             Ok(actual) => {
+                crate::debug_event!(
+                    "core.absolute_rename",
+                    "run move_ok row={} old={:?} actual={:?}",
+                    movement.row,
+                    movement.source.path.display(),
+                    actual.display()
+                );
                 record_success(result, log, movement, actual);
             }
             Err(error) => {
@@ -478,6 +576,14 @@ impl Runner {
                 if let Some(temp) = temp {
                     self.rollback_staged(movement, &temp, &mut reason);
                 }
+                crate::debug_warn!(
+                    "core.absolute_rename",
+                    "run move_failed row={} old={:?} target={:?} err={}",
+                    movement.row,
+                    movement.source.path.display(),
+                    movement.target.display(),
+                    reason
+                );
                 report_failure(result, log, movement, reason);
             }
         }
@@ -521,6 +627,13 @@ impl Runner {
 
         if let Some((failed_idx, error)) = precheck_failure {
             let failed_message = format_move_error(error);
+            crate::debug_warn!(
+                "core.absolute_rename",
+                "run cycle_precheck_failed failed_row={} cycle_len={} err={}",
+                moves[failed_idx].row,
+                temps.len(),
+                failed_message
+            );
             for (idx, temp) in temps {
                 failed_dependencies.insert(idx);
                 let movement = &moves[idx];
@@ -551,6 +664,15 @@ impl Runner {
         if let Some((failed_idx, error)) = placement_failure {
             // Move already-placed members back to their temporary paths first so
             // all original source slots are free for full cycle rollback.
+            let failed_message = format_move_error(error);
+            crate::debug_warn!(
+                "core.absolute_rename",
+                "run cycle_place_failed failed_row={} placed_before_fail={} cycle_len={} err={}",
+                moves[failed_idx].row,
+                placed.len(),
+                temps.len(),
+                failed_message
+            );
             let mut undo_errors: HashMap<usize, String> = HashMap::new();
             for (idx, candidate, temp) in placed.into_iter().rev() {
                 let movement = &moves[idx];
@@ -568,7 +690,6 @@ impl Runner {
                     );
                 }
             }
-            let failed_message = format_move_error(error);
             for (idx, temp) in temps {
                 failed_dependencies.insert(idx);
                 let movement = &moves[idx];
@@ -588,7 +709,19 @@ impl Runner {
             return;
         }
 
+        crate::debug_event!(
+            "core.absolute_rename",
+            "run cycle_ok cycle_len={}",
+            placed.len()
+        );
         for (idx, actual, _) in placed {
+            crate::debug_event!(
+                "core.absolute_rename",
+                "run move_ok row={} old={:?} actual={:?}",
+                moves[idx].row,
+                moves[idx].source.path.display(),
+                actual.display()
+            );
             record_success(result, log.as_deref_mut(), &moves[idx], actual);
         }
     }

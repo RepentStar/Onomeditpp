@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::absolute_path::{self, Source};
 use crate::absolute_rename::MovePlan;
@@ -156,8 +157,14 @@ impl RenamePipeline {
     }
 
     pub fn prepare(&self, raw_paths: &[String]) -> Result<PlanSession, PipelineError> {
+        let started = crate::debug_log::is_enabled().then(Instant::now);
         let cwd = if self.absolute {
             if self.config.path_type != PathType::Full {
+                crate::debug_warn!(
+                    "core.pipeline",
+                    "prepare rejected reason=absolute_requires_full path_type={:?}",
+                    self.config.path_type
+                );
                 return Err(PipelineError::AbsoluteRequiresFull);
             }
             for (index, raw) in raw_paths.iter().enumerate() {
@@ -181,11 +188,23 @@ impl RenamePipeline {
             collection::collect_paths(raw_paths, self.recursive)
         };
         if paths.is_empty() {
+            crate::debug_warn!(
+                "core.pipeline",
+                "prepare status=no_files raw_paths={} absolute={} recursive={}",
+                raw_paths.len(),
+                self.absolute,
+                self.recursive
+            );
             return Err(PipelineError::NoFiles);
         }
         if paths.iter().any(|path| path.to_str().is_none()) {
+            crate::debug_warn!(
+                "core.pipeline",
+                "prepare status=non_utf8_path stage=collect"
+            );
             return Err(PipelineError::NonUtf8Path);
         }
+        let collected_count = paths.len();
         let mut items: Vec<PathItem> = paths.into_iter().map(PathItem::new).collect();
         if self.config.expand_subdirs {
             items = collection::expand(items, self.config.subdirs_depth, self.absolute);
@@ -194,6 +213,7 @@ impl RenamePipeline {
             items = collection::filter_gitignored(items);
         }
         if items.iter().any(|item| item.full().to_str().is_none()) {
+            crate::debug_warn!("core.pipeline", "prepare status=non_utf8_path stage=expand");
             return Err(PipelineError::NonUtf8Path);
         }
         items = collection::filter(items, &self.config.exclude, self.absolute);
@@ -222,8 +242,15 @@ impl RenamePipeline {
         items = collection::filter_overlapping_directories(items);
         items = collection::sort_items(items, &self.config.sort_by, self.config.sort_reverse);
         if items.is_empty() {
+            crate::debug_warn!(
+                "core.pipeline",
+                "prepare status=no_files_after_exclude collected={} absolute={}",
+                collected_count,
+                self.absolute
+            );
             return Err(PipelineError::NoFilesAfterExclude);
         }
+        let snapshot_started = crate::debug_log::is_enabled().then(Instant::now);
         let source_identities = if self.absolute {
             None
         } else {
@@ -259,6 +286,7 @@ impl RenamePipeline {
                 ))
             })
             .collect::<io::Result<Vec<_>>>()?;
+        let snapshot_ms = snapshot_started.map_or(0, |t| t.elapsed().as_millis());
         let temp_dir = (!self.config.temp_dir.is_empty()).then(|| Path::new(&self.config.temp_dir));
         let edit_file = if self.absolute && !self.config.open_editor {
             None
@@ -275,6 +303,22 @@ impl RenamePipeline {
                 })
                 .collect()
         });
+        crate::debug_event!(
+            "core.pipeline",
+            "prepare status=ok raw_paths={} collected={} items={} absolute={} recursive={} path_type={:?} snapshot_ms={} edit_file={:?} elapsed_ms={}",
+            raw_paths.len(),
+            collected_count,
+            items.len(),
+            self.absolute,
+            self.recursive,
+            self.config.path_type,
+            snapshot_ms,
+            edit_file
+                .as_ref()
+                .map(|f| f.path().display().to_string())
+                .unwrap_or_else(|| "none".to_owned()),
+            started.map_or(0, |t| t.elapsed().as_millis())
+        );
         Ok(PlanSession {
             items,
             edit_file,
@@ -323,9 +367,12 @@ impl RenamePipeline {
             } else {
                 Vec::new()
             };
+        let active_auto_rules = enabled_rules.len();
         let edited_rows =
             build_edited_rows(&session.items, &lines, path_type, absolute, &enabled_rules)?;
+        let mut compile_eval_ms = 0u128;
         let ordinary_lines = if self.config.apply_rules {
+            let eval_started = crate::debug_log::is_enabled().then(Instant::now);
             // An empty literal extension removes the suffix. In ordinary mode (no template
             // expressions), empty Name/Stem literals are also passed through so safety
             // sanitization or explicit non-empty validation handles them cleanly.
@@ -357,6 +404,7 @@ impl RenamePipeline {
             let mut results = compiled
                 .evaluate(&projects, &batch, &mut random)
                 .map_err(|error| PipelineError::Template(error.to_string()))?;
+            compile_eval_ms = eval_started.map_or(0, |t| t.elapsed().as_millis());
             for (row, result) in edited_rows.iter().zip(&mut results) {
                 if row.compile_text.is_empty()
                     && (row.eval_mode == RowEvalMode::Ext || !compiled.has_expressions())
@@ -375,6 +423,30 @@ impl RenamePipeline {
                     batch,
                     logger,
                 )?;
+                if crate::debug_log::is_enabled() {
+                    let mut ready = 0usize;
+                    let mut numbered = 0usize;
+                    let mut unchanged = 0usize;
+                    for row in &targets.rows {
+                        match row.status.as_str() {
+                            "ready" => ready += 1,
+                            "unchanged" => unchanged += 1,
+                            _ => numbered += 1,
+                        }
+                    }
+                    crate::debug_event!(
+                        "core.pipeline",
+                        "finish_plan template=true absolute={} path_type={:?} auto_rules={} rows={} ready={} numbered={} unchanged={} compile_eval_ms={}",
+                        absolute,
+                        path_type,
+                        active_auto_rules,
+                        targets.rows.len(),
+                        ready,
+                        numbered,
+                        unchanged,
+                        compile_eval_ms
+                    );
+                }
                 return Ok(PlanOutcome::Template(Box::new(targets)));
             }
             results
@@ -395,9 +467,16 @@ impl RenamePipeline {
                 recursive: self.recursive,
                 absolute: self.absolute,
             };
-            ordinary_pipeline
-                .plan_absolute(&session.items, &edited)
-                .map(PlanOutcome::Ordinary)
+            let pairs = ordinary_pipeline.plan_absolute(&session.items, &edited)?;
+            crate::debug_event!(
+                "core.pipeline",
+                "finish_plan template=false absolute=true path_type={:?} auto_rules={} pairs={} compile_eval_ms={}",
+                path_type,
+                active_auto_rules,
+                pairs.len(),
+                compile_eval_ms
+            );
+            Ok(PlanOutcome::Ordinary(pairs))
         } else {
             let pairs = session
                 .items
@@ -411,6 +490,14 @@ impl RenamePipeline {
                     Ok(RenamePair::new(item.full(), target))
                 })
                 .collect::<Result<Vec<_>, PipelineError>>()?;
+            crate::debug_event!(
+                "core.pipeline",
+                "finish_plan template=false absolute=false path_type={:?} auto_rules={} pairs={} compile_eval_ms={}",
+                path_type,
+                active_auto_rules,
+                pairs.len(),
+                compile_eval_ms
+            );
             Ok(PlanOutcome::Ordinary(pairs))
         }
     }
@@ -545,6 +632,11 @@ impl RenamePipeline {
         let temp_path = session.edit_path().to_owned();
         let outcome = self.finish_plan_outcome_with_logger(&session, logger.as_ref())?;
         if let PlanOutcome::Template(plan) = outcome {
+            crate::debug_event!(
+                "core.pipeline",
+                "complete mode=template_pending dry_run=true pairs={} duplicate_check=ok",
+                plan.pairs.len()
+            );
             return Ok(PipelineOutcome {
                 pairs: plan.pairs.clone(),
                 pending_template: Some(*plan),
@@ -556,7 +648,29 @@ impl RenamePipeline {
         let PlanOutcome::Ordinary(pairs) = outcome else {
             unreachable!()
         };
-        check_duplicate_targets(&pairs)?;
+        let mode = if session.absolute_sources.is_some() {
+            "absolute"
+        } else {
+            "ordinary"
+        };
+        if let Err(error) = check_duplicate_targets(&pairs) {
+            crate::debug_warn!(
+                "core.pipeline",
+                "complete mode={} dry_run={} pairs={} duplicate_check=conflicts({})",
+                mode,
+                dry_run,
+                pairs.len(),
+                error.conflicts.len()
+            );
+            return Err(error.into());
+        }
+        crate::debug_event!(
+            "core.pipeline",
+            "complete mode={} dry_run={} pairs={} duplicate_check=ok",
+            mode,
+            dry_run,
+            pairs.len()
+        );
         let absolute_plan = session
             .absolute_sources
             .take()
@@ -614,7 +728,27 @@ impl RenamePipeline {
             .iter()
             .map(|index| plan.pairs[*index].clone())
             .collect();
-        check_duplicate_targets(&pairs)?;
+        let mode = if plan.absolute_sources.is_some() {
+            "template_exact_absolute"
+        } else {
+            "template_exact"
+        };
+        if let Err(error) = check_duplicate_targets(&pairs) {
+            crate::debug_warn!(
+                "core.pipeline",
+                "execute_template_plan mode={} dry_run=false selected={} duplicate_check=conflicts({})",
+                mode,
+                pairs.len(),
+                error.conflicts.len()
+            );
+            return Err(error.into());
+        }
+        crate::debug_event!(
+            "core.pipeline",
+            "execute_template_plan mode={} dry_run=false selected={} duplicate_check=ok",
+            mode,
+            pairs.len()
+        );
         let snapshot = plan.source_identities.for_pairs(&pairs);
         for pair in &pairs {
             let expected = snapshot
@@ -1432,6 +1566,8 @@ impl Renamer {
         mut move_entry: impl FnMut(&Path, &Path) -> io::Result<()>,
         mut log: Option<&mut CheckedSession>,
     ) -> RenameResult {
+        let started = crate::debug_log::is_enabled().then(Instant::now);
+        let is_restore = log.as_ref().is_some_and(|log| log.is_restore());
         let mut result = RenameResult::default();
         let identities: Vec<_> = self.restore_identities.take().unwrap_or_else(|| {
             pairs
@@ -1469,6 +1605,12 @@ impl Renamer {
             if pair.old == pair.requested_new {
                 pending.remove(&old_key);
                 result.skipped.push(pair.old.clone());
+                crate::debug_event!(
+                    "core.pipeline",
+                    "renamer skip index={} path={:?}",
+                    index,
+                    pair.old.display()
+                );
                 if log.as_ref().is_some_and(|log| log.is_restore()) {
                     self.record(
                         log.as_deref_mut(),
@@ -1483,6 +1625,19 @@ impl Renamer {
             let mut actual_new = pair.requested_new.clone();
             let operation = (|| -> io::Result<()> {
                 check_identity(&pair.old, identities[index])?;
+                if is_restore {
+                    crate::debug_event!(
+                        "core.pipeline",
+                        "restore_identity index={} status={} path={:?}",
+                        index,
+                        if identities[index].is_some() {
+                            "match"
+                        } else {
+                            "legacy_no_identity"
+                        },
+                        pair.old.display()
+                    );
+                }
                 if pair.old.to_str().is_none() || actual_new.to_str().is_none() {
                     return Err(io::Error::other(PipelineError::NonUtf8Path));
                 }
@@ -1500,6 +1655,13 @@ impl Renamer {
                             Err(error) => return Err(error),
                         }
                     }
+                    crate::debug_event!(
+                        "core.pipeline",
+                        "renamer stage displaced={} from={:?} to={:?}",
+                        displaced,
+                        actual_new.display(),
+                        temporary.display()
+                    );
                     removed.insert(displaced);
                     moved.push((temporary, displaced));
                     if displaced == index {
@@ -1514,6 +1676,13 @@ impl Renamer {
                         }
                         actual_new =
                             next_available_path(&pair.requested_new, is_dirs[index], &reserved);
+                        crate::debug_event!(
+                            "core.pipeline",
+                            "renamer numbered index={} requested={:?} actual={:?}",
+                            index,
+                            pair.requested_new.display(),
+                            actual_new.display()
+                        );
                     }
                     check_identity(&pair.old, identities[index])?;
                     match move_entry(&pair.old, &actual_new) {
@@ -1528,6 +1697,13 @@ impl Renamer {
                             reserved.insert(path_key(&actual_new));
                             actual_new =
                                 next_available_path(&pair.requested_new, is_dirs[index], &reserved);
+                            crate::debug_event!(
+                                "core.pipeline",
+                                "renamer numbered_retry index={} requested={:?} actual={:?}",
+                                index,
+                                pair.requested_new.display(),
+                                actual_new.display()
+                            );
                         }
                         Err(error) => return Err(error),
                     }
@@ -1537,6 +1713,13 @@ impl Renamer {
             match operation {
                 Ok(()) if removed.contains(&index) => {}
                 Ok(()) => {
+                    crate::debug_event!(
+                        "core.pipeline",
+                        "renamer move_ok index={} old={:?} actual={:?}",
+                        index,
+                        pair.old.display(),
+                        actual_new.display()
+                    );
                     result.success.push((pair.old.clone(), actual_new.clone()));
                     self.record(
                         log.as_deref_mut(),
@@ -1547,6 +1730,14 @@ impl Renamer {
                     );
                 }
                 Err(error) => {
+                    crate::debug_warn!(
+                        "core.pipeline",
+                        "renamer move_failed index={} old={:?} target={:?} err={}",
+                        index,
+                        pair.old.display(),
+                        actual_new.display(),
+                        error
+                    );
                     result
                         .failed
                         .push((pair.old.clone(), actual_new.clone(), error.to_string()));
@@ -1573,6 +1764,13 @@ impl Renamer {
                         break Err(io::Error::other("预览目标已被占用，请重新生成计划"));
                     }
                     target = next_available_path(requested, is_dirs[index], &reserved);
+                    crate::debug_event!(
+                        "core.pipeline",
+                        "renamer staged_numbered index={} requested={:?} actual={:?}",
+                        index,
+                        requested.display(),
+                        target.display()
+                    );
                 }
                 let checked = check_identity(&temporary, identities[index]);
                 if let Err(error) = checked {
@@ -1589,12 +1787,26 @@ impl Renamer {
                         }
                         reserved.insert(path_key(&target));
                         target = next_available_path(requested, is_dirs[index], &reserved);
+                        crate::debug_event!(
+                            "core.pipeline",
+                            "renamer staged_numbered_retry index={} requested={:?} actual={:?}",
+                            index,
+                            requested.display(),
+                            target.display()
+                        );
                     }
                     Err(error) => break Err(error),
                 }
             };
             match operation {
                 Ok(()) => {
+                    crate::debug_event!(
+                        "core.pipeline",
+                        "renamer staged_move_ok index={} old={:?} actual={:?}",
+                        index,
+                        old.display(),
+                        target.display()
+                    );
                     result.success.push((old.clone(), target.clone()));
                     self.record(log.as_deref_mut(), index, &old, &target, &mut result);
                 }
@@ -1617,6 +1829,14 @@ impl Renamer {
                     } else {
                         reason.push_str(&format!("；暂存项保留在: {}", temporary.display()));
                     }
+                    crate::debug_warn!(
+                        "core.pipeline",
+                        "renamer staged_move_failed index={} old={:?} target={:?} err={}",
+                        index,
+                        old.display(),
+                        target.display(),
+                        reason
+                    );
                     result
                         .failed
                         .push((old.clone(), target.clone(), reason.clone()));
@@ -1628,6 +1848,19 @@ impl Renamer {
                 }
             }
         }
+        crate::debug_event!(
+            "core.pipeline",
+            "renamer done pairs={} exact_targets={} restore={} success={} skipped={} failed={} log_errors={} state_errors={} elapsed_ms={}",
+            pairs.len(),
+            self.exact_targets,
+            is_restore,
+            result.success.len(),
+            result.skipped.len(),
+            result.failed.len(),
+            result.log_errors.len(),
+            result.state_errors.len(),
+            started.map_or(0, |t| t.elapsed().as_millis())
+        );
         result
     }
 
@@ -1734,6 +1967,11 @@ fn check_identity(path: &Path, expected: Option<Identity>) -> io::Result<()> {
     if let Some(expected) = expected
         && entry_identity(path)? != Some(expected)
     {
+        crate::debug_warn!(
+            "core.pipeline",
+            "identity_check status=mismatch path={:?}",
+            path.display()
+        );
         return Err(io::Error::other("源目录项身份已变化，已跳过"));
     }
     Ok(())
@@ -1760,6 +1998,11 @@ pub fn rename_ensure_parent(old: &Path, new: &Path) -> io::Result<()> {
             if parent.as_os_str().is_empty() {
                 return Err(error);
             }
+            crate::debug_event!(
+                "core.pipeline",
+                "rename_ensure_parent create_dir_all parent={:?}",
+                parent.display()
+            );
             fs::create_dir_all(parent)?;
             rename_no_replace(old, new)
         }
@@ -1782,14 +2025,30 @@ pub fn restore_snapshot(
     snapshot: &RestoreSnapshot,
     partial_lines: Option<&[String]>,
 ) -> Result<RenameResult, PipelineError> {
+    let started = crate::debug_log::is_enabled().then(Instant::now);
     let operation = logger.lock_operation()?;
-    snapshot.verify(logger)?;
+    if let Err(error) = snapshot.verify(logger) {
+        crate::debug_warn!(
+            "core.pipeline",
+            "restore_snapshot verify=failed entries={} err={}",
+            snapshot.entries().len(),
+            error
+        );
+        return Err(error.into());
+    }
     let original = snapshot.entries();
     let indexes = if let Some(lines) = partial_lines {
         partial_indexes(original, lines)?
     } else {
         (0..original.len()).collect()
     };
+    crate::debug_event!(
+        "core.pipeline",
+        "restore_snapshot verify=ok snapshot_entries={} partial={} selected={}",
+        original.len(),
+        partial_lines.is_some(),
+        indexes.len()
+    );
     if indexes.is_empty() {
         return Ok(RenameResult::default());
     }
@@ -1812,6 +2071,13 @@ pub fn restore_snapshot(
             entry_refs.push(original_refs[index]);
         }
         if result.identity_warnings.is_empty() && identities.iter().any(Option::is_none) {
+            let missing_count = identities.iter().filter(|id| id.is_none()).count();
+            crate::debug_warn!(
+                "core.pipeline",
+                "restore_snapshot legacy_identity_warning missing_count={} session_entries={}",
+                missing_count,
+                identities.len()
+            );
             result
                 .identity_warnings
                 .push("部分日志记录没有身份数据，缺失项按路径兼容恢复".to_owned());
@@ -1829,6 +2095,19 @@ pub fn restore_snapshot(
             break;
         }
     }
+    crate::debug_event!(
+        "core.pipeline",
+        "restore_snapshot done snapshot_entries={} selected={} success={} skipped={} failed={} log_errors={} state_errors={} identity_warnings={} elapsed_ms={}",
+        original.len(),
+        indexes.len(),
+        result.success.len(),
+        result.skipped.len(),
+        result.failed.len(),
+        result.log_errors.len(),
+        result.state_errors.len(),
+        result.identity_warnings.len(),
+        started.map_or(0, |t| t.elapsed().as_millis())
+    );
     Ok(result)
 }
 
@@ -1882,11 +2161,27 @@ fn restore_absolute_session(
                 continue;
             }
         };
-        if let Some(expected_id) = expected_id
-            && source.identity != *expected_id
-        {
-            preflight_failures.push((pair, "源目录项身份已变化，已跳过".into()));
-            continue;
+        if let Some(expected_id) = expected_id {
+            if source.identity != *expected_id {
+                crate::debug_warn!(
+                    "core.pipeline",
+                    "restore_absolute_identity status=mismatch path={:?}",
+                    pair.old.display()
+                );
+                preflight_failures.push((pair, "源目录项身份已变化，已跳过".into()));
+                continue;
+            }
+            crate::debug_event!(
+                "core.pipeline",
+                "restore_absolute_identity status=match path={:?}",
+                pair.old.display()
+            );
+        } else {
+            crate::debug_event!(
+                "core.pipeline",
+                "restore_absolute_identity status=legacy_no_identity path={:?}",
+                pair.old.display()
+            );
         }
         if !seen.insert(source.key()) {
             has_duplicate_source = true;
