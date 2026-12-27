@@ -35,6 +35,7 @@ Onomedit 把待改名称写进临时文件，每行一个。你可以用记事�
 | 编辑器适配     | 自动探测编辑器，支持 `code -w`、多标签轮询、超时控制                  | `config set-editor code -w`       |
 | 配置 & 语言    | 查看 / 修改 / 重置配置，中英文切换，和 Python 版设置互通              | `onomedit config`                 |
 | Shell 补全     | bash / zsh / fish / pwsh / psc 补全脚本                               | `onomedit completion pwsh`        |
+| 调试日志       | `--debug` 记录收集、编辑器等待、移动与恢复细节                        | `onomedit rename *.jpg --debug`   |
 | 三种发行版     | 完整版、纯 CLI、纯 GUI，按需下载                                      | 见[安装](#安装)                   |
 
 想动手直接看[快速上手](#快速上手)，更多玩法在[示例](#示例)，细节都在[详细文档](#详细文档)

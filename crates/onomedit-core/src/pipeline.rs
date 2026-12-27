@@ -2319,6 +2319,11 @@ fn restore_single_absolute_entry(
     if let Some(expected_id) = expected_id
         && source.identity != expected_id
     {
+        crate::debug_warn!(
+            "core.pipeline",
+            "restore_absolute_identity status=mismatch path={:?}",
+            pair.old.display()
+        );
         record_restore_failure(result, checked, pair, "源目录项身份已变化，已跳过".into());
         return Ok(());
     }

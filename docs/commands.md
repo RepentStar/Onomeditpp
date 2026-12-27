@@ -14,6 +14,23 @@
 | `version`                                                 | 显示版本                   |
 | `completion shell`                                        | 生成 shell 补全脚本        |
 
+## 全局选项：`--debug`
+
+`--debug` 可写在子命令前或子命令后，用于排查收集、编辑器等待、计划、文件移动、日志与恢复等问题：
+
+```powershell
+onomedit --debug rename *.jpg --dry-run
+onomedit rename *.jpg --dry-run --debug
+onomedit restore --debug
+onomedit gui --debug
+onomedit-gui --debug
+```
+
+- CLI 与 `onomedit gui --debug` 会实时输出调试记录到 `stderr`，同时追加写入配置目录下的 `debug.log`（LF 换行）；`stdout` 保持纯净，不影响 `completion`、`history` 等重定向输出
+- 纯 GUI 版 `onomedit-gui --debug` 不弹出控制台，仅追加写入配置目录下的 `debug.log`
+- 不传 `--debug` 时不会创建 `debug.log`，也无额外开销
+- `--` 之后的参数以及 `config set-editor` 之后的编辑器命令参数保持字面语义，例如 `onomedit rename -- --debug` 将 `--debug` 视为文件名，`onomedit config set-editor myed --debug` 会将其保留为编辑器参数；若要同时记录该次命令的调试日志，请把 `--debug` 写在前面（`onomedit --debug config set-editor myed --debug`）
+
 ## `help [topic]`
 
 项目使用 `help` 子命令。`topic` 可省略，或填写子命令名

@@ -26,8 +26,21 @@ const WINDOW_TITLE: &str = "Onomedit - 批量重命名";
 mod restore_failure;
 
 pub fn run() -> eframe::Result<()> {
-    let config = config::try_load().map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    onomedit_core::debug_event!("gui.lifecycle", "run_start");
+    let config = config::try_load().map_err(|error| {
+        onomedit_core::debug_warn!("gui.lifecycle", "config_load status=error error={}", error);
+        eframe::Error::AppCreation(Box::new(error))
+    })?;
     let language = Language::from_code(&config.language);
+    onomedit_core::debug_event!(
+        "gui.lifecycle",
+        "config_loaded language={} path_type={} expand_subdirs={} depth={} respect_gitignore={}",
+        config.language,
+        config.path_type,
+        config.expand_subdirs,
+        config.subdirs_depth,
+        config.respect_gitignore
+    );
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/onomedit.png"))
         .expect("the embedded Onomedit window icon must be a valid PNG");
     let options = eframe::NativeOptions {
@@ -36,11 +49,24 @@ pub fn run() -> eframe::Result<()> {
             .with_icon(icon),
         ..eframe::NativeOptions::default()
     };
-    eframe::run_native(
-        language.text(WINDOW_TITLE),
+    let title = language.text(WINDOW_TITLE);
+    onomedit_core::debug_event!(
+        "gui.lifecycle",
+        "viewport_launch title={:?} size=900x640",
+        title
+    );
+    let result = eframe::run_native(
+        title,
         options,
         Box::new(move |creation| Ok(Box::new(OnomeditApp::new(creation, config)))),
-    )
+    );
+    match &result {
+        Ok(()) => onomedit_core::debug_event!("gui.lifecycle", "run_done status=ok"),
+        Err(error) => {
+            onomedit_core::debug_warn!("gui.lifecycle", "run_done status=error error={}", error)
+        }
+    }
+    result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +321,16 @@ impl OnomeditApp {
     fn new(creation: &eframe::CreationContext<'_>, config: Config) -> Self {
         install_system_font(&creation.egui_ctx);
         let language = Language::from_code(&config.language);
+        onomedit_core::debug_event!(
+            "gui.lifecycle",
+            "app_new language={} path_type={} expand_subdirs={} depth={}",
+            config.language,
+            config.path_type,
+            config.expand_subdirs,
+            config.subdirs_depth
+        );
+        let debug_init_warning = onomedit_core::debug_log::init_warning();
+        let status = initial_status(language, debug_init_warning.as_deref());
         let (sender, receiver) = mpsc::channel();
         Self {
             path_type: config.path_type,
@@ -303,7 +339,7 @@ impl OnomeditApp {
             config,
             raw_paths: Vec::new(),
             shown_paths: Vec::new(),
-            status: language.text("就绪（可拖入文件或文件夹）").to_owned(),
+            status,
             busy: false,
             refresh_generation: 0,
             refresh_pending: false,
@@ -350,17 +386,27 @@ impl OnomeditApp {
         let language = self.language();
         let sender = self.sender.clone();
         let repaint = context.clone();
-        let handle = std::thread::spawn(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                task(sender.clone(), repaint.clone())
-            }));
-            let event = match outcome {
-                Ok(Ok(terminal)) => terminal,
-                Ok(Err(error)) => WorkerEvent::Failed(translate_core_message(&error, language)),
-                Err(payload) => WorkerEvent::Failed(format_worker_panic(language, payload)),
-            };
-            send_event(&sender, &repaint, event);
-        });
+        let handle = std::thread::Builder::new()
+            .name("gui-worker".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    task(sender.clone(), repaint.clone())
+                }));
+                let event = match outcome {
+                    Ok(Ok(terminal)) => terminal,
+                    Ok(Err(error)) => {
+                        onomedit_core::debug_warn!("gui.worker", "failed error={}", error);
+                        WorkerEvent::Failed(translate_core_message(&error, language))
+                    }
+                    Err(payload) => {
+                        let message = format_worker_panic(language, payload);
+                        onomedit_core::debug_warn!("gui.worker", "panic error={}", message);
+                        WorkerEvent::Failed(message)
+                    }
+                };
+                send_event(&sender, &repaint, event);
+            })
+            .expect("failed to spawn gui-worker thread");
         self.worker_handles.push(handle);
     }
 
@@ -436,9 +482,11 @@ impl OnomeditApp {
 
     fn add_clipboard_paths(&mut self, context: &egui::Context, paths: Vec<PathBuf>) {
         if paths.is_empty() {
+            onomedit_core::debug_event!("gui.action", "add_clipboard status=empty");
             self.pending_add_status = None;
             self.status = self.language().text("剪贴板为空或不可读").to_owned();
         } else {
+            onomedit_core::debug_event!("gui.action", "add_clipboard count={}", paths.len());
             self.add_paths_async(context, paths);
         }
     }
@@ -453,6 +501,7 @@ impl OnomeditApp {
                 .collect()
         });
         if !dropped.is_empty() && !self.busy && matches!(self.view, View::Main) {
+            onomedit_core::debug_event!("gui.action", "drop_files count={}", dropped.len());
             self.add_paths_async(context, dropped);
         }
     }
@@ -499,34 +548,60 @@ impl OnomeditApp {
         self.reap_finished_workers();
         let mut request = self.build_refresh_request();
         request.baseline_raw_paths = baseline_raw_paths;
+        onomedit_core::debug_event!(
+            "gui.refresh",
+            "start generation={} raw_paths={} expand_subdirs={} depth={} has_baseline={}",
+            request.generation,
+            request.raw_paths.len(),
+            request.expand_subdirs,
+            request.depth,
+            request.baseline_raw_paths.is_some()
+        );
         let language = self.language();
         let sender = self.sender.clone();
         let repaint = context.clone();
-        let handle = std::thread::spawn(move || {
-            let generation = request.generation;
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let paths = compute_shown_paths(&request);
-                let baseline_shown = request.baseline_raw_paths.as_ref().map(|raw_paths| {
-                    let mut baseline_request = request.clone();
-                    baseline_request.raw_paths = raw_paths.clone();
-                    baseline_request.baseline_raw_paths = None;
-                    compute_shown_paths(&baseline_request)
-                });
-                (paths, baseline_shown)
-            }));
-            let event = match outcome {
-                Ok((paths, baseline_shown)) => WorkerEvent::PathsRefreshed {
-                    generation,
-                    paths,
-                    baseline_shown,
-                },
-                Err(payload) => WorkerEvent::RefreshFailed {
-                    generation,
-                    error: format_worker_panic(language, payload),
-                },
-            };
-            send_event(&sender, &repaint, event);
-        });
+        let handle = std::thread::Builder::new()
+            .name("gui-refresh".into())
+            .spawn(move || {
+                let generation = request.generation;
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let paths = compute_shown_paths(&request);
+                    let baseline_shown = request.baseline_raw_paths.as_ref().map(|raw_paths| {
+                        let mut baseline_request = request.clone();
+                        baseline_request.raw_paths = raw_paths.clone();
+                        baseline_request.baseline_raw_paths = None;
+                        compute_shown_paths(&baseline_request)
+                    });
+                    (paths, baseline_shown)
+                }));
+                let event = match outcome {
+                    Ok((paths, baseline_shown)) => {
+                        onomedit_core::debug_event!(
+                            "gui.refresh",
+                            "worker_done generation={} shown={}",
+                            generation,
+                            paths.len()
+                        );
+                        WorkerEvent::PathsRefreshed {
+                            generation,
+                            paths,
+                            baseline_shown,
+                        }
+                    }
+                    Err(payload) => {
+                        let error = format_worker_panic(language, payload);
+                        onomedit_core::debug_warn!(
+                            "gui.refresh",
+                            "worker_panic generation={} error={}",
+                            generation,
+                            error
+                        );
+                        WorkerEvent::RefreshFailed { generation, error }
+                    }
+                };
+                send_event(&sender, &repaint, event);
+            })
+            .expect("failed to spawn gui-refresh thread");
         self.worker_handles.push(handle);
     }
 
@@ -597,6 +672,17 @@ impl OnomeditApp {
         let initial_shown_paths = self.shown_paths.clone();
 
         self.busy = true;
+        onomedit_core::debug_event!(
+            "gui.plan",
+            "start no_editor={} dry_run={} open_editor={} path_type={} pending_refresh={} raw_paths={} shown_paths={}",
+            no_editor,
+            dry_run,
+            settings.open_editor,
+            settings.path_type,
+            pending_refresh,
+            raw_paths.len(),
+            initial_shown_paths.len()
+        );
         self.status = if settings.open_editor {
             language.text("后台线程：准备文件并等待编辑器…").to_owned()
         } else {
@@ -672,6 +758,14 @@ impl OnomeditApp {
                 let signature = session
                     .signature()
                     .map_err(|error| translate_core_message(&error.to_string(), language))?;
+                onomedit_core::debug_event!(
+                    "gui.plan",
+                    "editor_wait command={:?} edit_path={} multi_tab={} timeout_s={}",
+                    settings.editor,
+                    session.edit_path().display(),
+                    settings.multi_tab,
+                    settings.editor_timeout
+                );
                 editor::launch_and_wait(
                     &settings.editor,
                     session.edit_path(),
@@ -688,6 +782,7 @@ impl OnomeditApp {
                     },
                 )
                 .map_err(|error| translate_core_message(&error.to_string(), language))?;
+                onomedit_core::debug_event!("gui.plan", "editor_done status=ok");
             }
             let outcome = pipeline
                 .finish_plan_outcome(&session)
@@ -700,6 +795,11 @@ impl OnomeditApp {
             };
             let conflicts = find_duplicate_targets(&pairs);
             if !conflicts.is_empty() {
+                onomedit_core::debug_warn!(
+                    "gui.plan",
+                    "duplicate_targets groups={}",
+                    conflicts.len()
+                );
                 return Err(translate_core_message(
                     &DuplicateTargetError { conflicts }.to_string(),
                     language,
@@ -710,6 +810,12 @@ impl OnomeditApp {
                 dry_run,
                 template_plan.is_some(),
             ) {
+                onomedit_core::debug_event!(
+                    "gui.plan",
+                    "outcome=direct_execute pairs={} skip_confirmation={}",
+                    pairs.len(),
+                    settings.skip_confirmation
+                );
                 let logger = RenameLogger::new(config::log_dir());
                 let result = Renamer::run_checked_with_snapshot(
                     &pairs,
@@ -722,6 +828,13 @@ impl OnomeditApp {
                     operation: Operation::Rename,
                 })
             } else {
+                onomedit_core::debug_event!(
+                    "gui.plan",
+                    "outcome=confirm_view pairs={} dry_run={} template={}",
+                    pairs.len(),
+                    dry_run,
+                    template_plan.is_some()
+                );
                 Ok(WorkerEvent::Planned {
                     pairs,
                     identities: session.identity_snapshot(),
@@ -749,10 +862,19 @@ impl OnomeditApp {
         let identities = confirmation.selected_identities();
         let template_plan = confirmation.template_plan.clone();
         let selected_indexes = confirmation.selected_indexes();
+        let total_rows = confirmation.rows.len();
         if pairs.is_empty() {
+            onomedit_core::debug_event!("gui.confirm", "execute_blocked reason=none_selected");
             self.status = self.language().text("未勾选任何项目").to_owned();
             return;
         }
+        onomedit_core::debug_event!(
+            "gui.confirm",
+            "execute selected={} total={} template={}",
+            pairs.len(),
+            total_rows,
+            template_plan.is_some()
+        );
         self.busy = true;
         let language = self.language();
         self.status = language.text("后台线程：正在执行重命名…").to_owned();
@@ -782,10 +904,19 @@ impl OnomeditApp {
         self.pending_add_status = None;
         match logger.snapshot(false) {
             Ok(snapshot) if snapshot.entries().is_empty() => {
+                onomedit_core::debug_event!("gui.restore", "request status=empty");
                 self.status = self.language().text("没有可恢复的记录").to_owned();
             }
-            Ok(snapshot) => self.view = View::RestoreConfirm(snapshot),
+            Ok(snapshot) => {
+                onomedit_core::debug_event!(
+                    "gui.restore",
+                    "request status=confirm_view entries={}",
+                    snapshot.entries().len()
+                );
+                self.view = View::RestoreConfirm(snapshot);
+            }
             Err(error) => {
+                onomedit_core::debug_warn!("gui.restore", "request status=error error={}", error);
                 let message = translate_core_message(&error.to_string(), self.language());
                 self.show_failure(message);
             }
@@ -794,12 +925,14 @@ impl OnomeditApp {
 
     fn request_clear_history(&mut self) {
         if !self.busy {
+            onomedit_core::debug_event!("gui.history", "clear_request");
             self.pending_add_status = None;
             self.view = View::ClearHistoryConfirm;
         }
     }
 
     fn cancel_clear_history(&mut self) {
+        onomedit_core::debug_event!("gui.history", "clear_cancel");
         self.pending_add_status = None;
         self.view = View::Main;
         self.status = self.language().text("已取消清空历史").to_owned();
@@ -809,10 +942,16 @@ impl OnomeditApp {
         self.pending_add_status = None;
         match logger.clear_history() {
             Ok(()) => {
+                onomedit_core::debug_event!("gui.history", "clear_confirm status=ok");
                 self.view = View::Main;
                 self.status = self.language().text("历史记录已清空").to_owned();
             }
             Err(error) => {
+                onomedit_core::debug_warn!(
+                    "gui.history",
+                    "clear_confirm status=error error={}",
+                    error
+                );
                 let message = translate_core_message(&error.to_string(), self.language());
                 self.show_failure(message);
             }
@@ -823,6 +962,11 @@ impl OnomeditApp {
         if self.busy {
             return;
         }
+        onomedit_core::debug_event!(
+            "gui.restore",
+            "execute entries={}",
+            snapshot.entries().len()
+        );
         self.busy = true;
         let language = self.language();
         self.status = language.text("后台线程：正在恢复上次重命名…").to_owned();
@@ -858,6 +1002,12 @@ impl OnomeditApp {
                     if generation == self.refresh_generation {
                         self.shown_paths = paths;
                         self.refresh_pending = false;
+                        onomedit_core::debug_event!(
+                            "gui.refresh",
+                            "applied generation={} shown={}",
+                            generation,
+                            self.shown_paths.len()
+                        );
                         if let Some(pending) = self.pending_add_status.take()
                             && pending.generation == generation
                         {
@@ -869,13 +1019,33 @@ impl OnomeditApp {
                             let added = count_added_paths(&before_shown, &self.shown_paths);
                             self.status = self.format_added_status(added, self.shown_paths.len());
                         }
+                    } else {
+                        onomedit_core::debug_event!(
+                            "gui.refresh",
+                            "superseded generation={} current={}",
+                            generation,
+                            self.refresh_generation
+                        );
                     }
                 }
                 WorkerEvent::RefreshFailed { generation, error } => {
                     if generation == self.refresh_generation {
+                        onomedit_core::debug_warn!(
+                            "gui.refresh",
+                            "failed generation={} error={}",
+                            generation,
+                            error
+                        );
                         self.refresh_pending = false;
                         self.pending_add_status = None;
                         self.show_failure(error);
+                    } else {
+                        onomedit_core::debug_event!(
+                            "gui.refresh",
+                            "failed_superseded generation={} current={}",
+                            generation,
+                            self.refresh_generation
+                        );
                     }
                 }
                 WorkerEvent::Planned {
@@ -911,6 +1081,17 @@ impl OnomeditApp {
                 WorkerEvent::Completed { result, operation } => {
                     self.busy = false;
                     self.close_at = None;
+                    onomedit_core::debug_event!(
+                        "gui.worker",
+                        "completed operation={:?} success={} failed={} skipped={} log_errors={} state_errors={} warnings={}",
+                        operation,
+                        result.success.len(),
+                        result.failed.len(),
+                        result.skipped.len(),
+                        result.log_errors.len(),
+                        result.state_errors.len(),
+                        result.identity_warnings.len()
+                    );
                     self.status = format_result(language, operation, &result);
                     if !result.log_errors.is_empty()
                         || !result.state_errors.is_empty()
@@ -949,6 +1130,10 @@ impl OnomeditApp {
                         && result.state_errors.is_empty()
                         && result.identity_warnings.is_empty()
                     {
+                        onomedit_core::debug_event!(
+                            "gui.lifecycle",
+                            "exit_after_scheduled delay_ms=600"
+                        );
                         self.close_at = Some(Instant::now() + Duration::from_millis(600));
                     }
                 }
@@ -973,6 +1158,7 @@ impl OnomeditApp {
 
     fn handle_close_request(&mut self, context: &egui::Context) {
         if self.busy && context.input(|input| input.viewport().close_requested()) {
+            onomedit_core::debug_event!("gui.lifecycle", "close_blocked busy=true");
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = self
                 .language()
@@ -989,11 +1175,13 @@ impl OnomeditApp {
             if ui.button(language.text("添加文件…")).clicked()
                 && let Some(paths) = rfd::FileDialog::new().pick_files()
             {
+                onomedit_core::debug_event!("gui.action", "add_files picked={}", paths.len());
                 self.add_paths_async(context, paths);
             }
             if ui.button(language.text("添加文件夹…")).clicked()
                 && let Some(path) = rfd::FileDialog::new().pick_folder()
             {
+                onomedit_core::debug_event!("gui.action", "add_folder path={}", path.display());
                 self.add_paths_async(context, [path]);
             }
             if ui.button(language.text("从剪贴板")).clicked() {
@@ -1002,6 +1190,12 @@ impl OnomeditApp {
                 self.add_clipboard_paths(context, paths);
             }
             if ui.button(language.text("清空")).clicked() {
+                onomedit_core::debug_event!(
+                    "gui.action",
+                    "clear_paths raw={} shown={}",
+                    self.raw_paths.len(),
+                    self.shown_paths.len()
+                );
                 self.raw_paths.clear();
                 self.shown_paths.clear();
                 self.refresh_generation = self.refresh_generation.wrapping_add(1);
@@ -1024,6 +1218,7 @@ impl OnomeditApp {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(language.text("路径类型:"));
+            let previous_path_type = self.path_type;
             egui::ComboBox::from_id_salt("main_path_type")
                 .selected_text(self.path_type.to_string())
                 .show_ui(ui, |ui| {
@@ -1032,10 +1227,23 @@ impl OnomeditApp {
                         ui.selectable_value(&mut self.path_type, path_type, value);
                     }
                 });
+            if self.path_type != previous_path_type {
+                onomedit_core::debug_event!(
+                    "gui.action",
+                    "path_type_changed from={} to={}",
+                    previous_path_type,
+                    self.path_type
+                );
+            }
             if ui
                 .checkbox(&mut self.expand_subdirs, language.text("展开子文件夹"))
                 .changed()
             {
+                onomedit_core::debug_event!(
+                    "gui.action",
+                    "expand_subdirs_changed value={}",
+                    self.expand_subdirs
+                );
                 self.start_refresh_paths(context);
             }
             ui.label(language.text("层级:"));
@@ -1043,6 +1251,7 @@ impl OnomeditApp {
                 .add(egui::DragValue::new(&mut self.depth).range(0..=99))
                 .changed()
             {
+                onomedit_core::debug_event!("gui.action", "depth_changed value={}", self.depth);
                 self.start_refresh_paths(context);
             }
         });
@@ -1197,6 +1406,7 @@ impl OnomeditApp {
             });
         if cancel {
             let dry_run = confirmation.dry_run;
+            onomedit_core::debug_event!("gui.confirm", "cancel dry_run={}", dry_run);
             self.view = View::Main;
             self.status = if dry_run {
                 language.text("预览已关闭（未执行）").to_owned()
@@ -1389,10 +1599,12 @@ impl OnomeditApp {
                     });
             });
         if reset_requested {
+            onomedit_core::debug_event!("gui.settings", "reset_defaults");
             self.view = View::Settings(SettingsDraft::reset_defaults(
                 draft.config.loaded_bytes.clone(),
             ));
         } else if cancel_requested {
+            onomedit_core::debug_event!("gui.settings", "cancel");
             self.view = View::Main;
             self.status = language.text("设置未更改").to_owned();
         } else if save_requested {
@@ -1402,6 +1614,14 @@ impl OnomeditApp {
             match draft.finish() {
                 Ok(config) => match config::commit_candidate_at(config, &config::config_path()) {
                     Ok(config) => {
+                        onomedit_core::debug_event!(
+                            "gui.settings",
+                            "save status=ok language={} path_type={} expand_subdirs={} depth={}",
+                            config.language,
+                            config.path_type,
+                            config.expand_subdirs,
+                            config.subdirs_depth
+                        );
                         self.config = config;
                         self.path_type = self.config.path_type;
                         self.expand_subdirs = self.config.expand_subdirs;
@@ -1411,6 +1631,11 @@ impl OnomeditApp {
                         self.status = self.language().text("设置已保存").to_owned();
                     }
                     Err(error) => {
+                        onomedit_core::debug_warn!(
+                            "gui.settings",
+                            "save status=error error={}",
+                            error
+                        );
                         let error = translate_core_message(&error.to_string(), language);
                         self.status = match language {
                             Language::ZhCn => format!("保存设置失败: {error}"),
@@ -1419,6 +1644,11 @@ impl OnomeditApp {
                     }
                 },
                 Err(error) => {
+                    onomedit_core::debug_warn!(
+                        "gui.settings",
+                        "validate status=error error={}",
+                        error
+                    );
                     let error = translate_core_message(&error, language);
                     self.status = match language {
                         Language::ZhCn => format!("设置无效: {error}"),
@@ -1444,6 +1674,7 @@ impl OnomeditApp {
             self.execute_restore(context, snapshot);
         }
         if ui.button(language.text("取消")).clicked() {
+            onomedit_core::debug_event!("gui.restore", "cancel");
             self.view = View::Main;
         }
     }
@@ -1479,8 +1710,17 @@ impl OnomeditApp {
     fn open_settings(&mut self, path: &Path) {
         self.pending_add_status = None;
         match config::try_load_from(path) {
-            Ok(current) => self.view = View::Settings(SettingsDraft::new(&current)),
+            Ok(current) => {
+                onomedit_core::debug_event!("gui.settings", "open path={}", path.display());
+                self.view = View::Settings(SettingsDraft::new(&current));
+            }
             Err(error) => {
+                onomedit_core::debug_warn!(
+                    "gui.settings",
+                    "open path={} status=error error={}",
+                    path.display(),
+                    error
+                );
                 self.status = translate_core_message(&error.to_string(), self.language());
             }
         }
@@ -1499,6 +1739,7 @@ impl eframe::App for OnomeditApp {
             .close_at
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
+            onomedit_core::debug_event!("gui.lifecycle", "exit_after_triggered");
             context.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if let Some(deadline) = self.close_at {
             context.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
@@ -1553,6 +1794,11 @@ impl eframe::App for OnomeditApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        onomedit_core::debug_event!(
+            "gui.lifecycle",
+            "on_exit workers={}",
+            self.worker_handles.len()
+        );
         self.join_all_workers();
     }
 }
@@ -1605,6 +1851,16 @@ fn format_worker_panic(language: Language, payload: Box<dyn std::any::Any + Send
     match language {
         Language::ZhCn => format!("后台任务异常中止: {detail}"),
         Language::EnUs => format!("Background task panicked: {detail}"),
+    }
+}
+
+fn initial_status(language: Language, debug_init_warning: Option<&str>) -> String {
+    match debug_init_warning {
+        Some(warn) => match language {
+            Language::ZhCn => format!("调试日志初始化失败（已继续运行）: {warn}"),
+            Language::EnUs => format!("Debug log initialization failed (continuing): {warn}"),
+        },
+        None => language.text("就绪（可拖入文件或文件夹）").to_owned(),
     }
 }
 
@@ -3985,5 +4241,25 @@ mod tests {
         assert!(!app.refresh_pending);
         assert!(app.pending_add_status.is_none());
         assert!(app.status.contains("simulated refresh panic"));
+    }
+
+    #[test]
+    fn initial_status_surfaces_debug_init_warning_non_blockingly() {
+        assert_eq!(
+            initial_status(Language::ZhCn, None),
+            "就绪（可拖入文件或文件夹）"
+        );
+        assert_eq!(
+            initial_status(Language::EnUs, None),
+            "Ready (drop files or folders here)"
+        );
+        assert_eq!(
+            initial_status(Language::ZhCn, Some("permission denied")),
+            "调试日志初始化失败（已继续运行）: permission denied"
+        );
+        assert_eq!(
+            initial_status(Language::EnUs, Some("permission denied")),
+            "Debug log initialization failed (continuing): permission denied"
+        );
     }
 }

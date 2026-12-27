@@ -38,3 +38,19 @@ cargo run -p onomedit --bin onomedit -- gui
 ```
 
 若程序可以启动但原生文件对话框、拖拽或编辑器聚焦异常，请记录 Windows 版本、编辑器命令和复现步骤。剪贴板及“添加文件/文件夹”按钮可作为输入替代方式
+
+## 收集调试日志（`--debug`）
+
+遇到编辑器未触发保存、文件收集结果不符、移动或恢复失败等问题时，可在命令中添加 `--debug` 复现：
+
+```powershell
+# CLI 复现（日志输出到 stderr 并追加到配置目录 debug.log）
+onomedit rename *.jpg --dry-run --debug
+
+# GUI 复现
+onomedit gui --debug
+# 或纯 GUI 版（仅写入 debug.log）
+onomedit-gui --debug
+```
+
+调试日志文件位于配置目录下的 `debug.log`（Windows 为 `%APPDATA%\Onomedit\debug.log`，macOS 为 `~/Library/Application Support/Onomedit/debug.log`，Linux 为 `${XDG_CONFIG_HOME:-~/.config}/Onomedit/debug.log`）。文件按会话追加并实时落盘，反馈问题前请先检查并脱敏其中包含的本地文件路径

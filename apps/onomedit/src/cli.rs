@@ -48,6 +48,12 @@ macro_rules! error_line {
     disable_help_flag = true
 )]
 struct Cli {
+    #[arg(
+        long,
+        global = true,
+        help = "启用调试日志（CLI 输出到 stderr，并追加写入配置目录 debug.log）"
+    )]
+    debug: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -183,11 +189,116 @@ pub(crate) fn command_names() -> Vec<String> {
     names
 }
 
+struct DebugScan {
+    debug: bool,
+    stripped: Vec<OsString>,
+    first_command: Option<String>,
+    set_editor_index: Option<usize>,
+}
+
+fn scan_debug_args(arguments: &[OsString]) -> DebugScan {
+    let mut debug = false;
+    let mut stripped = Vec::with_capacity(arguments.len());
+    let mut first_command: Option<String> = None;
+    let mut config_action: Option<String> = None;
+    let mut set_editor_index: Option<usize> = None;
+    let mut stop_scanning = false;
+
+    for (index, arg) in arguments.iter().enumerate() {
+        if stop_scanning {
+            stripped.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            stop_scanning = true;
+            stripped.push(arg.clone());
+            continue;
+        }
+        if arg == "--debug" {
+            debug = true;
+            continue;
+        }
+        if first_command.is_none() {
+            first_command = Some(arg.to_string_lossy().into_owned());
+        } else if first_command.as_deref() == Some("config") && config_action.is_none() {
+            let token = arg.to_string_lossy().into_owned();
+            if !token.starts_with('-') {
+                if token == "set-editor" {
+                    set_editor_index = Some(index);
+                    stop_scanning = true;
+                }
+                config_action = Some(token);
+            }
+        }
+        stripped.push(arg.clone());
+    }
+
+    DebugScan {
+        debug,
+        stripped,
+        first_command,
+        set_editor_index,
+    }
+}
+
+fn prepare_clap_args(arguments: &[OsString], scan: &DebugScan) -> Vec<OsString> {
+    let mut args = Vec::with_capacity(arguments.len() + 2);
+    args.push(OsString::from("onomedit"));
+    if let Some(index) = scan.set_editor_index
+        && let Some(next) = arguments.get(index + 1)
+        && next != "--"
+    {
+        args.extend(arguments[..=index].iter().cloned());
+        args.push(OsString::from("--"));
+        args.extend(arguments[index + 1..].iter().cloned());
+    } else {
+        args.extend(arguments.iter().cloned());
+    }
+    args
+}
+
 pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool) -> i32 {
     set_current(Language::from_code(&config::read_language()));
     let arguments: Vec<OsString> = arguments.into_iter().collect();
-    if arguments.is_empty() {
+    let scan = scan_debug_args(&arguments);
+    let binary = if gui_available {
+        "onomedit"
+    } else {
+        "onomedit-cli"
+    };
+    let mode = if scan.stripped.is_empty() || scan.first_command.as_deref() == Some("gui") {
+        "gui"
+    } else {
+        "cli"
+    };
+    let mut debug_guard = scan.debug.then(|| {
+        onomedit_core::debug_log::start_session(onomedit_core::debug_log::DebugOptions {
+            console_stderr: true,
+            file_path: Some(onomedit_core::debug_log::default_debug_log_path()),
+            binary: binary.to_owned(),
+            mode: mode.to_owned(),
+            args: arguments
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
+        })
+    });
+
+    let code = run_entry(&arguments, &scan, gui_available);
+    if let Some(guard) = debug_guard.as_mut() {
+        guard.set_exit_code(code);
+    }
+    code
+}
+
+fn run_entry(arguments: &[OsString], scan: &DebugScan, gui_available: bool) -> i32 {
+    if scan.stripped.is_empty() {
         if gui_available {
+            onomedit_core::debug_event!(
+                "cli.dispatch",
+                "command=default_gui gui_available=true language={}",
+                current().code()
+            );
             match current() {
                 Language::ZhCn => {
                     output_line!("启动 Onomedit 图形界面…");
@@ -204,6 +315,10 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
             }
             return launch_gui();
         }
+        onomedit_core::debug_warn!(
+            "cli.dispatch",
+            "command=default_gui gui_available=false error=cli_only"
+        );
         error_line!(
             "{}",
             match current() {
@@ -215,23 +330,52 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
         );
         return 1;
     }
-    let args = std::iter::once(OsString::from("onomedit")).chain(arguments.iter().cloned());
+    let args = prepare_clap_args(arguments, scan);
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
             let code = if error.use_stderr() { 2 } else { 0 };
-            if let Some(message) = compatible_parse_error(&arguments) {
-                error_line!("{}", localize_parse_error(&message));
+            if let Some(message) = compatible_parse_error(arguments) {
+                let localized = localize_parse_error(&message);
+                onomedit_core::debug_warn!(
+                    "cli.parse",
+                    "status=error exit_code={} source=compatible message={}",
+                    code,
+                    localized
+                );
+                error_line!("{localized}");
             } else {
                 let message = localize_clap_fallback(&error.to_string());
                 if error.use_stderr() {
+                    onomedit_core::debug_warn!(
+                        "cli.parse",
+                        "status=error exit_code={} source=clap message={}",
+                        code,
+                        message
+                    );
                     error_line!("{message}");
                 } else {
+                    onomedit_core::debug_event!(
+                        "cli.parse",
+                        "status=exit exit_code={} source=clap",
+                        code
+                    );
                     output_line!("{message}");
                 }
             }
             return code;
         }
+    };
+    let _ = cli.debug;
+    let command_label = match &cli.command {
+        Command::Help { .. } => "help",
+        Command::Config { .. } => "config",
+        Command::Rename(_) => "rename",
+        Command::Restore { .. } => "restore",
+        Command::History { .. } => "history",
+        Command::Gui => "gui",
+        Command::Version => "version",
+        Command::Completion { .. } => "completion",
     };
     let informational = match &cli.command {
         Command::Help { .. }
@@ -243,12 +387,21 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
         Command::Rename(args) => args.help,
         _ => false,
     };
+    onomedit_core::debug_event!(
+        "cli.dispatch",
+        "command={} informational={} language={} debug={}",
+        command_label,
+        informational,
+        current().code(),
+        scan.debug
+    );
     let settings = if informational {
         Config::default()
     } else {
         match config::try_load() {
             Ok(settings) => settings,
             Err(error) => {
+                onomedit_core::debug_warn!("cli.config", "load status=error error={}", error);
                 localized_config_error(&error);
                 return 1;
             }
@@ -268,6 +421,7 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
             if gui_available {
                 launch_gui()
             } else {
+                onomedit_core::debug_warn!("cli.gui", "launch_blocked reason=cli_only");
                 error_line!(
                     "{}",
                     match current() {
@@ -283,6 +437,7 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>, gui_available: bool)
             0
         }
         Command::Completion { shell } => {
+            onomedit_core::debug_event!("cli.completion", "shell={}", shell);
             print!("{}", completion::generate(&shell).expect("validated shell"));
             0
         }
@@ -399,7 +554,9 @@ const CONFIG_SET_EDITOR_USAGE: &str = "usage: onomedit config set-editor command
 const RENAME_USAGE: &str = "usage: onomedit rename [--dry-run] [--no-editor] [--no-gitignore]\n                       [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]\n                       [--timeout TIMEOUT] [--sort-by KEY] [--reverse]\n                       [-r | --recursive] [--depth N] [--exclude TYPE [TYPE ...]]\n                       [paths ...]";
 
 fn compatible_parse_error(arguments: &[OsString]) -> Option<String> {
-    let args: Vec<String> = arguments
+    let scan = scan_debug_args(arguments);
+    let args: Vec<String> = scan
+        .stripped
         .iter()
         .map(|value| value.to_string_lossy().into_owned())
         .collect();
@@ -422,7 +579,14 @@ fn compatible_parse_error(arguments: &[OsString]) -> Option<String> {
             _ => root_unrecognized(&args, 2),
         },
         "config" => compatible_config_parse_error(&args),
-        "rename" => compatible_rename_parse_error(&args),
+        "rename" => {
+            let rename_args: Vec<String> = arguments
+                .iter()
+                .skip_while(|value| *value == "--debug")
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect();
+            compatible_rename_parse_error(&rename_args)
+        }
         "history" => {
             let mut unexpected = Vec::new();
             let mut in_clear = false;
@@ -639,7 +803,11 @@ fn command_help(topic: Option<&str>) -> i32 {
 }
 
 fn help_text(topic: Option<&str>) -> Option<&'static str> {
-    if current() == Language::EnUs {
+    help_text_for_language(topic, current())
+}
+
+fn help_text_for_language(topic: Option<&str>, language: Language) -> Option<&'static str> {
+    if language == Language::EnUs {
         return help_text_en(topic);
     }
     Some(match topic {
@@ -659,6 +827,9 @@ positional arguments:
     version   版本信息
     completion
               生成 shell 补全脚本（pipe 到文件后配置）
+
+options:
+  --debug     启用调试日志（输出到 stderr，并追加写入配置目录 debug.log）
 
 示例:
   onomedit help                     查看本帮助
@@ -704,12 +875,16 @@ positional arguments:
   onomedit config reset"#
         }
         Some("gui") => {
-            r#"usage: onomedit gui
+            r#"usage: onomedit gui [--debug]
 
 启动 Rust 图形界面（需要包含 GUI 的构建）。
 
+options:
+  --debug  启用调试日志（onomedit gui 输出到 stderr 并追加写入 debug.log；onomedit-gui 仅写入 debug.log）
+
 示例:
-  onomedit gui"#
+  onomedit gui
+  onomedit gui --debug"#
         }
         Some("help") => {
             r#"usage: onomedit help [topic]
@@ -767,6 +942,7 @@ options:
                         临时排除路径类型（可多次/多值）：f/file 文件、d/dir 目录、l/link
                         符号链接、r/readonly 只读、h/hidden 隐藏、s/system 系统；在现有配置
                         exclude.* 基础上追加
+  --debug               启用调试日志（输出到 stderr，并追加写入配置目录 debug.log）
 
 示例:
   onomedit rename a.txt b.txt
@@ -1047,6 +1223,9 @@ commands:
   version     Show version information
   completion  Generate a shell completion script
 
+options:
+  --debug     Enable debug logging (writes to stderr and appends to debug.log in the config directory)
+
 Examples:
   onomedit help
   onomedit help rename
@@ -1082,7 +1261,18 @@ Examples:
   onomedit config set language en-US
   onomedit config set-editor notepad"#
         }
-        Some("gui") => "usage: onomedit gui\n\nStart the graphical interface.",
+        Some("gui") => {
+            r#"usage: onomedit gui [--debug]
+
+Start the graphical interface.
+
+options:
+  --debug  Enable debug logging (onomedit gui writes to stderr and debug.log; onomedit-gui writes only to debug.log)
+
+Examples:
+  onomedit gui
+  onomedit gui --debug"#
+        }
         Some("help") => {
             "usage: onomedit help [topic]\n\ntopic  Command name (for example rename or restore)"
         }
@@ -1117,6 +1307,7 @@ options:
   --exclude      Temporarily exclude path types: f/file files, d/dir directories,
                   l/link symbolic links, r/readonly read-only, h/hidden, s/system;
                   exclusions are added to the configured exclude.* values.
+  --debug        Enable debug logging (writes to stderr and appends to debug.log in the config directory)
 
 Examples:
   onomedit rename a.txt b.txt
@@ -1138,6 +1329,11 @@ fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
     match action {
         None => {
             let config = settings;
+            onomedit_core::debug_event!(
+                "cli.config",
+                "action=show config_path={}",
+                config::config_path().display()
+            );
             match serde_json::to_string_pretty(&config) {
                 Ok(json) => {
                     match current() {
@@ -1152,14 +1348,21 @@ fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
                     0
                 }
                 Err(error) => {
+                    onomedit_core::debug_warn!(
+                        "cli.config",
+                        "action=show status=error error={}",
+                        error
+                    );
                     localized_error(&error);
                     1
                 }
             }
         }
         Some(ConfigAction::Set { key, value }) => {
+            onomedit_core::debug_event!("cli.config", "action=set key={}", key);
             match config::update_at(&config::config_path(), &key, &value) {
                 Ok((settings, description)) => {
+                    onomedit_core::debug_event!("cli.config", "action=set key={} status=ok", key);
                     if key == "language" {
                         set_current(Language::from_code(&settings.language));
                     }
@@ -1168,6 +1371,12 @@ fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
                 }
                 Err(error) => {
                     let error = compatible_config_set_error(&key, &value, &error);
+                    onomedit_core::debug_warn!(
+                        "cli.config",
+                        "action=set key={} status=error error={}",
+                        key,
+                        error
+                    );
                     match current() {
                         Language::ZhCn => error_line!("错误: {error}"),
                         Language::EnUs => error_line!("Error: {error}"),
@@ -1178,8 +1387,15 @@ fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
         }
         Some(ConfigAction::SetEditor { command }) => {
             let formatted = format_editor_command(&command);
+            onomedit_core::debug_event!(
+                "cli.config",
+                "action=set_editor parts={} formatted={:?}",
+                command.len(),
+                formatted
+            );
             match config::update_at(&config::config_path(), "editor", &formatted) {
                 Ok((settings, _)) => {
+                    onomedit_core::debug_event!("cli.config", "action=set_editor status=ok");
                     match current() {
                         Language::ZhCn => output_line!("编辑器已设置为: {}", settings.editor),
                         Language::EnUs => output_line!("Editor set to: {}", settings.editor),
@@ -1187,24 +1403,38 @@ fn command_config(action: Option<ConfigAction>, settings: Config) -> i32 {
                     0
                 }
                 Err(error) => {
+                    onomedit_core::debug_warn!(
+                        "cli.config",
+                        "action=set_editor status=error error={}",
+                        error
+                    );
                     localized_config_error(&error);
                     1
                 }
             }
         }
-        Some(ConfigAction::Reset) => match config::save(&Config::default()) {
-            Ok(()) => {
-                match current() {
-                    Language::ZhCn => output_line!("配置已重置为默认值"),
-                    Language::EnUs => output_line!("Configuration reset to defaults"),
+        Some(ConfigAction::Reset) => {
+            onomedit_core::debug_event!("cli.config", "action=reset");
+            match config::save(&Config::default()) {
+                Ok(()) => {
+                    onomedit_core::debug_event!("cli.config", "action=reset status=ok");
+                    match current() {
+                        Language::ZhCn => output_line!("配置已重置为默认值"),
+                        Language::EnUs => output_line!("Configuration reset to defaults"),
+                    }
+                    0
                 }
-                0
+                Err(error) => {
+                    onomedit_core::debug_warn!(
+                        "cli.config",
+                        "action=reset status=error error={}",
+                        error
+                    );
+                    localized_config_error(&error);
+                    1
+                }
             }
-            Err(error) => {
-                localized_config_error(&error);
-                1
-            }
-        },
+        }
     }
 }
 
@@ -1491,6 +1721,11 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
         settings.legacy_values.remove("path_type");
     }
     if args.absolute && settings.path_type != PathType::Full {
+        onomedit_core::debug_warn!(
+            "cli.rename",
+            "rejected --absolute with path_type={}",
+            settings.path_type
+        );
         localized_error(&match current() {
             Language::ZhCn => "--absolute 仅适用于 full 路径类型",
             Language::EnUs => "--absolute requires the full path type",
@@ -1524,9 +1759,26 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
     }
 
     if let Err(error) = config::validate(&settings) {
+        onomedit_core::debug_warn!("cli.rename", "validate status=error error={}", error);
         localized_config_error(&error);
         return 2;
     }
+
+    onomedit_core::debug_event!(
+        "cli.rename",
+        "start dry_run={} open_editor={} path_type={} absolute={} multi_tab={} recursive={} sort_by={} reverse={} depth={} expand_subdirs={} respect_gitignore={}",
+        args.dry_run,
+        settings.open_editor,
+        settings.path_type,
+        args.absolute,
+        settings.multi_tab,
+        args.recursive,
+        settings.sort_by,
+        settings.sort_reverse,
+        settings.subdirs_depth,
+        settings.expand_subdirs,
+        settings.respect_gitignore
+    );
 
     let mut paths = args.paths;
     let from_pipe = paths.is_empty() && !io::stdin().is_terminal();
@@ -1534,6 +1786,11 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
         paths = match collection::read_stream_paths(io::stdin().lock()) {
             Ok(paths) => paths,
             Err(error) => {
+                onomedit_core::debug_warn!(
+                    "cli.rename",
+                    "input_source=pipe status=error error={}",
+                    error
+                );
                 match current() {
                     Language::ZhCn => error_line!("错误: 无法读取管道: {error}"),
                     Language::EnUs => error_line!("Error: could not read stdin: {error}"),
@@ -1541,7 +1798,9 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
                 return 1;
             }
         };
+        onomedit_core::debug_event!("cli.rename", "input_source=pipe paths={}", paths.len());
         if paths.is_empty() {
+            onomedit_core::debug_warn!("cli.rename", "input_source=pipe status=empty");
             error_line!(
                 "{}",
                 match current() {
@@ -1553,6 +1812,9 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
         }
     } else if paths.is_empty() {
         paths = clipboard::get_paths();
+        onomedit_core::debug_event!("cli.rename", "input_source=clipboard paths={}", paths.len());
+    } else {
+        onomedit_core::debug_event!("cli.rename", "input_source=args paths={}", paths.len());
     }
     let clipboard_text = clipboard::get_text();
     let pipeline = RenamePipeline::new(settings.clone())
@@ -1570,6 +1832,14 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
                     Language::EnUs => "No editor is configured. Run: onomedit config set-editor <command>\n(or use --no-editor to skip the editor)".to_owned(),
                 });
             }
+            onomedit_core::debug_event!(
+                "cli.rename",
+                "editor_invoke command={:?} edit_path={} multi_tab={} timeout_s={}",
+                settings.editor,
+                session.edit_path().display(),
+                settings.multi_tab,
+                settings.editor_timeout
+            );
             match current() {
                 Language::ZhCn => output_line!(
                     "已写入临时文件: {}\n请在编辑器中修改后保存并退出…",
@@ -1591,6 +1861,7 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
                 |message| output_line!("{}", localized_editor_status(message)),
             )
             .map_err(|error| editor_error_text(&error))?;
+            onomedit_core::debug_event!("cli.rename", "editor_done status=ok");
         }
         pipeline
             .complete(
@@ -1603,6 +1874,12 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
+            onomedit_core::debug_warn!(
+                "cli.rename",
+                "status=error from_pipe={} error={}",
+                from_pipe,
+                error
+            );
             localized_error(&error);
             if from_pipe {
                 error_line!("{}", pipe_hint());
@@ -1670,9 +1947,15 @@ fn confirm_and_execute_template(
     logger: Option<RenameLogger>,
 ) -> Result<Option<RenameResult>, PipelineError> {
     if dry_run {
+        onomedit_core::debug_event!("cli.template", "decision=dry_run rows={}", plan.rows.len());
         return Ok(None);
     }
     if !pipeline.config.open_editor && !terminal {
+        onomedit_core::debug_warn!(
+            "cli.template",
+            "decision=rejected reason=noninteractive_no_editor rows={}",
+            plan.rows.len()
+        );
         return Err(PipelineError::Template(match current() {
             Language::ZhCn => "非交互模板执行不可用，请使用 --dry-run".into(),
             Language::EnUs => {
@@ -1681,6 +1964,11 @@ fn confirm_and_execute_template(
         }));
     }
     if !terminal {
+        onomedit_core::debug_warn!(
+            "cli.template",
+            "decision=rejected reason=noninteractive rows={}",
+            plan.rows.len()
+        );
         return Err(PipelineError::Template(match current() {
             Language::ZhCn => "模板计划需要终端确认；请在交互终端运行或使用 --dry-run".into(),
             Language::EnUs => "Template plans require terminal confirmation; use an interactive terminal or --dry-run".into(),
@@ -1694,8 +1982,18 @@ fn confirm_and_execute_template(
         }
     );
     if !read_template_confirmation(input, terminal) {
+        onomedit_core::debug_event!(
+            "cli.template",
+            "decision=cancelled rows={}",
+            plan.rows.len()
+        );
         return Ok(None);
     }
+    onomedit_core::debug_event!(
+        "cli.template",
+        "decision=confirmed rows={}",
+        plan.rows.len()
+    );
     let indexes: Vec<_> = (0..plan.pairs.len()).collect();
     pipeline
         .execute_template_plan(plan, &indexes, logger)
@@ -1739,12 +2037,28 @@ fn print_outcome(outcome: PipelineOutcome) -> i32 {
                 outcome.pairs.len()
             ),
         }
+        onomedit_core::debug_event!(
+            "cli.result",
+            "operation=rename dry_run=true pairs={}",
+            outcome.pairs.len()
+        );
         return 0;
     }
     print_result(&outcome.result, false)
 }
 
 fn print_result(result: &RenameResult, restoring: bool) -> i32 {
+    onomedit_core::debug_event!(
+        "cli.result",
+        "operation={} success={} failed={} skipped={} log_errors={} state_errors={} warnings={}",
+        if restoring { "restore" } else { "rename" },
+        result.success.len(),
+        result.failed.len(),
+        result.skipped.len(),
+        result.log_errors.len(),
+        result.state_errors.len(),
+        result.identity_warnings.len()
+    );
     let state_failure = restoring && !result.state_errors.is_empty();
     let label = match (current(), restoring, state_failure) {
         (Language::ZhCn, true, true) => "恢复部分完成（撤销状态更新失败）",
@@ -1828,14 +2142,27 @@ fn print_result(result: &RenameResult, restoring: bool) -> i32 {
 }
 
 fn command_restore(all: bool, partial: bool, yes: bool, settings: &Config) -> i32 {
+    onomedit_core::debug_event!(
+        "cli.restore",
+        "start all={} partial={} yes={}",
+        all,
+        partial,
+        yes
+    );
     let logger = RenameLogger::new(config::log_dir());
     let snapshot = match logger.snapshot(all && !partial) {
         Ok(snapshot) => snapshot,
         Err(error) => {
+            onomedit_core::debug_warn!("cli.restore", "snapshot status=error error={}", error);
             localized_error(&error);
             return 1;
         }
     };
+    onomedit_core::debug_event!(
+        "cli.restore",
+        "snapshot entries={}",
+        snapshot.entries().len()
+    );
     if !partial && snapshot.entries().is_empty() {
         match current() {
             Language::ZhCn => output_line!("没有可恢复的记录"),
@@ -1845,8 +2172,20 @@ fn command_restore(all: bool, partial: bool, yes: bool, settings: &Config) -> i3
     }
     let selected_lines = if partial {
         match edit_restore_lines(&snapshot, settings) {
-            Ok(lines) => Some(lines),
+            Ok(lines) => {
+                onomedit_core::debug_event!(
+                    "cli.restore",
+                    "partial_selected entries={}",
+                    lines.len()
+                );
+                Some(lines)
+            }
             Err(error) => {
+                onomedit_core::debug_warn!(
+                    "cli.restore",
+                    "partial_editor status=error error={}",
+                    error
+                );
                 error_line!("{}", translate_core_message(&error, current()));
                 return 1;
             }
@@ -1874,16 +2213,25 @@ fn command_restore(all: bool, partial: bool, yes: bool, settings: &Config) -> i3
             return 1;
         }
         if !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            onomedit_core::debug_event!("cli.restore", "confirmation=cancelled entries={}", count);
             match current() {
                 Language::ZhCn => output_line!("已取消恢复"),
                 Language::EnUs => output_line!("Restore cancelled"),
             }
             return 0;
         }
+        onomedit_core::debug_event!("cli.restore", "confirmation=confirmed entries={}", count);
+    } else if !partial && yes {
+        onomedit_core::debug_event!(
+            "cli.restore",
+            "confirmation=skipped_yes entries={}",
+            snapshot.entries().len()
+        );
     }
     match restore_snapshot(&logger, &snapshot, selected_lines.as_deref()) {
         Ok(result) => print_result(&result, true),
         Err(error) => {
+            onomedit_core::debug_warn!("cli.restore", "execute status=error error={}", error);
             localized_error(&error);
             1
         }
@@ -1928,6 +2276,15 @@ fn edit_restore_lines(
     let path = file.into_temp_path();
     let signature =
         onomedit_core::edit_file::signature(&path).map_err(|error| error.to_string())?;
+    onomedit_core::debug_event!(
+        "cli.restore",
+        "partial_editor_invoke command={:?} path={} entries={} multi_tab={} timeout_s={}",
+        settings.editor,
+        path.display(),
+        pairs.len(),
+        settings.multi_tab,
+        settings.editor_timeout
+    );
     match current() {
         Language::ZhCn => output_line!(
             "请在编辑器中删去不想恢复的行，保存后退出…（{}）",
@@ -1977,14 +2334,27 @@ fn validate_partial_restore_lines(
 }
 
 fn command_history(all: bool) -> i32 {
+    onomedit_core::debug_event!("cli.history", "action=show all={}", all);
     let logger = RenameLogger::new(config::log_dir());
     let pairs = match logger.read_checked(all) {
         Ok(pairs) => pairs,
         Err(error) => {
+            onomedit_core::debug_warn!(
+                "cli.history",
+                "action=show all={} status=error error={}",
+                all,
+                error
+            );
             localized_error(&error);
             return 1;
         }
     };
+    onomedit_core::debug_event!(
+        "cli.history",
+        "action=show all={} entries={}",
+        all,
+        pairs.len()
+    );
     if pairs.is_empty() {
         output_line!(
             "{}",
@@ -2002,6 +2372,7 @@ fn command_history(all: bool) -> i32 {
 }
 
 fn command_history_clear(yes: bool) -> i32 {
+    onomedit_core::debug_event!("cli.history", "action=clear yes={}", yes);
     if !yes {
         match current() {
             Language::ZhCn => print!(
@@ -2021,16 +2392,21 @@ fn command_history_clear(yes: bool) -> i32 {
             return 1;
         }
         if !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            onomedit_core::debug_event!("cli.history", "action=clear confirmation=cancelled");
             match current() {
                 Language::ZhCn => output_line!("已取消清空历史"),
                 Language::EnUs => output_line!("History clear cancelled"),
             }
             return 0;
         }
+        onomedit_core::debug_event!("cli.history", "action=clear confirmation=confirmed");
+    } else {
+        onomedit_core::debug_event!("cli.history", "action=clear confirmation=skipped_yes");
     }
     let logger = RenameLogger::new(config::log_dir());
     match logger.clear_history() {
         Ok(()) => {
+            onomedit_core::debug_event!("cli.history", "action=clear status=ok");
             match current() {
                 Language::ZhCn => output_line!("历史记录已清空"),
                 Language::EnUs => output_line!("History cleared"),
@@ -2038,6 +2414,7 @@ fn command_history_clear(yes: bool) -> i32 {
             0
         }
         Err(error) => {
+            onomedit_core::debug_warn!("cli.history", "action=clear status=error error={}", error);
             localized_error(&error);
             1
         }
@@ -2059,9 +2436,14 @@ fn pipe_hint() -> &'static str {
 fn launch_gui() -> i32 {
     #[cfg(feature = "gui")]
     {
+        onomedit_core::debug_event!("cli.gui", "launch_start");
         match crate::gui::run() {
-            Ok(()) => 0,
+            Ok(()) => {
+                onomedit_core::debug_event!("cli.gui", "launch_done status=ok");
+                0
+            }
             Err(error) => {
+                onomedit_core::debug_warn!("cli.gui", "launch_failed error={}", error);
                 match current() {
                     Language::ZhCn => error_line!("错误: 无法启动 GUI: {error}"),
                     Language::EnUs => error_line!("Error: could not start the GUI: {error}"),
@@ -2072,6 +2454,7 @@ fn launch_gui() -> i32 {
     }
     #[cfg(not(feature = "gui"))]
     {
+        onomedit_core::debug_warn!("cli.gui", "launch_blocked reason=no_gui_feature");
         error_line!(
             "{}",
             match current() {
@@ -2464,5 +2847,274 @@ mod tests {
             compatible_config_set_error_for_language("editor", "vim", &json_err, Language::ZhCn)
                 .starts_with("配置 JSON 错误: ")
         );
+    }
+
+    #[test]
+    fn debug_flag_parses_before_and_after_subcommands_and_respects_literal_boundaries() {
+        // Prefix and suffix across subcommands.
+        for argv in [
+            vec!["onomedit", "--debug", "rename", "a.txt", "--dry-run"],
+            vec!["onomedit", "rename", "a.txt", "--debug", "--dry-run"],
+            vec!["onomedit", "--debug", "version"],
+            vec!["onomedit", "version", "--debug"],
+            vec!["onomedit", "--debug", "restore", "--yes"],
+            vec!["onomedit", "restore", "--debug", "--yes"],
+            vec!["onomedit", "--debug", "history", "clear", "--yes"],
+            vec!["onomedit", "history", "clear", "--debug", "--yes"],
+            vec!["onomedit", "--debug", "completion", "pwsh"],
+            vec!["onomedit", "completion", "pwsh", "--debug"],
+            vec!["onomedit", "--debug", "gui"],
+            vec!["onomedit", "gui", "--debug"],
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(cli.debug, "{argv:?}");
+            let os_args: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
+            let scan = scan_debug_args(&os_args);
+            assert!(scan.debug, "{argv:?}");
+            assert!(!scan.stripped.is_empty(), "{argv:?}");
+        }
+
+        // `onomedit --debug` (no subcommand).
+        let no_sub = scan_debug_args(&[OsString::from("--debug")]);
+        assert!(no_sub.debug);
+        assert!(no_sub.stripped.is_empty());
+        assert!(no_sub.first_command.is_none());
+
+        // `rename -- --debug` treats `--debug` as literal filename and does NOT enable debug.
+        let literal_args = [
+            OsString::from("rename"),
+            OsString::from("--"),
+            OsString::from("--debug"),
+        ];
+        let literal_scan = scan_debug_args(&literal_args);
+        assert!(!literal_scan.debug);
+        assert_eq!(literal_scan.stripped, literal_args);
+        let cli = Cli::try_parse_from(["onomedit", "rename", "--", "--debug"]).unwrap();
+        assert!(!cli.debug);
+        let Command::Rename(rename_args) = cli.command else {
+            panic!()
+        };
+        assert_eq!(rename_args.paths, ["--debug"]);
+
+        // `config set-editor myed --debug` and `config set-editor --debug myed` keep `--debug`
+        // as part of the editor command without enabling debug mode.
+        for (raw, expected_cmd) in [
+            (
+                vec!["config", "set-editor", "myed", "--debug"],
+                vec!["myed", "--debug"],
+            ),
+            (
+                vec!["config", "set-editor", "--debug", "myed"],
+                vec!["--debug", "myed"],
+            ),
+        ] {
+            let os_args: Vec<OsString> = raw.iter().map(OsString::from).collect();
+            let scan = scan_debug_args(&os_args);
+            assert!(!scan.debug, "{raw:?}");
+            assert_eq!(scan.stripped, os_args, "{raw:?}");
+            let cli = Cli::try_parse_from(prepare_clap_args(&os_args, &scan))
+                .unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+            assert!(!cli.debug, "{raw:?}");
+            let Command::Config {
+                action: Some(ConfigAction::SetEditor { command }),
+            } = cli.command
+            else {
+                panic!()
+            };
+            assert_eq!(command, expected_cmd, "{raw:?}");
+        }
+
+        // `--debug config set-editor ...` and `config --debug set-editor ...`
+        // enable debug AND preserve literal arguments (including leading `--debug`) after `set-editor`.
+        for (raw, expected_cmd) in [
+            (
+                vec!["--debug", "config", "set-editor", "myed", "--debug"],
+                vec!["myed", "--debug"],
+            ),
+            (
+                vec!["config", "--debug", "set-editor", "myed", "--debug"],
+                vec!["myed", "--debug"],
+            ),
+            (
+                vec!["--debug", "config", "set-editor", "--debug", "myed"],
+                vec!["--debug", "myed"],
+            ),
+            (
+                vec!["config", "--debug", "set-editor", "myed"],
+                vec!["myed"],
+            ),
+        ] {
+            let os_args: Vec<OsString> = raw.iter().map(OsString::from).collect();
+            let scan = scan_debug_args(&os_args);
+            assert!(scan.debug, "{raw:?}");
+            let cli = Cli::try_parse_from(prepare_clap_args(&os_args, &scan))
+                .unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+            assert!(cli.debug, "{raw:?}");
+            let Command::Config {
+                action: Some(ConfigAction::SetEditor { command }),
+            } = cli.command
+            else {
+                panic!()
+            };
+            assert_eq!(command, expected_cmd, "{raw:?}");
+        }
+
+        // `config set-editor` with no command still fails clap parse and triggers the compatible error.
+        for raw in [
+            vec!["config", "set-editor"],
+            vec!["--debug", "config", "set-editor"],
+            vec!["config", "--debug", "set-editor"],
+        ] {
+            let os_args: Vec<OsString> = raw.iter().map(OsString::from).collect();
+            let scan = scan_debug_args(&os_args);
+            assert!(
+                Cli::try_parse_from(prepare_clap_args(&os_args, &scan)).is_err(),
+                "{raw:?}"
+            );
+            let msg = compatible_parse_error(&os_args).unwrap_or_else(|| panic!("{raw:?}"));
+            assert!(
+                msg.contains("the following arguments are required: command"),
+                "{raw:?}: {msg}"
+            );
+        }
+
+        // `config set editor set-editor --debug` enables debug and sets `editor = "set-editor"`.
+        let set_val_args: Vec<OsString> = ["config", "set", "editor", "set-editor", "--debug"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let set_val_scan = scan_debug_args(&set_val_args);
+        assert!(set_val_scan.debug);
+        assert!(set_val_scan.set_editor_index.is_none());
+        let cli = Cli::try_parse_from(prepare_clap_args(&set_val_args, &set_val_scan)).unwrap();
+        assert!(cli.debug);
+        let Command::Config {
+            action: Some(ConfigAction::Set { key, value }),
+        } = cli.command
+        else {
+            panic!()
+        };
+        assert_eq!(key, "editor");
+        assert_eq!(value, "set-editor");
+    }
+
+    #[test]
+    fn compatible_parse_error_strips_global_debug_flag() {
+        let bogus =
+            compatible_parse_error(&[OsString::from("--debug"), OsString::from("bogus")]).unwrap();
+        assert!(
+            bogus.contains("argument <子命令>: invalid choice: 'bogus'"),
+            "{bogus}"
+        );
+
+        let bad_path_type = compatible_parse_error(&[
+            OsString::from("--debug"),
+            OsString::from("rename"),
+            OsString::from("--path-type"),
+            OsString::from("bad"),
+        ])
+        .unwrap();
+        assert!(
+            bad_path_type.contains("argument --path-type: invalid choice: 'bad'"),
+            "{bad_path_type}"
+        );
+
+        let standalone_debug_in_rename = compatible_parse_error(&[
+            OsString::from("rename"),
+            OsString::from("--debug"),
+            OsString::from("--path-type"),
+            OsString::from("bad"),
+        ])
+        .unwrap();
+        assert!(
+            standalone_debug_in_rename.contains("argument --path-type: invalid choice: 'bad'"),
+            "{standalone_debug_in_rename}"
+        );
+
+        // `--debug` immediately after a value-taking option in `rename` must report missing argument.
+        for (raw, expected) in [
+            (
+                vec!["rename", "--path-type", "--debug", "full"],
+                "argument --path-type: expected one argument",
+            ),
+            (
+                vec!["--debug", "rename", "--path-type", "--debug", "full"],
+                "argument --path-type: expected one argument",
+            ),
+            (
+                vec!["rename", "--sort-by", "--debug", "name"],
+                "argument --sort-by: expected one argument",
+            ),
+            (
+                vec!["rename", "--depth", "--debug", "1"],
+                "argument --depth: expected one argument",
+            ),
+            (
+                vec!["rename", "--timeout", "--debug", "10"],
+                "argument --timeout: expected one argument",
+            ),
+            (
+                vec!["rename", "--exclude", "--debug", "h"],
+                "argument --exclude: expected at least one argument",
+            ),
+        ] {
+            let os_args: Vec<OsString> = raw.iter().map(OsString::from).collect();
+            let msg = compatible_parse_error(&os_args).unwrap_or_else(|| panic!("{raw:?}"));
+            assert!(msg.contains(expected), "{raw:?}: {msg}");
+        }
+
+        let restore_bogus = compatible_parse_error(&[
+            OsString::from("restore"),
+            OsString::from("--debug"),
+            OsString::from("--bogus"),
+        ])
+        .unwrap();
+        assert!(
+            restore_bogus.ends_with("unrecognized arguments: --bogus"),
+            "{restore_bogus}"
+        );
+        assert!(!restore_bogus.contains("--debug"), "{restore_bogus}");
+    }
+
+    #[test]
+    fn help_texts_document_debug_and_english_has_no_cjk() {
+        assert!(
+            help_text_for_language(None, Language::ZhCn)
+                .unwrap()
+                .contains("--debug")
+        );
+        assert!(
+            help_text_for_language(Some("gui"), Language::ZhCn)
+                .unwrap()
+                .contains("--debug")
+        );
+        assert!(
+            help_text_for_language(Some("rename"), Language::ZhCn)
+                .unwrap()
+                .contains("--debug")
+        );
+
+        for topic in [
+            None,
+            Some("completion"),
+            Some("config"),
+            Some("gui"),
+            Some("help"),
+            Some("history"),
+            Some("rename"),
+            Some("restore"),
+            Some("version"),
+        ] {
+            let text = help_text_en(topic).unwrap();
+            assert!(
+                !text
+                    .chars()
+                    .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)),
+                "CJK found in en-US help for {topic:?}: {text}"
+            );
+        }
+        assert!(help_text_en(None).unwrap().contains("--debug"));
+        assert!(help_text_en(Some("gui")).unwrap().contains("--debug"));
+        assert!(help_text_en(Some("rename")).unwrap().contains("--debug"));
     }
 }

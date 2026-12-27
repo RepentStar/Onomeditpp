@@ -2519,3 +2519,475 @@ fn apply_rules_false_allows_piped_noninteractive_literal_template_and_double_dol
     );
     assert_eq!(fs::read(&target).unwrap(), b"payload");
 }
+
+fn test_config_dir(root: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        root.join("Library/Application Support/Onomedit")
+    } else {
+        root.join("Onomedit")
+    }
+}
+
+#[test]
+fn debug_mode_off_creates_no_log_and_keeps_stderr_clean() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("sample.txt");
+    fs::write(&source, "payload").unwrap();
+    let config_root = root.path().join("cfg");
+    let debug_log = test_config_dir(&config_root).join("debug.log");
+
+    for args in [
+        vec!["version"],
+        vec!["history"],
+        vec!["completion", "pwsh"],
+        vec![
+            "rename",
+            source.to_str().unwrap(),
+            "--no-editor",
+            "--dry-run",
+        ],
+    ] {
+        let output = run(&args, &config_root, None);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{args:?} wrote to stderr");
+        assert!(!debug_log.exists(), "{args:?} created debug.log");
+    }
+}
+
+#[test]
+fn debug_flag_works_prefix_and_suffix_keeps_stdout_pure_and_appends_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("sample.txt");
+    fs::write(&source, "payload").unwrap();
+    let config_root = root.path().join("cfg");
+    let config_dir = localized_config(
+        &config_root,
+        "en-US",
+        serde_json::json!({
+            "expand_subdirs": false,
+            "exclude": {"hidden": false, "system": false, "symlinks": false}
+        }),
+    );
+    let debug_log = config_dir.join("debug.log");
+
+    // Baseline pure stdout for `completion pwsh` and `version`.
+    let baseline_completion = run(&["completion", "pwsh"], &config_root, None);
+    assert!(baseline_completion.status.success());
+    let baseline_version = run(&["version"], &config_root, None);
+    assert!(baseline_version.status.success());
+    assert!(!debug_log.exists());
+
+    // Prefix and suffix across subcommands.
+    let invocations: &[(&str, Vec<&str>)] = &[
+        (
+            "rename_prefix",
+            vec![
+                "--debug",
+                "rename",
+                source.to_str().unwrap(),
+                "--no-editor",
+                "--dry-run",
+            ],
+        ),
+        (
+            "rename_suffix",
+            vec![
+                "rename",
+                source.to_str().unwrap(),
+                "--no-editor",
+                "--dry-run",
+                "--debug",
+            ],
+        ),
+        ("config_prefix", vec!["--debug", "config"]),
+        ("config_suffix", vec!["config", "--debug"]),
+        ("history_prefix", vec!["--debug", "history"]),
+        ("history_suffix", vec!["history", "--debug"]),
+        ("restore_prefix", vec!["--debug", "restore", "--yes"]),
+        ("restore_suffix", vec!["restore", "--yes", "--debug"]),
+        ("completion_suffix", vec!["completion", "pwsh", "--debug"]),
+        ("completion_prefix", vec!["--debug", "completion", "pwsh"]),
+        ("version_prefix", vec!["--debug", "version"]),
+        ("version_suffix", vec!["version", "--debug"]),
+    ];
+
+    for (label, args) in invocations {
+        let output = run(args, &config_root, None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{label}: {stderr}");
+        assert!(
+            stderr.contains("=== session start:")
+                && stderr.contains("[DEBUG]")
+                && stderr.contains("=== session end: exit_code=0 "),
+            "{label} missing debug markers on stderr:\n{stderr}"
+        );
+        if label.starts_with("completion_") {
+            assert_eq!(
+                output.stdout, baseline_completion.stdout,
+                "{label} stdout was polluted"
+            );
+            assert!(
+                !output.stdout.windows(2).any(|w| w == b"\r\n"),
+                "{label} stdout must stay pure LF"
+            );
+        }
+        if label.starts_with("version_") {
+            assert_eq!(
+                output.stdout, baseline_version.stdout,
+                "{label} stdout was polluted"
+            );
+        }
+        let stdout_text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout_text.contains("[DEBUG]") && !stdout_text.contains("=== session start:"),
+            "{label} leaked debug output to stdout:\n{stdout_text}"
+        );
+    }
+
+    // Verify debug.log appended all consecutive sessions with LF endings.
+    let log_bytes = fs::read(&debug_log).unwrap();
+    assert!(
+        !log_bytes.windows(2).any(|w| w == b"\r\n"),
+        "debug.log must use LF endings"
+    );
+    let log_text = String::from_utf8(log_bytes).unwrap();
+    let starts = log_text
+        .lines()
+        .filter(|line| line.contains("=== session start:"))
+        .count();
+    let ends = log_text
+        .lines()
+        .filter(|line| line.contains("=== session end: exit_code=0 "))
+        .count();
+    assert_eq!(starts, invocations.len());
+    assert_eq!(ends, invocations.len());
+
+    // Parse error with `--debug` still records session start, warning, and exit_code=2.
+    let bad = run(
+        &["--debug", "rename", "--path-type", "bad"],
+        &config_root,
+        None,
+    );
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_stderr.contains("invalid choice: 'bad'"), "{bad_stderr}");
+    assert!(
+        bad_stderr.contains("=== session end: exit_code=2 "),
+        "{bad_stderr}"
+    );
+    let updated_log = fs::read_to_string(&debug_log).unwrap();
+    assert!(updated_log.contains("=== session end: exit_code=2 "));
+}
+
+#[test]
+fn debug_literal_boundaries_for_double_dash_and_set_editor() {
+    let root = tempfile::tempdir().unwrap();
+    let config_root = root.path().join("cfg");
+    let config_dir = localized_config(
+        &config_root,
+        "en-US",
+        serde_json::json!({
+            "expand_subdirs": false,
+            "exclude": {"hidden": false, "system": false, "symlinks": false}
+        }),
+    );
+    let debug_log = config_dir.join("debug.log");
+
+    // 1. `rename -- --debug` treats `--debug` as a literal filename without enabling debug.
+    let work = root.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let literal_file = work.join("--debug");
+    fs::write(&literal_file, "payload").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_onomedit-cli"));
+    cmd.current_dir(&work)
+        .args(["rename", "--no-editor", "--dry-run", "--", "--debug"])
+        .env("APPDATA", &config_root)
+        .env("HOME", &config_root)
+        .env("XDG_CONFIG_HOME", &config_root);
+    let output = run_command(&mut cmd, None);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(stdout.contains("--debug"), "{stdout}");
+    assert!(
+        !debug_log.exists(),
+        "rename -- --debug must not create debug.log"
+    );
+
+    // 2. `config set-editor myed --debug` and `config set-editor --debug myed` keep `--debug`
+    // as editor args without enabling debug.
+    for (args, expected) in [
+        (
+            vec!["config", "set-editor", "myed", "--debug"],
+            "myed --debug",
+        ),
+        (
+            vec!["config", "set-editor", "--debug", "myed"],
+            "--debug myed",
+        ),
+    ] {
+        let set_ed = run(&args, &config_root, None);
+        assert!(
+            set_ed.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&set_ed.stderr)
+        );
+        assert!(set_ed.stderr.is_empty(), "{args:?}");
+        assert!(!debug_log.exists(), "{args:?}");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&fs::read(config_dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(parsed["editor"].as_str(), Some(expected), "{args:?}");
+    }
+
+    // 3. `--debug config set-editor ...` and `config --debug set-editor ...`
+    // enable debug AND preserve literal arguments (including leading `--debug`).
+    for (args, expected) in [
+        (
+            vec!["--debug", "config", "set-editor", "myed", "--debug"],
+            "myed --debug",
+        ),
+        (
+            vec!["config", "--debug", "set-editor", "myed", "--debug"],
+            "myed --debug",
+        ),
+        (
+            vec!["--debug", "config", "set-editor", "--debug", "myed"],
+            "--debug myed",
+        ),
+        (vec!["config", "--debug", "set-editor", "myed"], "myed"),
+    ] {
+        let out = run(&args, &config_root, None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("=== session start:"), "{args:?}: {stderr}");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&fs::read(config_dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(parsed["editor"].as_str(), Some(expected), "{args:?}");
+    }
+    assert!(debug_log.exists());
+
+    // 4. `config set-editor` with no args still exits 2 with missing command error.
+    for args in [
+        vec!["config", "set-editor"],
+        vec!["--debug", "config", "set-editor"],
+    ] {
+        let out = run(&args, &config_root, None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("the following arguments are required: command"),
+            "{args:?}: {stderr}"
+        );
+    }
+
+    // 5. `config set editor set-editor --debug` enables debug and sets `editor = "set-editor"`.
+    let set_val_root = root.path().join("cfg_set_val");
+    let set_val_dir = localized_config(&set_val_root, "en-US", serde_json::json!({}));
+    let set_val_log = set_val_dir.join("debug.log");
+    let set_val = run(
+        &["config", "set", "editor", "set-editor", "--debug"],
+        &set_val_root,
+        None,
+    );
+    let set_val_stderr = String::from_utf8_lossy(&set_val.stderr);
+    assert!(set_val.status.success(), "{set_val_stderr}");
+    assert!(
+        set_val_stderr.contains("=== session start:"),
+        "{set_val_stderr}"
+    );
+    assert!(set_val_log.exists());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&fs::read(set_val_dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(parsed["editor"].as_str(), Some("set-editor"));
+}
+
+#[test]
+fn rename_value_option_followed_by_debug_reports_localized_missing_argument() {
+    let root = tempfile::tempdir().unwrap();
+    for (lang, path_type_needle, exclude_needle) in [
+        (
+            "zh-CN",
+            "参数 --path-type: 需要一个参数",
+            "参数 --exclude: 至少需要一个参数",
+        ),
+        (
+            "en-US",
+            "argument --path-type: expected one argument",
+            "argument --exclude: expected at least one argument",
+        ),
+    ] {
+        let cfg_root = root.path().join(lang);
+        localized_config(&cfg_root, lang, serde_json::json!({}));
+
+        let out_pt = run(
+            &["rename", "--path-type", "--debug", "full"],
+            &cfg_root,
+            None,
+        );
+        let stderr_pt = String::from_utf8_lossy(&out_pt.stderr);
+        assert_eq!(out_pt.status.code(), Some(2), "{lang}: {stderr_pt}");
+        assert!(stderr_pt.contains(path_type_needle), "{lang}: {stderr_pt}");
+        assert!(!stderr_pt.contains("try '--help'"), "{lang}: {stderr_pt}");
+
+        let out_ex = run(&["rename", "--exclude", "--debug", "h"], &cfg_root, None);
+        let stderr_ex = String::from_utf8_lossy(&out_ex.stderr);
+        assert_eq!(out_ex.status.code(), Some(2), "{lang}: {stderr_ex}");
+        assert!(stderr_ex.contains(exclude_needle), "{lang}: {stderr_ex}");
+        assert!(!stderr_ex.contains("try '--help'"), "{lang}: {stderr_ex}");
+    }
+}
+
+#[test]
+fn cli_only_no_subcommand_with_debug_logs_error_and_exits_one() {
+    let root = tempfile::tempdir().unwrap();
+    let config_root = root.path().join("cfg");
+    let debug_log = test_config_dir(&config_root).join("debug.log");
+
+    let output = run(&["--debug"], &config_root, None);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("CLI-only"), "{stderr}");
+    assert!(stderr.contains("=== session start:"), "{stderr}");
+    assert!(stderr.contains("=== session end: exit_code=1 "), "{stderr}");
+
+    let log_text = fs::read_to_string(&debug_log).unwrap();
+    assert!(log_text.contains("bin=onomedit-cli mode=gui"), "{log_text}");
+    assert!(log_text.contains("error=cli_only"), "{log_text}");
+    assert!(
+        log_text.contains("=== session end: exit_code=1 "),
+        "{log_text}"
+    );
+}
+
+#[cfg(feature = "gui")]
+#[test]
+fn onomedit_gui_smoke_with_debug_writes_file_only_without_console_output() {
+    let root = tempfile::tempdir().unwrap();
+    let config_root = root.path().join("cfg");
+    let debug_log = test_config_dir(&config_root).join("debug.log");
+
+    // Without `--debug`: no debug.log, no stdout/stderr.
+    let mut cmd_off = Command::new(env!("CARGO_BIN_EXE_onomedit-gui"));
+    cmd_off
+        .env("ONOMEDIT_GUI_SMOKE", "1")
+        .env("APPDATA", &config_root)
+        .env("HOME", &config_root)
+        .env("XDG_CONFIG_HOME", &config_root);
+    let out_off = run_command(&mut cmd_off, None);
+    assert_eq!(out_off.status.code(), Some(0));
+    assert!(out_off.stdout.is_empty());
+    assert!(out_off.stderr.is_empty());
+    assert!(!debug_log.exists());
+
+    // With `--debug`: writes debug.log with session markers, nothing to stdout/stderr.
+    let mut cmd_on = Command::new(env!("CARGO_BIN_EXE_onomedit-gui"));
+    cmd_on
+        .arg("--debug")
+        .env("ONOMEDIT_GUI_SMOKE", "1")
+        .env("APPDATA", &config_root)
+        .env("HOME", &config_root)
+        .env("XDG_CONFIG_HOME", &config_root);
+    let out_on = run_command(&mut cmd_on, None);
+    assert_eq!(out_on.status.code(), Some(0));
+    assert!(
+        out_on.stdout.is_empty(),
+        "onomedit-gui must not write stdout"
+    );
+    assert!(
+        out_on.stderr.is_empty(),
+        "onomedit-gui must not write stderr"
+    );
+
+    let log_bytes = fs::read(&debug_log).unwrap();
+    assert!(!log_bytes.windows(2).any(|w| w == b"\r\n"));
+    let log_text = String::from_utf8(log_bytes).unwrap();
+    assert!(
+        log_text.contains("bin=onomedit-gui mode=gui")
+            && log_text.contains("console=false")
+            && log_text.contains("[gui.smoke] icon_ok=true exit_code=0")
+            && log_text.contains("=== session end: exit_code=0 "),
+        "{log_text}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_and_psc_completions_support_global_debug_flag() {
+    for shell in ["pwsh", "psc"] {
+        let root = tempfile::tempdir().unwrap();
+        let output = run(&["completion", shell], root.path(), None);
+        assert!(output.status.success());
+        let completion = root.path().join(format!("completion_debug_{shell}.ps1"));
+        fs::write(&completion, output.stdout).unwrap();
+        let probe = root.path().join(format!("probe_debug_{shell}.ps1"));
+        fs::write(
+            &probe,
+            r#"param([string]$CompletionPath)
+. $CompletionPath
+$cases = @(
+    @{ name='root_debug';           line='onomedit --d' },
+    @{ name='after_leading_debug';  line='onomedit --debug re' },
+    @{ name='debug_rename_opts';    line='onomedit --debug rename --' },
+    @{ name='debug_config_set';     line='onomedit --debug config set excl' },
+    @{ name='debug_history_clear';  line='onomedit --debug history clear --' },
+    @{ name='gui_debug';            line='onomedit gui --' },
+    @{ name='version_debug';        line='onomedit version --' }
+)
+foreach ($case in $cases) {
+    $matches = [System.Management.Automation.CommandCompletion]::CompleteInput($case.line, $case.line.Length, $null).CompletionMatches | ForEach-Object CompletionText
+    Write-Output ("$($case.name)=" + ($matches -join ','))
+}
+"#,
+        )
+        .unwrap();
+        let result = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&probe)
+            .arg(&completion)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let map: std::collections::HashMap<_, _> = stdout
+            .lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .collect();
+
+        assert!(map["root_debug"].contains("--debug"), "{shell}: {stdout}");
+        assert!(
+            map["after_leading_debug"].contains("rename")
+                && map["after_leading_debug"].contains("restore"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            map["debug_rename_opts"].contains("--dry-run")
+                && map["debug_rename_opts"].contains("--debug"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            map["debug_config_set"].contains("exclude.hidden"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            map["debug_history_clear"].contains("--yes")
+                && map["debug_history_clear"].contains("--debug"),
+            "{shell}: {stdout}"
+        );
+        assert!(map["gui_debug"].contains("--debug"), "{shell}: {stdout}");
+        assert!(
+            map["version_debug"].contains("--debug"),
+            "{shell}: {stdout}"
+        );
+    }
+}
