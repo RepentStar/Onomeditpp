@@ -2468,3 +2468,54 @@ foreach ($case in $cases) {
         assert!(!map["help_extra"].contains("restore"), "{shell}: {stdout}");
     }
 }
+
+#[test]
+fn apply_rules_false_allows_piped_noninteractive_literal_template_and_double_dollar_renames() {
+    let tools = tempfile::tempdir().unwrap();
+    let editor = tools
+        .path()
+        .join(format!("literal_editor{}", std::env::consts::EXE_SUFFIX));
+    let rustc = Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&editor)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/onomedit-platform/tests/support/fake_editor.rs"
+        ))
+        .status()
+        .unwrap();
+    assert!(rustc.success());
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("a.txt");
+    let target = root.path().join("${seq()}-$$100.txt");
+    fs::write(&source, "payload").unwrap();
+    localized_config(
+        root.path(),
+        "en-US",
+        serde_json::json!({
+            "open_editor": true,
+            "editor": format!("\"{}\" set 1 \"${{seq()}}-$$100\"", editor.display()),
+            "apply_rules": false,
+            "enable_auto_rules": true,
+            "auto_rules": [{"scope": "stem", "kind": "replace", "find": "a", "replace": "RULED"}],
+            "expand_subdirs": false,
+            "exclude": {"hidden": false, "system": false, "symlinks": false}
+        }),
+    );
+
+    let output = run(&["rename", source.to_str().unwrap()], root.path(), Some(""));
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!source.exists());
+    assert!(
+        target.exists(),
+        "expected literal target {}",
+        target.display()
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"payload");
+}

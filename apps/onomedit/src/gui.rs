@@ -471,6 +471,16 @@ impl OnomeditApp {
             self.status = translate_core_message(&error.to_string(), language);
             return;
         }
+        if no_editor && !settings.apply_rules {
+            let message = language
+                .text(
+                    "当前已关闭“应用规则（模板与自动规则）”，无法直接应用规则；请在设置中开启后再试",
+                )
+                .to_owned();
+            self.status = message.clone();
+            self.alert = Some(message);
+            return;
+        }
         if no_editor {
             settings.open_editor = false;
         } else if !dry_run {
@@ -1143,11 +1153,16 @@ impl OnomeditApp {
                             language.text("打开编辑器"),
                             &mut draft.config.open_editor,
                         );
-                        setting_check(ui, language.text("应用规则"), &mut draft.config.apply_rules);
                         setting_check(
+                            ui,
+                            language.text("应用规则（模板与自动规则）"),
+                            &mut draft.config.apply_rules,
+                        );
+                        setting_check_enabled(
                             ui,
                             language.text("自动替换规则"),
                             &mut draft.config.enable_auto_rules,
+                            draft.config.apply_rules,
                         );
 
                         ui.label(language.text("路径类型"));
@@ -1587,8 +1602,12 @@ fn setting_text(ui: &mut egui::Ui, label: &str, value: &mut String) {
 }
 
 fn setting_check(ui: &mut egui::Ui, label: &str, value: &mut bool) {
-    ui.label(label);
-    ui.checkbox(value, "");
+    setting_check_enabled(ui, label, value, true);
+}
+
+fn setting_check_enabled(ui: &mut egui::Ui, label: &str, value: &mut bool, enabled: bool) {
+    ui.add_enabled(enabled, egui::Label::new(label));
+    ui.add_enabled(enabled, egui::Checkbox::without_text(value));
     ui.end_row();
 }
 
@@ -2657,7 +2676,7 @@ mod tests {
                 })
                 .collect();
 
-            assert!(rendered.contains(&language.text("应用规则")));
+            assert!(rendered.contains(&language.text("应用规则（模板与自动规则）")));
             assert!(rendered.contains(&language.text("自动替换规则")));
             assert!(!rendered.contains(&"环境变量替换"));
             assert!(!rendered.contains(&"Expand variables"));
@@ -3115,5 +3134,285 @@ mod tests {
             std::collections::HashSet::from([file_top, file_nested])
         );
         app.join_all_workers();
+    }
+
+    #[test]
+    fn apply_rules_disabled_intercepts_direct_apply_in_both_languages() {
+        for (language, expected) in [
+            (
+                "zh-CN",
+                "当前已关闭“应用规则（模板与自动规则）”，无法直接应用规则；请在设置中开启后再试",
+            ),
+            (
+                "en-US",
+                "Apply rules (templates and automatic rules) is disabled; enable it in Settings before applying rules directly",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("photo.txt");
+            fs::write(&source, "payload").unwrap();
+            let mut app = test_app();
+            app.busy = false;
+            app.config.language = language.into();
+            app.config.apply_rules = false;
+            app.config.enable_auto_rules = true;
+            app.config.auto_rules = vec![onomedit_core::rules::Rule {
+                scope: PathType::Stem,
+                find: "photo".into(),
+                replace: "renamed".into(),
+                ..Default::default()
+            }];
+            app.raw_paths = vec![source.clone()];
+            app.shown_paths = vec![source.clone()];
+
+            app.start_plan(&egui::Context::default(), true, false);
+
+            assert!(!app.busy, "direct apply must be intercepted before worker");
+            assert!(
+                app.worker_handles.is_empty(),
+                "no worker thread may be spawned"
+            );
+            assert_eq!(app.status, expected);
+            assert_eq!(app.alert.as_deref(), Some(expected));
+            assert_eq!(fs::read(&source).unwrap(), b"payload");
+            assert!(!root.path().join("renamed.txt").exists());
+        }
+    }
+
+    #[test]
+    fn apply_rules_disabled_allows_normal_start_and_preview_as_ordinary() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("photo.txt");
+        fs::write(&source, "payload").unwrap();
+
+        // 1. Preview (no_editor = false, dry_run = true) proceeds without interception and returns ordinary plan.
+        let mut preview_app = test_app();
+        preview_app.busy = false;
+        preview_app.config.apply_rules = false;
+        preview_app.config.open_editor = false;
+        preview_app.config.auto_rules = vec![onomedit_core::rules::Rule {
+            scope: PathType::Stem,
+            find: "photo".into(),
+            replace: "${upper(stem)}".into(),
+            ..Default::default()
+        }];
+        preview_app.raw_paths = vec![source.clone()];
+        preview_app.shown_paths = vec![source.clone()];
+        preview_app.start_plan(&egui::Context::default(), false, true);
+        wait_for_worker(&mut preview_app);
+        let View::Confirm(state) = &preview_app.view else {
+            panic!("expected preview confirmation: {}", preview_app.status);
+        };
+        assert!(state.dry_run);
+        assert!(state.template_plan.is_none());
+        assert_eq!(state.rows[0].pair.requested_new, source);
+        preview_app.join_all_workers();
+
+        // 2. Start (open editor) (no_editor = false, dry_run = false) proceeds and plans literal ${...}/$$ as Ordinary.
+        let editor = root
+            .path()
+            .join(format!("fake-editor{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            std::process::Command::new("rustc")
+                .args(["--edition=2024", "-o"])
+                .arg(&editor)
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../crates/onomedit-platform/tests/support/fake_editor.rs"
+                ))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut start_app = test_app();
+        start_app.busy = false;
+        start_app.config.apply_rules = false;
+        start_app.config.skip_confirmation = false;
+        start_app.config.exit_after = false;
+        start_app.config.editor =
+            format!("\"{}\" set 1 \"${{seq(width=2)}}-$$\"", editor.display());
+        start_app.raw_paths = vec![source.clone()];
+        start_app.shown_paths = vec![source.clone()];
+        start_app.start_plan(&egui::Context::default(), false, false);
+        wait_for_worker(&mut start_app);
+        let View::Confirm(state) = &start_app.view else {
+            panic!("expected confirmation view: {}", start_app.status);
+        };
+        assert!(!state.dry_run);
+        assert!(state.template_plan.is_none());
+        assert!(should_execute_without_confirmation(
+            true,
+            state.dry_run,
+            state.template_plan.is_some()
+        ));
+        let expected_target = root.path().join("${seq(width=2)}-$$.txt");
+        assert_eq!(state.rows[0].pair.requested_new, expected_target);
+        let result = Renamer::run_checked_with_snapshot(
+            &state.selected_pairs(),
+            Some(RenameLogger::new(root.path().join("logs"))),
+            state.selected_identities(),
+        )
+        .unwrap();
+        assert_eq!(result.success, [(source.clone(), expected_target.clone())]);
+        assert!(expected_target.exists());
+        assert!(!source.exists());
+        assert_eq!(fs::read(&expected_target).unwrap(), b"payload");
+        start_app.join_all_workers();
+    }
+
+    #[test]
+    fn settings_disables_auto_rules_toggle_when_apply_rules_is_off_and_preserves_value() {
+        let find_checkbox_pos_for_label = |output: &egui::FullOutput, label: &str| {
+            let label_rect = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("label {label:?} not found"));
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Rect(rect_shape)
+                        if rect_shape.rect.min.x > label_rect.max.x
+                            && (rect_shape.rect.center().y - label_rect.center().y).abs()
+                                < 12.0
+                            && rect_shape.rect.width() <= 30.0
+                            && rect_shape.rect.height() <= 30.0 =>
+                    {
+                        Some(rect_shape.rect.center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("checkbox for {label:?} not found"))
+        };
+
+        for stored_auto_rules in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let config_path = dir.path().join("config.json");
+            let initial = Config {
+                apply_rules: false,
+                enable_auto_rules: stored_auto_rules,
+                ..Config::default()
+            };
+            config::save_to(&initial, &config_path).unwrap();
+            let loaded = config::try_load_from(&config_path).unwrap();
+
+            let mut app = test_app();
+            app.busy = false;
+            app.config = loaded;
+            app.view = View::Settings(SettingsDraft::new(&app.config));
+            let context = egui::Context::default();
+            let output = context.run(Default::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    app.show_settings(context, ui);
+                });
+            });
+            let auto_rules_pos = find_checkbox_pos_for_label(&output, "自动替换规则");
+
+            // Clicking the disabled checkbox must not mutate enable_auto_rules.
+            for pressed in [true, false] {
+                let _ = context.run(
+                    egui::RawInput {
+                        events: vec![
+                            egui::Event::PointerMoved(auto_rules_pos),
+                            egui::Event::PointerButton {
+                                pos: auto_rules_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |context| {
+                        egui::CentralPanel::default().show(context, |ui| {
+                            app.show_settings(context, ui);
+                        });
+                    },
+                );
+            }
+            let View::Settings(draft) = &app.view else {
+                panic!("expected settings view");
+            };
+            assert!(!draft.config.apply_rules);
+            assert_eq!(draft.config.enable_auto_rules, stored_auto_rules);
+
+            // Saving preserves the underlying enable_auto_rules boolean on disk.
+            let saved =
+                config::commit_candidate_at(draft.clone().finish().unwrap(), &config_path).unwrap();
+            assert!(!saved.apply_rules);
+            assert_eq!(saved.enable_auto_rules, stored_auto_rules);
+            let disk = config::try_load_from(&config_path).unwrap();
+            assert!(!disk.apply_rules);
+            assert_eq!(disk.enable_auto_rules, stored_auto_rules);
+
+            // Re-enabling apply_rules re-enables the enable_auto_rules checkbox.
+            let apply_rules_pos =
+                find_checkbox_pos_for_label(&output, "应用规则（模板与自动规则）");
+            for pressed in [true, false] {
+                let _ = context.run(
+                    egui::RawInput {
+                        events: vec![
+                            egui::Event::PointerMoved(apply_rules_pos),
+                            egui::Event::PointerButton {
+                                pos: apply_rules_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |context| {
+                        egui::CentralPanel::default().show(context, |ui| {
+                            app.show_settings(context, ui);
+                        });
+                    },
+                );
+            }
+            let View::Settings(draft) = &app.view else {
+                panic!("expected settings view");
+            };
+            assert!(draft.config.apply_rules);
+            assert_eq!(draft.config.enable_auto_rules, stored_auto_rules);
+
+            // Now clicking enable_auto_rules toggles it.
+            let output_enabled = context.run(Default::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    app.show_settings(context, ui);
+                });
+            });
+            let auto_rules_pos = find_checkbox_pos_for_label(&output_enabled, "自动替换规则");
+            for pressed in [true, false] {
+                let _ = context.run(
+                    egui::RawInput {
+                        events: vec![
+                            egui::Event::PointerMoved(auto_rules_pos),
+                            egui::Event::PointerButton {
+                                pos: auto_rules_pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |context| {
+                        egui::CentralPanel::default().show(context, |ui| {
+                            app.show_settings(context, ui);
+                        });
+                    },
+                );
+            }
+            let View::Settings(draft) = &app.view else {
+                panic!("expected settings view");
+            };
+            assert_eq!(draft.config.enable_auto_rules, !stored_auto_rules);
+        }
     }
 }

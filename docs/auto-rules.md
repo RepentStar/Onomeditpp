@@ -8,12 +8,12 @@
 
 `auto_rules` 是 JSON 数组，规则按数组顺序执行
 
-| 字段 | 取值 | 说明 |
-| ---- | ---- | ---- |
-| `scope` | `full` / `name` / `stem` / `ext` | 作用范围 |
-| `kind` | 见下方示例 | 规则类型 |
-| `condition` | 正则表达式 | 可选；当前字段不匹配时跳过 |
-| `enabled` | `true` / `false` | 是否启用，默认 `true` |
+| 字段        | 取值                             | 说明                       |
+| ----------- | -------------------------------- | -------------------------- |
+| `scope`     | `full` / `name` / `stem` / `ext` | 作用范围                   |
+| `kind`      | 见下方示例                       | 规则类型                   |
+| `condition` | 正则表达式                       | 可选；当前字段不匹配时跳过 |
+| `enabled`   | `true` / `false`                 | 是否启用，默认 `true`      |
 
 每种规则的完整示例：
 
@@ -43,15 +43,15 @@ onomedit config set auto_rules '[{"scope":"stem","kind":"insert","insert":"-${se
 
 `convert` 支持：
 
-| 值 | 作用 | 示例 |
-| -- | ---- | ---- |
-| `upper` | 全部大写 | `photo` → `PHOTO` |
-| `lower` | 全部小写 | `PHOTO` → `photo` |
+| 值           | 作用                     | 示例                      |
+| ------------ | ------------------------ | ------------------------- |
+| `upper`      | 全部大写                 | `photo` → `PHOTO`         |
+| `lower`      | 全部小写                 | `PHOTO` → `photo`         |
 | `capitalize` | 只把首字符大写，其余保持 | `photoNAME` → `PhotoNAME` |
-| `title` | 标题化 | `my photo` → `My Photo` |
-| `fullwidth` | ASCII 半角转全角 | `ABC 12` → `ＡＢＣ　１２` |
-| `halfwidth` | ASCII 范围全角转半角 | `ＡＢＣ　１２` → `ABC 12` |
-| `urldecode` | URL 百分号解码 | `my%20photo` → `my photo` |
+| `title`      | 标题化                   | `my photo` → `My Photo`   |
+| `fullwidth`  | ASCII 半角转全角         | `ABC 12` → `ＡＢＣ　１２` |
+| `halfwidth`  | ASCII 范围全角转半角     | `ＡＢＣ　１２` → `ABC 12` |
+| `urldecode`  | URL 百分号解码           | `my%20photo` → `my photo` |
 
 ## 组合、暂停与清空
 
@@ -67,7 +67,10 @@ onomedit rename "*.jpg" --no-editor --dry-run
 
 PowerShell 外层建议使用单引号保护 JSON。Windows `cmd.exe` 的转义不同，复杂规则更适合直接编辑 `config.json`。无效正则会跳过该规则
 
+`apply_rules` 是模板占位符解析与自动规则的总开关；将其设为 `false` 会同时关闭模板解析与 `auto_rules`。若只想暂停 `auto_rules` 而保留模板功能，可仅关闭 `enable_auto_rules`：
+
 ```powershell
-onomedit config set enable_auto_rules false   # 暂停规则
+onomedit config set enable_auto_rules false   # 仅暂停自动规则
+onomedit config set apply_rules false         # 同时关闭模板解析与自动规则
 onomedit config set auto_rules '[]'           # 清空规则
 ```

@@ -105,7 +105,12 @@ impl Language {
             "等待超时（秒）" => "Wait timeout (seconds)",
             "多标签编辑器" => "Multi-tab editor",
             "打开编辑器" => "Open editor",
-            "应用规则" => "Apply rules",
+            "应用规则（模板与自动规则）" => {
+                "Apply rules (templates and automatic rules)"
+            }
+            "当前已关闭“应用规则（模板与自动规则）”，无法直接应用规则；请在设置中开启后再试" => {
+                "Apply rules (templates and automatic rules) is disabled; enable it in Settings before applying rules directly"
+            }
             "自动替换规则" => "Automatic replacement rules",
             "路径类型" => "Path type",
             "排序依据" => "Sort by",

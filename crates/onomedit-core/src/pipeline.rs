@@ -325,61 +325,69 @@ impl RenamePipeline {
             };
         let edited_rows =
             build_edited_rows(&session.items, &lines, path_type, absolute, &enabled_rules)?;
-        // An empty literal extension removes the suffix. In ordinary mode (no template
-        // expressions), empty Name/Stem literals are also passed through so safety
-        // sanitization or explicit non-empty validation handles them cleanly.
-        let has_any_expression = edited_rows
-            .iter()
-            .any(|row| has_template_expression(&row.compile_text));
-        let compile_lines: Vec<_> = edited_rows
-            .iter()
-            .map(|row| {
+        let ordinary_lines = if self.config.apply_rules {
+            // An empty literal extension removes the suffix. In ordinary mode (no template
+            // expressions), empty Name/Stem literals are also passed through so safety
+            // sanitization or explicit non-empty validation handles them cleanly.
+            let has_any_expression = edited_rows
+                .iter()
+                .any(|row| has_template_expression(&row.compile_text));
+            let compile_lines: Vec<_> = edited_rows
+                .iter()
+                .map(|row| {
+                    if row.compile_text.is_empty()
+                        && (row.eval_mode == RowEvalMode::Ext || !has_any_expression)
+                    {
+                        "\u{e000}".to_owned()
+                    } else {
+                        row.compile_text.clone()
+                    }
+                })
+                .collect();
+            let compiled = compile_batch(&compile_lines)
+                .map_err(|error| PipelineError::Template(error.to_string()))?;
+            let original_values: Vec<_> = session
+                .items
+                .iter()
+                .map(|item| item.serialize(path_type))
+                .collect();
+            let projects = template_projects(&session.items, &original_values, &session.metadata)?;
+            let batch = BatchContext::new(session.batch_now, session.clipboard_text.clone());
+            let mut random = PipelineRandom;
+            let mut results = compiled
+                .evaluate(&projects, &batch, &mut random)
+                .map_err(|error| PipelineError::Template(error.to_string()))?;
+            for (row, result) in edited_rows.iter().zip(&mut results) {
                 if row.compile_text.is_empty()
-                    && (row.eval_mode == RowEvalMode::Ext || !has_any_expression)
+                    && (row.eval_mode == RowEvalMode::Ext || !compiled.has_expressions())
                 {
-                    "\u{e000}".to_owned()
-                } else {
-                    row.compile_text.clone()
+                    result.clear();
                 }
-            })
-            .collect();
-        let compiled = compile_batch(&compile_lines)
-            .map_err(|error| PipelineError::Template(error.to_string()))?;
-        let original_values: Vec<_> = session
-            .items
-            .iter()
-            .map(|item| item.serialize(path_type))
-            .collect();
-        let projects = template_projects(&session.items, &original_values, &session.metadata)?;
-        let batch = BatchContext::new(session.batch_now, session.clipboard_text.clone());
-        let mut random = PipelineRandom;
-        let mut results = compiled
-            .evaluate(&projects, &batch, &mut random)
-            .map_err(|error| PipelineError::Template(error.to_string()))?;
-        for (row, result) in edited_rows.iter().zip(&mut results) {
-            if row.compile_text.is_empty()
-                && (row.eval_mode == RowEvalMode::Ext || !compiled.has_expressions())
-            {
-                result.clear();
             }
-        }
-        if compiled.has_expressions() {
-            let targets = template_targets(
-                self,
-                session,
-                path_type,
-                &edited_rows,
-                &results,
-                projects,
-                batch,
-                logger,
-            )?;
-            return Ok(PlanOutcome::Template(Box::new(targets)));
-        }
-        let ordinary_lines = results;
+            if compiled.has_expressions() {
+                let targets = template_targets(
+                    self,
+                    session,
+                    path_type,
+                    &edited_rows,
+                    &results,
+                    projects,
+                    batch,
+                    logger,
+                )?;
+                return Ok(PlanOutcome::Template(Box::new(targets)));
+            }
+            results
+        } else {
+            edited_rows
+                .iter()
+                .map(|row| row.compile_text.clone())
+                .collect()
+        };
         if absolute {
             let edited: Vec<PathBuf> = ordinary_lines.into_iter().map(PathBuf::from).collect();
             let mut ordinary_config = self.config.clone();
+            ordinary_config.apply_rules = false;
             ordinary_config.enable_auto_rules = false;
             let ordinary_pipeline = RenamePipeline {
                 config: ordinary_config,
@@ -4408,5 +4416,214 @@ mod tests {
 
         fs::write(session.edit_path(), "${\"bad<-->\"}${stem}.txt\n").unwrap();
         assert!(pipeline.finish_plan_outcome(&session).is_err());
+    }
+
+    #[test]
+    fn apply_rules_false_keeps_templates_and_double_dollar_verbatim_and_skips_auto_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources: Vec<_> = ["a1.txt", "a2.txt", "a3.txt", "a4.txt", "a5.txt"]
+            .into_iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                fs::write(&path, name).unwrap();
+                path
+            })
+            .collect();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Stem,
+            expand_subdirs: false,
+            sort_by: "name".into(),
+            apply_rules: false,
+            enable_auto_rules: true,
+            auto_rules: vec![Rule {
+                scope: PathType::Stem,
+                find: "a".into(),
+                replace: "RULED".into(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        });
+        let raw_paths: Vec<String> = sources
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let session = pipeline.prepare(&raw_paths).unwrap();
+        let literal_stems = [
+            "${seq(width=3)}",
+            "${unknown()}",
+            "${foo",
+            "价格$$100",
+            "$${uuid()}",
+        ];
+        fs::write(
+            session.edit_path(),
+            format!("{}\n", literal_stems.join("\n")),
+        )
+        .unwrap();
+
+        let PlanOutcome::Ordinary(pairs) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!("apply_rules=false must always return an ordinary plan");
+        };
+        let expected: Vec<PathBuf> = literal_stems
+            .iter()
+            .map(|stem| dir.path().join(format!("{stem}.txt")))
+            .collect();
+        let actual: Vec<PathBuf> = pairs
+            .iter()
+            .map(|pair| pair.requested_new.clone())
+            .collect();
+        assert_eq!(actual, expected);
+
+        // Even without edits, active auto_rules must not execute when apply_rules=false.
+        let untouched = pipeline.prepare(&[raw_paths[0].clone()]).unwrap();
+        let PlanOutcome::Ordinary(untouched_pairs) =
+            pipeline.finish_plan_outcome(&untouched).unwrap()
+        else {
+            panic!("expected ordinary plan");
+        };
+        assert_eq!(untouched_pairs[0].requested_new, sources[0]);
+    }
+
+    #[test]
+    fn apply_rules_false_preserves_full_relative_absolute_sanitize_and_empty_ext() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive.tar.gz");
+        fs::write(&file, "payload").unwrap();
+        let raw = file.to_string_lossy().into_owned();
+
+        // 1. Ordinary Full mode allows relative paths and keeps template/$$ syntax verbatim.
+        let full_pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Full,
+            expand_subdirs: false,
+            apply_rules: false,
+            enable_auto_rules: true,
+            auto_rules: vec![Rule {
+                scope: PathType::Full,
+                find: "archive".into(),
+                replace: "RULED".into(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        });
+        let session = full_pipeline.prepare(std::slice::from_ref(&raw)).unwrap();
+        fs::write(session.edit_path(), "relative/${seq()}-$$100.txt\n").unwrap();
+        let PlanOutcome::Ordinary(pairs) = full_pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!("expected ordinary plan");
+        };
+        assert_eq!(
+            pairs[0].requested_new,
+            PathBuf::from("relative").join("${seq()}-$$100.txt")
+        );
+
+        // Empty Full line still errors.
+        fs::write(session.edit_path(), "\n").unwrap();
+        assert!(full_pipeline.finish_plan_outcome(&session).is_err());
+
+        // 2. --absolute enforces absolute validation while keeping ${...}/$$ literal and skipping auto_rules.
+        let abs_pipeline = RenamePipeline::new(Config {
+            open_editor: true,
+            path_type: PathType::Full,
+            expand_subdirs: false,
+            apply_rules: false,
+            enable_auto_rules: true,
+            auto_rules: vec![Rule {
+                scope: PathType::Stem,
+                find: "seq".into(),
+                replace: "RULED".into(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        })
+        .with_absolute(true);
+        let session = abs_pipeline.prepare(std::slice::from_ref(&raw)).unwrap();
+        fs::write(session.edit_path(), "relative/not-abs.txt\n").unwrap();
+        assert!(matches!(
+            abs_pipeline.finish_plan_outcome(&session),
+            Err(PipelineError::Absolute(_))
+        ));
+        let abs_target = dir.path().join("${seq(width=2)}-$$100.txt");
+        fs::write(session.edit_path(), format!("{}\n", abs_target.display())).unwrap();
+        let PlanOutcome::Ordinary(abs_pairs) = abs_pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!("expected ordinary plan for --absolute with apply_rules=false");
+        };
+        assert_eq!(abs_pairs[0].requested_new, abs_target);
+
+        // 3. safety.sanitize still cleans illegal chars while keeping ${...} and $$ literal.
+        let sanitize_pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Stem,
+            expand_subdirs: false,
+            apply_rules: false,
+            ..Config::default()
+        });
+        let session = sanitize_pipeline
+            .prepare(std::slice::from_ref(&raw))
+            .unwrap();
+        fs::write(session.edit_path(), "bad<${foo}>$$\n").unwrap();
+        let PlanOutcome::Ordinary(sanitized_pairs) =
+            sanitize_pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!("expected ordinary plan");
+        };
+        assert_eq!(
+            sanitized_pairs[0].requested_new,
+            dir.path().join("bad_${foo}_$$.gz")
+        );
+
+        // 4. Empty ext still removes extension.
+        let ext_pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Ext,
+            expand_subdirs: false,
+            apply_rules: false,
+            ..Config::default()
+        });
+        let session = ext_pipeline.prepare(std::slice::from_ref(&raw)).unwrap();
+        fs::write(session.edit_path(), "").unwrap();
+        let PlanOutcome::Ordinary(ext_pairs) = ext_pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!("expected ordinary plan");
+        };
+        assert_eq!(ext_pairs[0].requested_new, dir.path().join("archive.tar"));
+    }
+
+    #[test]
+    fn apply_rules_true_with_enable_auto_rules_false_skips_auto_rules_but_evaluates_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.txt");
+        fs::write(&source, "payload").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Stem,
+            expand_subdirs: false,
+            apply_rules: true,
+            enable_auto_rules: false,
+            auto_rules: vec![Rule {
+                scope: PathType::Stem,
+                find: "a".into(),
+                replace: "RULED".into(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+
+        fs::write(session.edit_path(), "${upper(stem)}-$$1\n").unwrap();
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!("expected template plan when apply_rules=true");
+        };
+        assert_eq!(plan.pairs[0].requested_new, dir.path().join("A-$1.txt"));
+
+        fs::write(session.edit_path(), "a-$$1\n").unwrap();
+        let PlanOutcome::Ordinary(pairs) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!("expected ordinary plan for escape-only line");
+        };
+        assert_eq!(pairs[0].requested_new, dir.path().join("a-$1.txt"));
     }
 }
