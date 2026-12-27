@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -53,6 +54,7 @@ enum WorkerEvent {
     PathsRefreshed {
         generation: u64,
         paths: Vec<PathBuf>,
+        baseline_shown: Option<Vec<PathBuf>>,
     },
     RefreshFailed {
         generation: u64,
@@ -77,6 +79,7 @@ enum WorkerEvent {
 struct RefreshRequest {
     generation: u64,
     raw_paths: Vec<PathBuf>,
+    baseline_raw_paths: Option<Vec<PathBuf>>,
     expand_subdirs: bool,
     depth: i32,
     respect_gitignore: bool,
@@ -256,6 +259,18 @@ enum View {
     ClearHistoryConfirm,
 }
 
+#[derive(Debug, Clone)]
+enum AddBaseline {
+    Shown(Vec<PathBuf>),
+    RawPaths(Vec<PathBuf>),
+}
+
+#[derive(Debug, Clone)]
+struct PendingAddStatus {
+    generation: u64,
+    baseline: AddBaseline,
+}
+
 struct OnomeditApp {
     config: Config,
     raw_paths: Vec<PathBuf>,
@@ -267,6 +282,7 @@ struct OnomeditApp {
     busy: bool,
     refresh_generation: u64,
     refresh_pending: bool,
+    pending_add_status: Option<PendingAddStatus>,
     view: View,
     sender: Sender<WorkerEvent>,
     receiver: Receiver<WorkerEvent>,
@@ -291,6 +307,7 @@ impl OnomeditApp {
             busy: false,
             refresh_generation: 0,
             refresh_pending: false,
+            pending_add_status: None,
             view: View::Main,
             sender,
             receiver,
@@ -347,28 +364,47 @@ impl OnomeditApp {
         self.worker_handles.push(handle);
     }
 
-    fn push_raw_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
-        let before = self.raw_paths.len();
+    fn push_raw_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         for path in paths {
             if path.exists() && !self.raw_paths.contains(&path) {
                 self.raw_paths.push(path);
             }
         }
-        self.raw_paths.len() - before
     }
 
-    fn format_added_status(&self, added: usize) -> String {
+    fn format_added_status(&self, added: usize, total: usize) -> String {
         match self.language() {
-            Language::ZhCn => format!("已添加 {added} 项，共 {} 项", self.raw_paths.len()),
-            Language::EnUs => format!("Added {added} items; {} total", self.raw_paths.len()),
+            Language::ZhCn => format!("已添加 {added} 项，共 {total} 项"),
+            Language::EnUs => format!("Added {added} items; {total} total"),
         }
     }
 
     #[cfg(test)]
     fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        let added = self.push_raw_paths(paths);
+        let baseline = self.capture_add_baseline();
+        self.push_raw_paths(paths);
         self.refresh_paths();
-        self.status = self.format_added_status(added);
+        let before_shown = match baseline {
+            AddBaseline::Shown(shown) => shown,
+            AddBaseline::RawPaths(raw_paths) => {
+                let mut baseline_request = self.build_refresh_request();
+                baseline_request.raw_paths = raw_paths;
+                baseline_request.baseline_raw_paths = None;
+                compute_shown_paths(&baseline_request)
+            }
+        };
+        let added = count_added_paths(&before_shown, &self.shown_paths);
+        self.status = self.format_added_status(added, self.shown_paths.len());
+    }
+
+    fn capture_add_baseline(&mut self) -> AddBaseline {
+        if let Some(pending) = self.pending_add_status.take() {
+            pending.baseline
+        } else if self.refresh_pending {
+            AddBaseline::RawPaths(self.raw_paths.clone())
+        } else {
+            AddBaseline::Shown(self.shown_paths.clone())
+        }
     }
 
     fn add_paths_async(
@@ -376,15 +412,56 @@ impl OnomeditApp {
         context: &egui::Context,
         paths: impl IntoIterator<Item = PathBuf>,
     ) {
-        let added = self.push_raw_paths(paths);
-        self.start_refresh_paths(context);
-        self.status = self.format_added_status(added);
+        let baseline = self.capture_add_baseline();
+        self.push_raw_paths(paths);
+        let baseline_raw_paths = match &baseline {
+            AddBaseline::Shown(_) => None,
+            AddBaseline::RawPaths(raw_paths) => Some(raw_paths.clone()),
+        };
+        self.start_refresh_paths_with_baseline(context, baseline_raw_paths);
+        if self.refresh_pending {
+            self.pending_add_status = Some(PendingAddStatus {
+                generation: self.refresh_generation,
+                baseline,
+            });
+        } else {
+            let before_shown = match baseline {
+                AddBaseline::Shown(shown) => shown,
+                AddBaseline::RawPaths(_) => Vec::new(),
+            };
+            let added = count_added_paths(&before_shown, &self.shown_paths);
+            self.status = self.format_added_status(added, self.shown_paths.len());
+        }
+    }
+
+    fn add_clipboard_paths(&mut self, context: &egui::Context, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            self.pending_add_status = None;
+            self.status = self.language().text("剪贴板为空或不可读").to_owned();
+        } else {
+            self.add_paths_async(context, paths);
+        }
+    }
+
+    fn handle_dropped_files(&mut self, context: &egui::Context) {
+        let dropped: Vec<PathBuf> = context.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() && !self.busy && matches!(self.view, View::Main) {
+            self.add_paths_async(context, dropped);
+        }
     }
 
     fn build_refresh_request(&self) -> RefreshRequest {
         RefreshRequest {
             generation: self.refresh_generation,
             raw_paths: self.raw_paths.clone(),
+            baseline_raw_paths: None,
             expand_subdirs: self.expand_subdirs,
             depth: self.depth,
             respect_gitignore: self.config.respect_gitignore,
@@ -397,12 +474,22 @@ impl OnomeditApp {
     fn refresh_paths(&mut self) {
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         self.refresh_pending = false;
+        self.pending_add_status = None;
         let request = self.build_refresh_request();
         self.shown_paths = compute_shown_paths(&request);
     }
 
     fn start_refresh_paths(&mut self, context: &egui::Context) {
+        self.start_refresh_paths_with_baseline(context, None);
+    }
+
+    fn start_refresh_paths_with_baseline(
+        &mut self,
+        context: &egui::Context,
+        baseline_raw_paths: Option<Vec<PathBuf>>,
+    ) {
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.pending_add_status = None;
         if self.raw_paths.is_empty() {
             self.shown_paths.clear();
             self.refresh_pending = false;
@@ -410,17 +497,29 @@ impl OnomeditApp {
         }
         self.refresh_pending = true;
         self.reap_finished_workers();
-        let request = self.build_refresh_request();
+        let mut request = self.build_refresh_request();
+        request.baseline_raw_paths = baseline_raw_paths;
         let language = self.language();
         let sender = self.sender.clone();
         let repaint = context.clone();
         let handle = std::thread::spawn(move || {
             let generation = request.generation;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                compute_shown_paths(&request)
+                let paths = compute_shown_paths(&request);
+                let baseline_shown = request.baseline_raw_paths.as_ref().map(|raw_paths| {
+                    let mut baseline_request = request.clone();
+                    baseline_request.raw_paths = raw_paths.clone();
+                    baseline_request.baseline_raw_paths = None;
+                    compute_shown_paths(&baseline_request)
+                });
+                (paths, baseline_shown)
             }));
             let event = match outcome {
-                Ok(paths) => WorkerEvent::PathsRefreshed { generation, paths },
+                Ok((paths, baseline_shown)) => WorkerEvent::PathsRefreshed {
+                    generation,
+                    paths,
+                    baseline_shown,
+                },
                 Err(payload) => WorkerEvent::RefreshFailed {
                     generation,
                     error: format_worker_panic(language, payload),
@@ -435,6 +534,7 @@ impl OnomeditApp {
         if self.busy {
             return;
         }
+        self.pending_add_status = None;
         let pending_refresh = self.refresh_pending;
         if pending_refresh {
             if self.raw_paths.is_empty() {
@@ -488,7 +588,12 @@ impl OnomeditApp {
         }
 
         let raw_paths = self.raw_paths.clone();
-        let refresh_request = pending_refresh.then(|| self.build_refresh_request());
+        let refresh_request = if pending_refresh {
+            self.refresh_generation = self.refresh_generation.wrapping_add(1);
+            Some(self.build_refresh_request())
+        } else {
+            None
+        };
         let initial_shown_paths = self.shown_paths.clone();
 
         self.busy = true;
@@ -506,6 +611,7 @@ impl OnomeditApp {
                     WorkerEvent::PathsRefreshed {
                         generation: request.generation,
                         paths: refreshed.clone(),
+                        baseline_shown: None,
                     },
                 );
                 refreshed
@@ -673,6 +779,7 @@ impl OnomeditApp {
     }
 
     fn restore_last_from(&mut self, logger: &RenameLogger) {
+        self.pending_add_status = None;
         match logger.snapshot(false) {
             Ok(snapshot) if snapshot.entries().is_empty() => {
                 self.status = self.language().text("没有可恢复的记录").to_owned();
@@ -687,16 +794,19 @@ impl OnomeditApp {
 
     fn request_clear_history(&mut self) {
         if !self.busy {
+            self.pending_add_status = None;
             self.view = View::ClearHistoryConfirm;
         }
     }
 
     fn cancel_clear_history(&mut self) {
+        self.pending_add_status = None;
         self.view = View::Main;
         self.status = self.language().text("已取消清空历史").to_owned();
     }
 
     fn confirm_clear_history(&mut self, logger: &RenameLogger) {
+        self.pending_add_status = None;
         match logger.clear_history() {
             Ok(()) => {
                 self.view = View::Main;
@@ -740,15 +850,31 @@ impl OnomeditApp {
                 WorkerEvent::Status(status) => {
                     self.status = translate_core_message(&status, language);
                 }
-                WorkerEvent::PathsRefreshed { generation, paths } => {
+                WorkerEvent::PathsRefreshed {
+                    generation,
+                    paths,
+                    baseline_shown,
+                } => {
                     if generation == self.refresh_generation {
                         self.shown_paths = paths;
                         self.refresh_pending = false;
+                        if let Some(pending) = self.pending_add_status.take()
+                            && pending.generation == generation
+                        {
+                            let before_shown = match (pending.baseline, baseline_shown) {
+                                (_, Some(computed)) => computed,
+                                (AddBaseline::Shown(shown), None) => shown,
+                                (AddBaseline::RawPaths(_), None) => Vec::new(),
+                            };
+                            let added = count_added_paths(&before_shown, &self.shown_paths);
+                            self.status = self.format_added_status(added, self.shown_paths.len());
+                        }
                     }
                 }
                 WorkerEvent::RefreshFailed { generation, error } => {
                     if generation == self.refresh_generation {
                         self.refresh_pending = false;
+                        self.pending_add_status = None;
                         self.show_failure(error);
                     }
                 }
@@ -836,6 +962,7 @@ impl OnomeditApp {
     fn show_failure(&mut self, error: String) {
         self.busy = false;
         self.close_at = None;
+        self.pending_add_status = None;
         let localized = translate_core_message(&error, self.language());
         self.alert = Some(localized.clone());
         self.status = match self.language() {
@@ -872,17 +999,14 @@ impl OnomeditApp {
             if ui.button(language.text("从剪贴板")).clicked() {
                 let paths: Vec<PathBuf> =
                     clipboard::get_paths().into_iter().map(Into::into).collect();
-                if paths.is_empty() {
-                    self.status = language.text("剪贴板为空或不可读").to_owned();
-                } else {
-                    self.add_paths_async(context, paths);
-                }
+                self.add_clipboard_paths(context, paths);
             }
             if ui.button(language.text("清空")).clicked() {
                 self.raw_paths.clear();
                 self.shown_paths.clear();
                 self.refresh_generation = self.refresh_generation.wrapping_add(1);
                 self.refresh_pending = false;
+                self.pending_add_status = None;
                 self.status = language.text("已清空").to_owned();
             }
             ui.separator();
@@ -1353,6 +1477,7 @@ impl OnomeditApp {
     }
 
     fn open_settings(&mut self, path: &Path) {
+        self.pending_add_status = None;
         match config::try_load_from(path) {
             Ok(current) => self.view = View::Settings(SettingsDraft::new(&current)),
             Err(error) => {
@@ -1366,17 +1491,7 @@ impl eframe::App for OnomeditApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_events_with_context(Some(context));
         self.handle_close_request(context);
-        let dropped: Vec<PathBuf> = context.input(|input| {
-            input
-                .raw
-                .dropped_files
-                .iter()
-                .filter_map(|file| file.path.clone())
-                .collect()
-        });
-        if !dropped.is_empty() && !self.busy && matches!(self.view, View::Main) {
-            self.add_paths_async(context, dropped);
-        }
+        self.handle_dropped_files(context);
         if self.busy || self.refresh_pending {
             context.request_repaint_after(Duration::from_millis(100));
         }
@@ -1440,6 +1555,11 @@ impl eframe::App for OnomeditApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.join_all_workers();
     }
+}
+
+fn count_added_paths(before: &[PathBuf], after: &[PathBuf]) -> usize {
+    let existing: HashSet<&PathBuf> = before.iter().collect();
+    after.iter().filter(|path| !existing.contains(path)).count()
 }
 
 fn compute_shown_paths(request: &RefreshRequest) -> Vec<PathBuf> {
@@ -1693,6 +1813,7 @@ mod tests {
             busy: true,
             refresh_generation: 0,
             refresh_pending: false,
+            pending_add_status: None,
             view: View::Main,
             sender,
             receiver,
@@ -2762,6 +2883,7 @@ mod tests {
             busy: false,
             refresh_generation: 0,
             refresh_pending: false,
+            pending_add_status: None,
             view: View::Main,
             sender,
             receiver,
@@ -3123,6 +3245,7 @@ mod tests {
             .send(WorkerEvent::PathsRefreshed {
                 generation: stale_generation,
                 paths: vec![album.join("stale.jpg")],
+                baseline_shown: None,
             })
             .unwrap();
         app.receive_events();
@@ -3414,5 +3537,453 @@ mod tests {
             };
             assert_eq!(draft.config.enable_auto_rules, !stored_auto_rules);
         }
+    }
+
+    fn init_git_repo(root: &Path) {
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fn wait_for_refresh(app: &mut OnomeditApp) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.refresh_pending && Instant::now() < deadline {
+            app.receive_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.refresh_pending, "refresh timed out: {}", app.status);
+    }
+
+    #[test]
+    fn add_paths_excludes_gitignored_and_duplicate_items_from_status_counts_in_both_languages() {
+        for (language, expected) in [
+            (
+                "zh-CN",
+                [
+                    "已添加 0 项，共 0 项",
+                    "已添加 0 项，共 0 项",
+                    "已添加 1 项，共 1 项",
+                    "已添加 0 项，共 1 项",
+                    "已添加 1 项，共 2 项",
+                    "已添加 0 项，共 2 项",
+                ],
+            ),
+            (
+                "en-US",
+                [
+                    "Added 0 items; 0 total",
+                    "Added 0 items; 0 total",
+                    "Added 1 items; 1 total",
+                    "Added 0 items; 1 total",
+                    "Added 1 items; 2 total",
+                    "Added 0 items; 2 total",
+                ],
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            init_git_repo(root.path());
+            fs::write(root.path().join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+            let ignored_a = root.path().join("a.log");
+            let ignored_b = root.path().join("b.log");
+            let ignored_dir = root.path().join("ignored_dir");
+            let visible_a = root.path().join("visible-a.txt");
+            let visible_b = root.path().join("visible-b.txt");
+            fs::create_dir_all(&ignored_dir).unwrap();
+            for path in [&ignored_a, &ignored_b, &visible_a, &visible_b] {
+                fs::write(path, "payload").unwrap();
+            }
+
+            let mut app = test_app();
+            app.busy = false;
+            app.config.language = language.into();
+
+            // 1. All Git-ignored files -> 0 added, 0 total, list empty, raw_paths preserved.
+            app.add_paths([ignored_a.clone(), ignored_b.clone()]);
+            assert!(app.shown_paths.is_empty());
+            assert_eq!(app.raw_paths.len(), 2);
+            assert_eq!(app.status, expected[0]);
+
+            // 2. Ignored folder at depth 0 -> still 0 added, 0 total.
+            app.add_paths([ignored_dir.clone()]);
+            assert!(app.shown_paths.is_empty());
+            assert_eq!(app.status, expected[1]);
+
+            // 3. Partial: 1 visible + 1 already-added ignored -> 1 added, 1 total.
+            app.add_paths([visible_a.clone(), ignored_a.clone()]);
+            assert_eq!(app.shown_paths, vec![visible_a.clone()]);
+            assert_eq!(app.status, expected[2]);
+
+            // 4. Duplicate visible + duplicate ignored -> 0 added, 1 total.
+            app.add_paths([visible_a.clone(), ignored_b.clone()]);
+            assert_eq!(app.shown_paths, vec![visible_a.clone()]);
+            assert_eq!(app.status, expected[3]);
+
+            // 5. Additional visible item -> 1 added, 2 total.
+            app.add_paths([visible_b.clone()]);
+            assert_eq!(app.shown_paths.len(), 2);
+            assert_eq!(app.status, expected[4]);
+
+            // 6. Adding ignored item when list already has 2 visible items -> 0 added, 2 total.
+            let ignored_c = root.path().join("c.log");
+            fs::write(&ignored_c, "payload").unwrap();
+            app.add_paths([ignored_c.clone()]);
+            assert_eq!(app.shown_paths.len(), 2);
+            assert_eq!(app.status, expected[5]);
+
+            // Toggling respect_gitignore off later reveals the retained raw_paths.
+            app.config.respect_gitignore = false;
+            app.refresh_paths();
+            assert_eq!(app.shown_paths.len(), 6);
+        }
+    }
+
+    #[test]
+    fn add_paths_counts_visible_expanded_children_and_respects_excludes() {
+        let root = tempfile::tempdir().unwrap();
+        init_git_repo(root.path());
+        fs::write(root.path().join(".gitignore"), "album/ignored.jpg\n").unwrap();
+        let album = root.path().join("album");
+        let nested_dir = album.join("sub");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let visible_a = album.join("a.jpg");
+        let visible_b = album.join("b.jpg");
+        let ignored = album.join("ignored.jpg");
+        for path in [&visible_a, &visible_b, &ignored] {
+            fs::write(path, "payload").unwrap();
+        }
+
+        // Expanded folder counts only visible expanded items.
+        let mut app = test_app();
+        app.busy = false;
+        app.expand_subdirs = true;
+        app.depth = 1;
+        app.config.exclude.dirs = true;
+        app.add_paths([album.clone()]);
+        assert_eq!(
+            app.shown_paths.iter().cloned().collect::<HashSet<_>>(),
+            HashSet::from([visible_a.clone(), visible_b.clone()])
+        );
+        assert_eq!(app.status, "已添加 2 项，共 2 项");
+
+        // Excluding files filters out newly added files too.
+        let mut excluded_app = test_app();
+        excluded_app.busy = false;
+        excluded_app.config.exclude.files = true;
+        excluded_app.add_paths([visible_a.clone(), visible_b.clone()]);
+        assert!(excluded_app.shown_paths.is_empty());
+        assert_eq!(excluded_app.status, "已添加 0 项，共 0 项");
+
+        // Disabling exclude.files later reveals them.
+        excluded_app.config.exclude.files = false;
+        excluded_app.refresh_paths();
+        assert_eq!(excluded_app.shown_paths.len(), 2);
+    }
+
+    #[test]
+    fn async_add_paths_defers_status_until_refresh_and_handles_races() {
+        let root = tempfile::tempdir().unwrap();
+        init_git_repo(root.path());
+        fs::write(root.path().join(".gitignore"), "*.log\n").unwrap();
+        let ignored = root.path().join("ignored.log");
+        let visible_a = root.path().join("a.txt");
+        let visible_b = root.path().join("b.txt");
+        for path in [&ignored, &visible_a, &visible_b] {
+            fs::write(path, "payload").unwrap();
+        }
+
+        let context = egui::Context::default();
+        let mut app = test_app();
+        app.busy = false;
+        app.status = "就绪（可拖入文件或文件夹）".into();
+
+        // Non-existent path on empty list settles synchronously to 0 added, 0 total.
+        app.add_paths_async(&context, [root.path().join("missing.txt")]);
+        assert!(!app.refresh_pending);
+        assert_eq!(app.status, "已添加 0 项，共 0 项");
+
+        // All-ignored async add does not report "已添加 1 项" before refresh finishes.
+        app.status = "就绪（可拖入文件或文件夹）".into();
+        app.add_paths_async(&context, [ignored.clone()]);
+        assert!(app.refresh_pending);
+        assert_eq!(app.status, "就绪（可拖入文件或文件夹）");
+        wait_for_refresh(&mut app);
+        assert!(app.shown_paths.is_empty());
+        assert_eq!(app.status, "已添加 0 项，共 0 项");
+
+        // Back-to-back async adds accumulate visible items from the prior settled baseline.
+        app.add_paths_async(&context, [visible_a.clone()]);
+        let first_gen = app.refresh_generation;
+        app.add_paths_async(&context, [visible_b.clone(), ignored.clone()]);
+        let second_gen = app.refresh_generation;
+        assert!(second_gen > first_gen);
+        wait_for_refresh(&mut app);
+        assert_eq!(
+            app.shown_paths.iter().cloned().collect::<HashSet<_>>(),
+            HashSet::from([visible_a.clone(), visible_b.clone()])
+        );
+        assert_eq!(app.status, "已添加 2 项，共 2 项");
+
+        // Non-add refresh (e.g. toggling expand_subdirs) clears pending add status so a stale
+        // add cannot overwrite a newer status message.
+        let visible_c = root.path().join("c.txt");
+        fs::write(&visible_c, "payload").unwrap();
+        app.add_paths_async(&context, [visible_c.clone()]);
+        assert!(app.pending_add_status.is_some());
+        app.expand_subdirs = true;
+        app.start_refresh_paths(&context);
+        app.status = "设置已保存".into();
+        wait_for_refresh(&mut app);
+        assert_eq!(app.status, "设置已保存");
+        assert_eq!(app.shown_paths.len(), 3);
+
+        app.join_all_workers();
+    }
+
+    #[test]
+    fn start_plan_clears_pending_add_status_so_inline_refresh_does_not_clobber_status() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("photo.txt");
+        fs::write(&source, "payload").unwrap();
+
+        let context = egui::Context::default();
+        let mut app = test_app();
+        app.busy = false;
+        app.config.open_editor = false;
+        app.config.skip_confirmation = false;
+
+        app.add_paths_async(&context, [source.clone()]);
+        assert!(app.refresh_pending);
+        assert!(app.pending_add_status.is_some());
+
+        // Start preview immediately before the add refresh finishes.
+        app.start_plan(&context, false, true);
+        assert!(app.pending_add_status.is_none());
+        assert_eq!(app.status, "后台线程：正在生成重命名计划…");
+
+        wait_for_worker(&mut app);
+        assert!(matches!(app.view, View::Confirm(_)));
+        assert_eq!(app.status, "预览共 1 项（未执行）");
+        app.join_all_workers();
+    }
+
+    #[test]
+    fn drag_and_drop_and_clipboard_entries_use_filtered_added_count() {
+        let root = tempfile::tempdir().unwrap();
+        init_git_repo(root.path());
+        fs::write(root.path().join(".gitignore"), "*.log\n").unwrap();
+        let ignored = root.path().join("ignored.log");
+        let visible = root.path().join("visible.txt");
+        let visible_b = root.path().join("visible-b.txt");
+        fs::write(&ignored, "ignored").unwrap();
+        fs::write(&visible, "visible").unwrap();
+        fs::write(&visible_b, "visible-b").unwrap();
+
+        let context = egui::Context::default();
+        let mut app = test_app();
+        app.busy = false;
+        app.status = "就绪（可拖入文件或文件夹）".into();
+
+        // Simulate dropping only an ignored file via production handle_dropped_files.
+        let _ = context.run(
+            egui::RawInput {
+                dropped_files: vec![egui::DroppedFile {
+                    path: Some(ignored.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            |ctx| app.handle_dropped_files(ctx),
+        );
+        wait_for_refresh(&mut app);
+        assert!(app.shown_paths.is_empty());
+        assert_eq!(app.status, "已添加 0 项，共 0 项");
+
+        // Drop a mix of visible and ignored files.
+        let _ = context.run(
+            egui::RawInput {
+                dropped_files: vec![
+                    egui::DroppedFile {
+                        path: Some(visible.clone()),
+                        ..Default::default()
+                    },
+                    egui::DroppedFile {
+                        path: Some(ignored.clone()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.handle_dropped_files(ctx),
+        );
+        wait_for_refresh(&mut app);
+        assert_eq!(app.shown_paths, vec![visible.clone()]);
+        assert_eq!(app.status, "已添加 1 项，共 1 项");
+
+        // Clipboard entry with ignored file -> 0 added, 1 total.
+        app.add_clipboard_paths(&context, vec![ignored.clone()]);
+        wait_for_refresh(&mut app);
+        assert_eq!(app.shown_paths, vec![visible.clone()]);
+        assert_eq!(app.status, "已添加 0 项，共 1 项");
+
+        // Empty clipboard while an add refresh is in flight clears pending add status.
+        app.add_paths_async(&context, [visible_b.clone()]);
+        assert!(app.pending_add_status.is_some());
+        app.add_clipboard_paths(&context, Vec::new());
+        assert!(app.pending_add_status.is_none());
+        assert_eq!(app.status, "剪贴板为空或不可读");
+        wait_for_refresh(&mut app);
+        assert_eq!(app.status, "剪贴板为空或不可读");
+        assert_eq!(app.shown_paths.len(), 2);
+        app.join_all_workers();
+    }
+
+    #[test]
+    fn adding_ignored_file_during_in_flight_non_add_refresh_reports_zero_added() {
+        let root = tempfile::tempdir().unwrap();
+        init_git_repo(root.path());
+        fs::write(root.path().join(".gitignore"), "*.log\n").unwrap();
+        let album = root.path().join("album");
+        fs::create_dir_all(&album).unwrap();
+        let f1 = album.join("f1.txt");
+        let f2 = album.join("f2.txt");
+        let f3 = album.join("f3.txt");
+        let ignored = root.path().join("ignored.log");
+        let extra = root.path().join("extra.txt");
+        for path in [&f1, &f2, &f3, &ignored, &extra] {
+            fs::write(path, "payload").unwrap();
+        }
+
+        let context = egui::Context::default();
+        let mut app = test_app();
+        app.busy = false;
+        app.expand_subdirs = false;
+        app.depth = 1;
+        app.add_paths([album.clone()]);
+        assert_eq!(app.shown_paths, vec![album.clone()]);
+        assert_eq!(app.status, "已添加 1 项，共 1 项");
+
+        // Toggle expand_subdirs on (non-add refresh in flight while shown_paths is still [album]).
+        app.expand_subdirs = true;
+        app.start_refresh_paths(&context);
+        assert!(app.refresh_pending);
+        assert!(app.pending_add_status.is_none());
+        assert_eq!(app.shown_paths, vec![album.clone()]);
+
+        // Drop an ignored file before the non-add refresh settles: must report 0 added, 3 total.
+        app.add_paths_async(&context, [ignored.clone()]);
+        wait_for_refresh(&mut app);
+        assert_eq!(
+            app.shown_paths.iter().cloned().collect::<HashSet<_>>(),
+            HashSet::from([f1.clone(), f2.clone(), f3.clone()])
+        );
+        assert_eq!(app.status, "已添加 0 项，共 3 项");
+
+        // Now repeat with a non-add refresh followed by back-to-back adds (ignored + visible).
+        app.expand_subdirs = false;
+        app.start_refresh_paths(&context);
+        assert!(app.refresh_pending);
+        app.add_paths_async(&context, [ignored]);
+        app.add_paths_async(&context, [extra.clone()]);
+        wait_for_refresh(&mut app);
+        assert_eq!(
+            app.shown_paths.iter().cloned().collect::<HashSet<_>>(),
+            HashSet::from([album, extra])
+        );
+        assert_eq!(app.status, "已添加 1 项，共 2 项");
+        app.join_all_workers();
+    }
+
+    #[test]
+    fn overlapping_directories_and_post_rename_async_refresh_keep_counts_accurate() {
+        let root = tempfile::tempdir().unwrap();
+        init_git_repo(root.path());
+        fs::write(root.path().join(".gitignore"), "*.log\n").unwrap();
+        let folder = root.path().join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let child = folder.join("child.txt");
+        let ignored = root.path().join("ignored.log");
+        fs::write(&child, "payload").unwrap();
+        fs::write(&ignored, "ignored").unwrap();
+
+        let mut app = test_app();
+        app.busy = false;
+        app.add_paths([folder.clone()]);
+        assert_eq!(app.shown_paths, vec![folder.clone()]);
+        assert_eq!(app.status, "已添加 1 项，共 1 项");
+
+        // Adding a child replaces the parent folder via overlap filtering -> 1 new visible item.
+        app.add_paths([child.clone()]);
+        assert_eq!(app.shown_paths, vec![child.clone()]);
+        assert_eq!(app.status, "已添加 1 项，共 1 项");
+
+        // Re-adding the parent folder is filtered out by overlap -> 0 added, 1 total.
+        app.add_paths([folder]);
+        assert_eq!(app.shown_paths, vec![child.clone()]);
+        assert_eq!(app.status, "已添加 0 项，共 1 项");
+
+        // Windows case-variant duplicate is deduplicated -> 0 added, 1 total.
+        #[cfg(windows)]
+        {
+            let mut case_app = test_app();
+            case_app.busy = false;
+            case_app.add_paths([child.clone()]);
+            assert_eq!(case_app.shown_paths, vec![child.clone()]);
+            assert_eq!(case_app.status, "已添加 1 项，共 1 项");
+            let upper = child.with_file_name("CHILD.TXT");
+            case_app.add_paths([upper]);
+            assert_eq!(case_app.shown_paths, vec![child.clone()]);
+            assert_eq!(case_app.status, "已添加 0 项，共 1 项");
+        }
+
+        // Post-rename async refresh preserves rename status and does not miscount a subsequent ignored drop.
+        let context = egui::Context::default();
+        let renamed = root.path().join("folder").join("renamed.txt");
+        let result = Renamer::run_checked(&[RenamePair::new(&child, &renamed)], None).unwrap();
+        assert!(result.failed.is_empty());
+        app.config.exit_after = false;
+        app.sender
+            .send(WorkerEvent::Completed {
+                result,
+                operation: Operation::Rename,
+            })
+            .unwrap();
+        app.receive_events_with_context(Some(&context));
+        assert!(app.status.starts_with("重命名完成"));
+        assert!(app.refresh_pending);
+        app.add_paths_async(&context, [ignored]);
+        wait_for_refresh(&mut app);
+        assert_eq!(app.shown_paths, vec![renamed]);
+        assert_eq!(app.status, "已添加 0 项，共 1 项");
+        app.join_all_workers();
+    }
+
+    #[test]
+    fn refresh_failure_clears_pending_add_status_without_clobbering_error() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.txt");
+        fs::write(&file, "payload").unwrap();
+        let mut app = test_app();
+        app.busy = false;
+        app.refresh_generation = 7;
+        app.refresh_pending = true;
+        app.pending_add_status = Some(PendingAddStatus {
+            generation: 7,
+            baseline: AddBaseline::Shown(Vec::new()),
+        });
+        app.sender
+            .send(WorkerEvent::RefreshFailed {
+                generation: 7,
+                error: "simulated refresh panic".into(),
+            })
+            .unwrap();
+        app.receive_events();
+        assert!(!app.refresh_pending);
+        assert!(app.pending_add_status.is_none());
+        assert!(app.status.contains("simulated refresh panic"));
     }
 }

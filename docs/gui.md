@@ -20,7 +20,7 @@ onomedit
 
 列表显示顺序就是写入编辑器的顺序。设置窗口改变排序后，主列表会刷新
 
-默认启用 `respect_gitignore`。添加文件夹后，展开列表会过滤其所属 Git 仓库忽略的文件和目录；深度 `0` 时检查文件夹本身。通过 `onomedit config set respect_gitignore false` 可默认关闭，重启 GUI 后生效
+默认启用 `respect_gitignore`。添加文件或文件夹后，显示列表会过滤其所属 Git 仓库忽略的文件和目录（深度 `0` 时检查文件夹本身）以及配置的排除项；状态栏的“已添加”与总数计数与过滤后的显示列表一致，被过滤或重复的项不计入新增。通过 `onomedit config set respect_gitignore false` 可默认关闭，重启 GUI 后生效
 
 ## 预览与确认
 
