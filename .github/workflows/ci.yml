@@ -1,9 +1,13 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main, rust]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   rust:
@@ -17,6 +21,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --locked --no-default-features --all-targets -- -D warnings
       - run: cargo test --workspace --locked --no-default-features
+      - run: pwsh -NoProfile -File scripts/test_release.ps1
 
   rust-gui-windows:
     runs-on: windows-latest

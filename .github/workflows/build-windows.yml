@@ -3,88 +3,125 @@ name: Build Windows Executable
 on:
   workflow_dispatch:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag_object: ${{ steps.check.outputs.tag_object }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        name: Verify workspace version, tag and checkout
+        shell: pwsh
+        run: |
+          . ./scripts/release-version.ps1
+          $version = Get-WorkspaceVersion
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cne "vR$version") { throw "Expected tag vR$version" }
+            $commit = git rev-parse "$env:GITHUB_REF^{commit}"
+            if ($LASTEXITCODE -or $commit -cne $head) { throw 'Tag does not point to this commit' }
+            $object = git rev-parse $env:GITHUB_REF
+            if ($LASTEXITCODE) { throw 'Cannot resolve tag' }
+            "tag_object=$object" >> $env:GITHUB_OUTPUT
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+  ci:
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+
   build-windows:
+    needs: [verify, ci]
     runs-on: windows-latest
     timeout-minutes: 45
+    outputs:
+      manifest: ${{ steps.package.outputs.manifest }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Verify tag matches workspace version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build full and GUI executables
+        run: cargo build --locked --release -p onomedit --bin onomedit --bin onomedit-gui
+      - name: Build CLI without GUI dependencies
+        run: cargo build --locked --release -p onomedit --no-default-features --bin onomedit-cli
+      - name: Test final files and verify checksums
+        id: package
         shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          $tagVersion = "${{ github.ref_name }}" -replace '^vR?', ''
-          $inSection = $false
-          $workspaceVersion = $null
-          foreach ($line in Get-Content -LiteralPath Cargo.toml) {
-            if ($line -match '^\s*\[(.+)\]\s*$') {
-              $inSection = ($Matches[1].Trim() -eq 'workspace.package')
-              continue
-            }
-            if ($inSection -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
-              $workspaceVersion = $Matches[1]
-              break
-            }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          foreach ($name in 'onomedit.exe','onomedit-cli.exe','onomedit-gui.exe') {
+            Copy-Item -LiteralPath "target/release/$name" -Destination dist
           }
-          if (-not $workspaceVersion) {
-            throw "Could not find [workspace.package].version in Cargo.toml"
-          }
-          if ($tagVersion -ne $workspaceVersion) {
-            throw "Tag version '$tagVersion' does not match [workspace.package].version '$workspaceVersion'"
-          }
-          Write-Host "Verified tag v$tagVersion matches Cargo.toml version $workspaceVersion"
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build full Rust release
-        run: cargo build --locked --release --bin onomedit
-
-      - name: Build CLI-only Rust release
-        run: cargo build --locked --release --no-default-features --bin onomedit-cli
-
-      - name: Build GUI-only Rust release
-        run: cargo build --locked --release --bin onomedit-gui
-
-      - name: Stage release artifacts
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/onomedit.exe dist/onomedit.exe
-          Copy-Item target/release/onomedit-cli.exe dist/onomedit-cli.exe
-          Copy-Item target/release/onomedit-gui.exe dist/onomedit-gui.exe
-
-      - name: Test packaged executables
-        shell: pwsh
-        run: pwsh -NoProfile -File scripts/e2e_release.ps1 -FullExecutable dist/onomedit.exe -CliExecutable dist/onomedit-cli.exe -GuiExecutable dist/onomedit-gui.exe
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+          ./scripts/e2e_release.ps1 -FullExecutable dist/onomedit.exe -CliExecutable dist/onomedit-cli.exe -GuiExecutable dist/onomedit-gui.exe -ExpectedVersion $env:EXPECTED_VERSION
+          ./scripts/release-assets.ps1 -WriteChecksums
+          $hash = (Get-FileHash dist/SHA256SUMS.txt -Algorithm SHA256).Hash
+          "manifest=$hash" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
         with:
           name: onomedit-windows
+          if-no-files-found: error
           path: |
             dist/onomedit.exe
             dist/onomedit-cli.exe
             dist/onomedit-gui.exe
+            dist/SHA256SUMS.txt
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [verify, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release-${{ github.ref }}
+    steps:
+      - uses: actions/checkout@v4
         with:
-          files: |
-            dist/onomedit.exe
-            dist/onomedit-cli.exe
-            dist/onomedit-gui.exe
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: onomedit-windows
+          path: dist
+      - name: Verify downloaded files and prepare release notes
+        shell: pwsh
+        env:
+          MANIFEST_HASH: ${{ needs.build-windows.outputs.manifest }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          if ((Get-FileHash dist/SHA256SUMS.txt -Algorithm SHA256).Hash -cne $env:MANIFEST_HASH) {
+            throw 'Checksum manifest changed in transit'
+          }
+          ./scripts/release-assets.ps1
+          ./scripts/release-notes.ps1 -Version $env:VERSION -Repository $env:GITHUB_REPOSITORY |
+            Set-Content -LiteralPath notes.md -Encoding utf8NoBOM
+      - name: Create a draft for the verified tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_OBJECT: ${{ needs.verify.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo "Release already exists for $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq '.object.sha')
+          [[ -n "$TAG_OBJECT" && "$current" == "$TAG_OBJECT" ]] || { echo "Tag changed" >&2; exit 1; }
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Onomedit ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes \
+            dist/onomedit.exe dist/onomedit-cli.exe dist/onomedit-gui.exe dist/SHA256SUMS.txt
