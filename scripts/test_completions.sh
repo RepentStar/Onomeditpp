@@ -20,7 +20,8 @@ done
 
 zsh -f <<'ZSH'
 fpath=("$HOME" $fpath)
-autoload -Uz compinit && compinit -D || exit 1
+# -u: use fpath dirs without the interactive compaudit prompt (CI has no tty).
+autoload -Uz compinit && compinit -u -D || exit 1
 # Capture the actual candidates without requiring an interactive ZLE session.
 _describe() { print -l -- "${(@P)argv[-1]}" }
 for name in onomedit onomedit-cli; do
