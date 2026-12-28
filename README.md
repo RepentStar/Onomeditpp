@@ -1,18 +1,82 @@
 <div align="center">
 
-<img src="apps/onomedit/assets/onomedit.png" width="96" height="96" alt="Onomedit 应用图标">
+# <img src="docs/banner.svg" alt="Onomedit" width="410">
 
-# Onomedit
+[![Release](https://img.shields.io/github/v/release/RepentStar/Onomeditpp)](https://github.com/RepentStar/Onomeditpp/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/RepentStar/Onomeditpp/total)](https://github.com/RepentStar/Onomeditpp/releases)
+[![CI](https://github.com/RepentStar/Onomeditpp/actions/workflows/ci.yml/badge.svg)](https://github.com/RepentStar/Onomeditpp/actions/workflows/ci.yml)
+[![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-**用你熟悉的文本编辑器批量重命名文件和文件夹**
+**像编辑文本一样，批量重命名文件和文件夹**
 
-[下载 Windows 完整版](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit.exe) &emsp; [全部发行版](https://github.com/RepentStar/Onomeditpp/releases)
+在记事本、VS Code 或 Vim 里编辑一列文件名，用查找替换、多光标或宏批量修改。改名前可以预览，改名后可以按记录撤销
 
-[功能一览](#功能一览) &emsp; [安装](#安装) &emsp; [快速上手](#快速上手) &emsp; [示例](#示例) &emsp; [详细文档](#详细文档)
+[下载 Windows 完整版](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit.exe) · [全部版本](https://github.com/RepentStar/Onomeditpp/releases) · [快速上手](#快速上手) · [English](README.en.md)
+
+![在 Vim 中批量替换前缀，查看历史并恢复](demos/rename-restore.gif)
+
+演示使用完整版的 `onomedit` 命令
 
 </div>
 
-Onomedit 把待改名称写进临时文件，每行一个。你可以用记事本、VS Code 或 Vim 的查找替换、多光标、列编辑和宏批量改名。保存并关闭编辑器后，程序会校验并执行重命名
+## 安装
+
+| Windows 下载 | 适用场景 | 启动方式 |
+| --- | --- | --- |
+| [onomedit.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit.exe) | **推荐**，命令行和图形界面 | `.\onomedit.exe version`，无参数打开 GUI，附带控制台 |
+| [onomedit-cli.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli.exe) | 命令行和脚本，无 GUI 依赖 | `.\onomedit-cli.exe version` |
+| [onomedit-gui.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-gui.exe) | 只用图形界面 | 双击启动，无控制台 |
+
+三个文件任选一个。下载后可直接运行，无需改名、配置 `PATH` 或安装 Python
+
+## 快速上手
+
+### 1. 预览三个新文件名
+
+把完整版 `onomedit.exe` 放进空文件夹，在该目录打开 PowerShell。以下示例使用默认配置，先查看版本，再创建三个空文件并预览改名
+
+```powershell
+.\onomedit.exe version
+New-Item -ItemType File -Path photo-a.jpg, photo-b.jpg, photo-c.jpg
+.\onomedit.exe rename "photo-*.jpg" --sort-by name --dry-run
+```
+
+在编辑器里用“全部替换”把 `photo-` 改成 `旅行-`，保留三行，保存并关闭。默认的 `stem` 模式保留 `.jpg` 扩展名。终端会显示以下预览，磁盘上的文件名保持不变
+
+| 原名称 | 预览目标 |
+| --- | --- |
+| photo-a.jpg | 旅行-a.jpg |
+| photo-b.jpg | 旅行-b.jpg |
+| photo-c.jpg | 旅行-c.jpg |
+
+### 2. 执行并核对
+
+确认预览无误后，去掉 `--dry-run` 再运行一次，重复刚才的替换。**普通批次保存并关闭编辑器后可能直接执行**
+
+```powershell
+.\onomedit.exe rename "photo-*.jpg" --sort-by name
+```
+
+改名成功后，运行 `.\onomedit.exe history` 核对最近一次记录。确认是这三个文件且想撤销时，再运行 `.\onomedit.exe restore` 并确认
+
+> 预览不会生成撤销记录，预览后直接恢复可能撤销更早的操作。恢复只能撤销路径变化，无法找回丢失的文件内容，详见[安全与恢复](docs/safety.md)
+
+### 3. 继续使用
+
+把程序目录加入 `PATH` 后可使用下文的 `onomedit`，否则继续用 `.\onomedit.exe`。纯 CLI 版使用 `onomedit-cli`，不支持 `gui` 子命令
+
+> [!NOTE]
+> Rust 版和 [Python 版](https://github.com/RepentStar/Onomedit) 都提供 `onomedit` 命令。运行 `onomedit version`，版本号带 `R` 前缀表示当前使用的是 Rust 版。两版共用配置和日志，切换前请参阅[升级与回滚说明](docs/safety.md#从旧版升级与回滚)
+
+首次启动时会自动探测编辑器。用 `onomedit config` 查看设置，也可以用 `set-editor` 指定编辑器
+
+```powershell
+onomedit config
+onomedit config set-editor nvim     # Neovim
+onomedit config set-editor code -w  # VS Code，等待临时文件关闭
+```
+
+[功能一览](#功能一览) · [示例](#示例) · [详细文档](#详细文档)
 
 ## 功能一览
 
@@ -27,7 +91,7 @@ Onomedit 把待改名称写进临时文件，每行一个。你可以用记事�
 | 目录展开       | `--depth` 控制展开几层，`0` 就是改目录本身                            | `--depth 2`                       |
 | 历史 & 撤销    | 看记录、逐级恢复，`--partial` 还能挑着恢复                            | `onomedit restore`                |
 | 排序 & 编号    | 按名称 / 时间 / 大小排序，`--reverse` 反转，编号顺序跟着走            | `--sort-by mtime`                 |
-| Git 忽略过滤   | 默认尊重 `.gitignore`，不误碰仓库忽略的文件                           | `--no-gitignore` 可关             |
+| Git 忽略过滤   | 默认按 Git 忽略规则过滤，Git 缺失或检查失败时保留候选项               | `--no-gitignore` 可关             |
 | 排除项         | 默认跳过隐藏 / 系统 / 符号链接，还能追加文件、目录、只读              | `--exclude h s`                   |
 | 自动规则       | 常用替换 / 正则 / 大小写 / 插入存成规则，不开编辑器直接跑             | `--no-editor`                     |
 | 预览试跑       | `--dry-run` 只看计划不动文件，还能显示差异和编辑距离                  | `--dry-run`                       |
@@ -40,68 +104,7 @@ Onomedit 把待改名称写进临时文件，每行一个。你可以用记事�
 | 调试日志       | `--debug` 记录收集、编辑器等待、移动与恢复细节                        | `onomedit rename *.jpg --debug`   |
 | 三种发行版     | 完整版、纯 CLI、纯 GUI，按需下载                                      | 见[安装](#安装)                   |
 
-想动手直接看[快速上手](#快速上手)，更多玩法在[示例](#示例)，细节都在[详细文档](#详细文档)
-
-## 安装
-
-推荐下载 [Windows 完整版 `onomedit.exe`](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit.exe)，在终端使用 `onomedit` 命令。完整版也支持图形界面，无需安装 Python 或额外的 GUI 依赖。其他版本见 [GitHub Releases](https://github.com/RepentStar/Onomeditpp/releases)
-
-| 文件               | 使用方式                                          |
-| ------------------ | ------------------------------------------------- |
-| `onomedit.exe`     | GUI + CLI 完整版，双击启动 GUI 时会附带控制台窗口 |
-| `onomedit-cli.exe` | 纯命令行版本，在终端中以 `onomedit-cli` 运行      |
-| `onomedit-gui.exe` | 纯 GUI 版，双击打开且不弹终端窗口，支持文件拖拽   |
-
-在下载目录打开 PowerShell，运行 `.\onomedit.exe version` 查看版本。把程序放入 `PATH` 中的目录后，即可在任意终端使用下文的 `onomedit` 命令。未配置 `PATH` 时，在程序所在目录将命令中的 `onomedit` 换成 `.\onomedit.exe`
-
-> [!NOTE]
-> 本仓库（Onomeditpp）是 Onomedit 的主仓库，使用 Rust 开发，编码全程由 Codex 完成。版本号保留 `R` 前缀。[Python 版](https://github.com/RepentStar/Onomedit) 已进入维护阶段，仅修复安全漏洞。两版都提供 `onomedit` 命令，切换前请参阅[升级与回滚说明](docs/safety.md#从旧版升级与回滚)
-
-## 快速上手
-
-### 1. 选择编辑器
-
-首次启动会自动探测编辑器。运行 `onomedit config` 查看设置，也可以手动指定
-
-```powershell
-onomedit config
-onomedit config set-editor nvim
-
-# VS Code 和 Sublime 使用 -w 等待临时文件关闭
-onomedit config set-editor code -w
-```
-
-### 2. 在编辑器中改名
-
-在空目录创建三个测试文件，用 `--dry-run` 预览
-
-```powershell
-New-Item photo-a.jpg, photo-b.jpg, photo-c.jpg
-onomedit rename "*.jpg" --dry-run
-```
-
-默认的 `stem` 模式只编辑主文件名，保留 `.jpg` 扩展名。在编辑器中用块编辑批量修改（Ctrl+Q 选列、`c` 统一改、`g Ctrl+A` 递增编号）
-
-| 原名称    | 改为       | 预览目标       |
-| --------- | ---------- | -------------- |
-| `photo-a` | `旅行-001` | `旅行-001.jpg` |
-| `photo-b` | `旅行-002` | `旅行-002.jpg` |
-| `photo-c` | `旅行-003` | `旅行-003.jpg` |
-
-保存并关闭编辑器即可查看预览。确认结果后，去掉 `--dry-run` 再执行一次，在重新打开的编辑器中填入相同名称并保存关闭
-
-```powershell
-onomedit rename "*.jpg"
-onomedit restore  # 需要撤销最近一次重命名时运行
-```
-
-![快速上手：用块编辑批量改名并预览](demos/quickstart.gif)
-
-临时文件就是普通文本，可以直接使用编辑器的批量编辑能力。下面用 Vim 宏录制一次修改，再重放到其余行
-
-![用 Vim 宏批量改名](demos/vim-macro.gif)
-
-### 3. 使用 GUI
+## 使用 GUI
 
 ```powershell
 onomedit gui
@@ -120,6 +123,18 @@ onomedit
 ## 示例
 
 以下示例以 PowerShell 为主。先保留 `--dry-run` 查看计划，确认后再去掉该参数执行
+
+### 批量修改前缀
+
+整理剧集或统一文档前缀时，可用查找替换、正则或多光标。重复操作可以保存为[自动规则](docs/auto-rules.md)
+
+在 Vim 中用 `Ctrl+Q` 进入块选择，选中前缀后按 `c` 修改，用 `g Ctrl+A` 递增选中的数字
+
+![块编辑批量编号并预览](demos/quickstart.gif)
+
+处理源码时可以用 Vim 宏重放编辑动作。请先预览匹配范围，已跟踪的文件仍会参与改名，详见 [Git 忽略规则](docs/commands.md#rename-与-git-忽略规则)
+
+![用 Vim 宏批量改名](demos/vim-macro.gif)
 
 ### 处理指定文件或多种扩展名
 
@@ -179,10 +194,10 @@ onomedit rename ".\素材" --depth 0 --dry-run
 
 `--depth` 控制匹配完成后的目录展开。匹配规则、排除类型和配置默认值见 [路径与输入](docs/usage.md#输入路径)
 
-### 按名称排序并连续编号
+### 按照片修改时间编号
 
 ```powershell
-onomedit rename "*.jpg" --sort-by name --dry-run
+onomedit rename "*.jpg" --sort-by mtime --dry-run
 ```
 
 在编辑器中把每一行都改为：
@@ -191,7 +206,7 @@ onomedit rename "*.jpg" --sort-by name --dry-run
 旅行-${seq(width=3)}
 ```
 
-保存后，模板按编辑器中的行顺序生成 `旅行-001.jpg`、`旅行-002.jpg`、`旅行-003.jpg`。把 `--sort-by name` 换成 `--sort-by mtime`，即可按修改时间编号；加上 `--reverse` 可反转顺序
+保存后，模板按编辑器中的行顺序生成 `旅行-001.jpg`、`旅行-002.jpg`、`旅行-003.jpg`。`mtime` 指文件修改时间，与照片的 EXIF 拍摄时间可能不同。加上 `--reverse` 可反转顺序
 
 需要自定义起始值和步长时，可以写：
 
@@ -201,7 +216,9 @@ IMG-${seq(start=10, step=5, width=3)}
 
 结果为 `IMG-010`、`IMG-015`、`IMG-020`
 
-![排序决定编号顺序，模板计划冻结后确认执行](demos/sort-seq.gif)
+下图改用 `--sort-by name` 按名称排序，编号仍跟随编辑器中的行顺序
+
+![按名称排序并确认编号结果](demos/sort-seq.gif)
 
 ### 组合日期、原名和文本函数
 
@@ -236,7 +253,7 @@ onomedit rename ".\照片\*.jpg" --path-type full --dry-run
 onomedit rename ".\照片\*.jpg" --path-type full --absolute --dry-run
 ```
 
-例如把 `C:\素材\照片\原图.jpg` 改为 `C:\素材\归档\旅行\原图.jpg`。绝对路径的校验规则见 [路径与输入](docs/usage.md#--absolute)
+例如把 `C:\素材\照片\原图.jpg` 改为 `C:\素材\归档\旅行\原图.jpg`。普通 `full` 允许相对路径，含模板的 `full` 计划要求绝对目标。绝对路径的校验规则见 [路径与输入](docs/usage.md#--absolute)
 
 ![移动文件：相对目录与 absolute 模式](demos/move-paths.gif)
 
@@ -312,8 +329,6 @@ onomedit restore           # 确认后恢复最近一次会话
 onomedit restore --all     # 恢复全部剩余会话
 ```
 
-![执行重命名、查看日志并恢复](demos/rename-restore.gif)
-
 只恢复最近一次会话中的部分项目：
 
 ```powershell
@@ -336,11 +351,13 @@ onomedit restore --partial
 | [GUI 使用说明](docs/gui.md)         | 预览、确认、选择执行项和窗口行为                         |
 | [安全与恢复](docs/safety.md)        | 名称清理、冲突处理、日志、撤销边界和版本迁移             |
 | [常见问题](docs/troubleshooting.md) | 编辑器等待、行数、glob、管道和 GUI 问题                  |
-| [开发与打包](docs/development.md)   | 源码运行、项目结构、测试和 Windows 发布构建              |
+| [开发与打包](docs/development.md)   | 源码运行、项目结构、测试和 Windows 本地构建              |
 
 ## 从源码运行
 
-项目要求 Rust 1.88 或更高版本
+本仓库（Onomeditpp）是 Onomedit 的主仓库，使用 Rust 开发，编码全程由 Codex 完成。[Python 版](https://github.com/RepentStar/Onomedit) 仅修复安全漏洞
+
+项目声明的最低 Rust 版本为 1.88
 
 ```powershell
 git clone https://github.com/RepentStar/Onomeditpp.git

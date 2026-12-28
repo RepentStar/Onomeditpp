@@ -1,0 +1,86 @@
+<div align="center">
+
+# <img src="docs/banner.svg" alt="Onomedit" width="410">
+
+[![Release](https://img.shields.io/github/v/release/RepentStar/Onomeditpp)](https://github.com/RepentStar/Onomeditpp/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/RepentStar/Onomeditpp/total)](https://github.com/RepentStar/Onomeditpp/releases)
+[![CI](https://github.com/RepentStar/Onomeditpp/actions/workflows/ci.yml/badge.svg)](https://github.com/RepentStar/Onomeditpp/actions/workflows/ci.yml)
+[![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
+
+**Batch rename files and folders in your favorite text editor**
+
+Edit a list of names in Notepad, VS Code or Vim using Replace All, multiple cursors or macros. Preview the changes and undo renames from the command line
+
+[Download for Windows](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit.exe) · [All releases](https://github.com/RepentStar/Onomeditpp/releases) · [Quick start](#quick-start) · [简体中文](README.md)
+
+![Replace a prefix in Vim, inspect the history and undo the rename](demos/rename-restore.gif)
+
+The demo uses the `onomedit` command from the full build
+
+</div>
+
+## Download
+
+| Windows file | Use it for | Launch |
+| --- | --- | --- |
+| [onomedit.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit.exe) | **Recommended**, CLI and GUI | `.\onomedit.exe version` or run without arguments for the GUI with a console |
+| [onomedit-cli.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli.exe) | Terminal and scripts, no GUI dependencies | `.\onomedit-cli.exe version` |
+| [onomedit-gui.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-gui.exe) | GUI only | Double-click to launch without a console |
+
+Download one file and keep its name. You can run it without installing Python or changing `PATH`
+
+## Quick start
+
+### 1. Preview three new names
+
+Put `onomedit.exe` in an empty folder and open PowerShell there. The interface defaults to Chinese. To switch to English, run `.\onomedit.exe config set language en-US`
+
+Check the version, create three empty files and start a preview
+
+```powershell
+.\onomedit.exe version
+New-Item -ItemType File -Path photo-a.jpg, photo-b.jpg, photo-c.jpg
+.\onomedit.exe rename "photo-*.jpg" --sort-by name --dry-run
+```
+
+In the editor, use **Replace All** to change `photo-` to `旅行-`. Keep all three lines, save and close. The default `stem` mode preserves the extension. The preview shows the new names while the files on disk keep their original names
+
+| Original | Preview |
+| --- | --- |
+| photo-a.jpg | 旅行-a.jpg |
+| photo-b.jpg | 旅行-b.jpg |
+| photo-c.jpg | 旅行-c.jpg |
+
+### 2. Apply the changes
+
+To apply the changes, run the command again without `--dry-run` and repeat the edit. **An ordinary rename can run as soon as you save and close the editor**
+
+```powershell
+.\onomedit.exe rename "photo-*.jpg" --sort-by name
+```
+
+After a successful rename, run `.\onomedit.exe history`. If the latest session lists those three files and you want to undo the changes, run `.\onomedit.exe restore` and confirm
+
+> A dry run creates no undo entry, so restoring after a preview could undo an earlier batch. Undo relies on the log and the current files. It cannot recover lost file contents
+
+### 3. Use your preferred editor
+
+Onomedit detects your editor automatically. For VS Code, run `.\onomedit.exe config set-editor code -w` so that Onomedit waits for the file to close
+
+If the program directory is on `PATH`, use `onomedit` as shown below. Otherwise keep using `.\onomedit.exe`. The CLI-only build uses `onomedit-cli` and does not support the `gui` command
+
+## Examples
+
+- **Number photos** with `onomedit rename "*.jpg" --sort-by mtime --dry-run`. Enter `旅行-${seq(width=3)}` on each line to get `旅行-001.jpg`, `旅行-002.jpg` and so on. Numbers follow line order. Modification time may differ from the EXIF capture time. Applying a template requires interactive confirmation
+- **Rename episodes or source files** with `onomedit rename "*.txt" --dry-run`. Use a regular expression or a Vim macro to replace a common prefix. Git filtering is enabled by default. Tracked files remain eligible, and candidates are kept if Git is unavailable or a check fails. Review the preview
+- **Move files** with `onomedit rename "*.jpg" --path-type full --dry-run`. Change a path to `.\archive\photo-a.jpg` relative to the working directory. Add `--absolute` to edit absolute paths. Templates in `full` mode require absolute targets
+- **Undo part of a batch** after checking `onomedit history`. Run `onomedit restore --partial` and keep only the complete, unchanged lines you want to undo. Saving and closing confirms the selection. The remaining entries stay available
+- **Use the GUI** with `onomedit gui`. Drag in files and use Preview to inspect a read-only plan. Ordinary batches can skip confirmation. Template execution and restore require confirmation
+
+## Documentation
+
+The [Chinese guide](README.md#详细文档) covers [paths](docs/usage.md), [templates](docs/templates.md), [automatic rules](docs/auto-rules.md), [commands and completions](docs/commands.md), [configuration](docs/configuration.md), [the GUI](docs/gui.md), [recovery](docs/safety.md), [troubleshooting](docs/troubleshooting.md) and [building from source](docs/development.md)
+
+The Rust implementation in this repository receives new features. The [Python version](https://github.com/RepentStar/Onomedit) receives security fixes only. Both use the command name `onomedit` and share the configuration and log directory. Back up that directory before switching versions and check `onomedit version` for the Rust build's `R` prefix
+
+Licensed under [GPL-3.0-or-later](LICENSE)
