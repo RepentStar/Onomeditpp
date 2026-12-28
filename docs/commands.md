@@ -161,6 +161,8 @@ onomedit gui
 
 ## `version`
 
+Onomedit 的 Rust 版保留 `R` 版本前缀。若输出的版本号不带 `R`，请检查是否调用了同名的 Python 版。两版独立编号
+
 ```powershell
 onomedit version
 # onomedit R0.4.0

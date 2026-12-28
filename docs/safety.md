@@ -56,6 +56,10 @@ onomedit config set safety.sanitize false
 
 ## 从旧版升级与回滚
 
-Rust 版继续使用 v1 `config.json` 和同一套 `last.log`、`history.log`、`error.log`、`identity.jsonl` 格式，并通过新增的 `undo.json` 支持逐级恢复。升级前如需保守备份，可复制整个 `%APPDATA%\Onomedit` 目录
+Onomedit 的新功能由本仓库的 Rust 版提供。[Python 版](https://github.com/RepentStar/Onomedit) 仅修复安全漏洞。两版独立编号，不能直接比较数字大小来判断新旧
 
-需要回滚时，先退出 Onomedit，再用上一份 Python 构建的发布程序替换可执行文件；不要删除配置和日志目录。两代程序可以读取相同格式，但回滚前仍建议保留该目录副本，以免后续重命名会话覆盖 `last.log`
+两版共用[配置目录](configuration.md#配置文件位置)和日志目录。Rust 版沿用 v1 `config.json`。当前两版都用 `log/undo.json` 记录逐级撤销状态，新会话会更新 `last.log`。切换程序后也会读写这些文件
+
+1. 切换前先退出两个版本，备份整个配置目录（Windows 上为 `%APPDATA%\Onomedit`），并保留原程序
+2. 在新版所在目录用 PowerShell 运行 `.\onomedit.exe version`，确认版本号带 `R`。若直接输入 `onomedit version` 得到不同结果，可用 `Get-Command onomedit -All` 查看命令来源
+3. 需要回滚时，退出当前程序，再用完整路径启动保留的旧版。不要删除配置或日志。回滚程序不会撤销文件移动，旧备份中的历史可能与当前文件位置不一致。执行 `restore` 前先用 `history` 核对记录和实际路径

@@ -2,9 +2,11 @@
 
 <img src="apps/onomedit/assets/onomedit.png" width="96" height="96" alt="Onomedit 应用图标">
 
-# Onomeditpp
+# Onomedit
 
 **用你熟悉的文本编辑器批量重命名文件和文件夹**
+
+[下载 Windows 完整版](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit.exe) &emsp; [全部发行版](https://github.com/RepentStar/Onomeditpp/releases)
 
 [功能一览](#功能一览) &emsp; [安装](#安装) &emsp; [快速上手](#快速上手) &emsp; [示例](#示例) &emsp; [详细文档](#详细文档)
 
@@ -33,7 +35,7 @@ Onomedit 把待改名称写进临时文件，每行一个。你可以用记事�
 | 名称清理       | 非法字符、保留名、尾随点空格自动收拾干净                              | 默认开启                          |
 | GUI            | 拖拽添加、预览确认、逐项勾选、恢复上次                                | `onomedit gui`                    |
 | 编辑器适配     | 自动探测编辑器，支持 `code -w`、多标签轮询、超时控制                  | `config set-editor code -w`       |
-| 配置 & 语言    | 查看 / 修改 / 重置配置，中英文切换，和 Python 版设置互通              | `onomedit config`                 |
+| 配置 & 语言    | 查看 / 修改 / 重置配置，中英文切换，与 Python 版共用配置目录          | `onomedit config`                 |
 | Shell 补全     | bash / zsh / fish / pwsh / psc 补全脚本                               | `onomedit completion pwsh`        |
 | 调试日志       | `--debug` 记录收集、编辑器等待、移动与恢复细节                        | `onomedit rename *.jpg --debug`   |
 | 三种发行版     | 完整版、纯 CLI、纯 GUI，按需下载                                      | 见[安装](#安装)                   |
@@ -42,7 +44,7 @@ Onomedit 把待改名称写进临时文件，每行一个。你可以用记事�
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/RepentStar/Onomeditpp/releases) 下载 Windows 预编译程序，无需安装 Python 或额外的 GUI 依赖
+推荐下载 [Windows 完整版 `onomedit.exe`](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit.exe)，在终端使用 `onomedit` 命令。完整版也支持图形界面，无需安装 Python 或额外的 GUI 依赖。其他版本见 [GitHub Releases](https://github.com/RepentStar/Onomeditpp/releases)
 
 | 文件               | 使用方式                                          |
 | ------------------ | ------------------------------------------------- |
@@ -50,10 +52,10 @@ Onomedit 把待改名称写进临时文件，每行一个。你可以用记事�
 | `onomedit-cli.exe` | 纯命令行版本，在终端中以 `onomedit-cli` 运行      |
 | `onomedit-gui.exe` | 纯 GUI 版，双击打开且不弹终端窗口，支持文件拖拽   |
 
-把程序放进 `PATH` 中的目录即可在任意终端调用。下文命令以 `onomedit` 为例
+在下载目录打开 PowerShell，运行 `.\onomedit.exe version` 查看版本。把程序放入 `PATH` 中的目录后，即可在任意终端使用下文的 `onomedit` 命令。未配置 `PATH` 时，在程序所在目录将命令中的 `onomedit` 换成 `.\onomedit.exe`
 
 > [!NOTE]
-> Onomeditpp 是 Onomedit 的 Rust 实现，编码全程由 Codex 完成。两种实现沿用 `onomedit` 程序名，设置互通，基本用法一致。也可以使用 [Python 实现](https://github.com/RepentStar/Onomedit)
+> 本仓库（Onomeditpp）是 Onomedit 的主仓库，使用 Rust 开发，编码全程由 Codex 完成。版本号保留 `R` 前缀。[Python 版](https://github.com/RepentStar/Onomedit) 已进入维护阶段，仅修复安全漏洞。两版都提供 `onomedit` 命令，切换前请参阅[升级与回滚说明](docs/safety.md#从旧版升级与回滚)
 
 ## 快速上手
 
