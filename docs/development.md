@@ -4,7 +4,7 @@
 
 ## 从源码运行
 
-项目是 Cargo workspace，最低 Rust 版本为 1.88。发布构建和验收以 Windows 为主，仓库也保留 macOS 和 Linux 的实现
+项目使用 Cargo workspace，声明的最低 Rust 版本为 1.88。以下命令以 Windows 上的 PowerShell 7 为例，仓库也保留 macOS 和 Linux 的实现
 
 ```powershell
 git clone https://github.com/RepentStar/Onomeditpp.git
@@ -47,13 +47,14 @@ cargo test --locked --workspace
 cargo test --locked --workspace --no-default-features
 ```
 
-## Windows 发布构建
+## Windows 本地构建
+
+完整版和纯 GUI 版可以一起构建。纯 CLI 版单独关闭默认 feature，跳过 GUI 依赖
 
 ```powershell
-cargo build --locked --release --bin onomedit
-cargo build --locked --release --no-default-features --bin onomedit-cli
-cargo build --locked --release --bin onomedit-gui
-pwsh scripts/e2e_release.ps1
+cargo build --locked --release -p onomedit --bin onomedit --bin onomedit-gui
+cargo build --locked --release -p onomedit --no-default-features --bin onomedit-cli
+pwsh -NoProfile -File scripts/e2e_release.ps1
 ```
 
-产物位于 `target\release\`。发布物 E2E 使用隔离配置目录，可直接运行，无需 Python
+三个程序位于 `target\release\`。测试脚本使用临时目录、独立配置和模拟编辑器，检查改名、预览、冲突处理和恢复。纯 GUI 版只检查 Windows 子系统和程序资源，界面交互需要手动验证
