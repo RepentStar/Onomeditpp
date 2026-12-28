@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+export XDG_CONFIG_HOME="$tmp" HOME="$tmp"
+cli=target/debug/onomedit-cli
+"$cli" completion bash > "$tmp/onomedit.bash"
+"$cli" completion zsh > "$tmp/_onomedit"
+"$cli" completion fish > "$tmp/onomedit.fish"
+
+source "$tmp/onomedit.bash"
+for name in onomedit onomedit-cli; do
+    complete -p "$name" | grep -q -- '-F _onomedit '
+    COMP_WORDS=("$name" re)
+    COMP_CWORD=1
+    _onomedit
+    [[ " ${COMPREPLY[*]} " == *" rename "* ]]
+done
+
+zsh -f <<'ZSH'
+fpath=("$HOME" $fpath)
+autoload -Uz compinit && compinit -D || exit 1
+# Capture the actual candidates without requiring an interactive ZLE session.
+_describe() { print -l -- "${(@P)argv[-1]}" }
+for name in onomedit onomedit-cli; do
+    [[ ${_comps[$name]} == _onomedit ]] || exit 1
+    words=("$name" re)
+    CURRENT=2
+    _onomedit | grep -q '^rename:' || exit 1
+done
+ZSH
+
+fish --no-config <<'FISH'
+source "$HOME/onomedit.fish"; or exit 1
+for name in onomedit onomedit-cli
+    complete -C "$name re" | string match -qr '^rename(\t|$)'; or exit 1
+end
+FISH

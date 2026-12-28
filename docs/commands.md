@@ -170,21 +170,24 @@ onomedit version
 
 ## `completion SHELL`
 
-`SHELL` 必须是 `bash`、`zsh`、`pwsh`、`fish` 或 `psc`。脚本输出到 stdout，请重定向到文件
+`SHELL` 可选 `bash`、`zsh`、`pwsh`、`fish` 或 `psc`。脚本输出到 stdout，同时支持 `onomedit` 和 `onomedit-cli`。使用纯 CLI 版时，将下方生成脚本的命令换成 `onomedit-cli completion SHELL`
 
 ```bash
-# bash
+# Bash 可将 source 行加入 ~/.bashrc
 mkdir -p ~/.local/share/bash-completion/completions
 onomedit completion bash > ~/.local/share/bash-completion/completions/onomedit
 source ~/.local/share/bash-completion/completions/onomedit
 
-# zsh：确保 ~/.zfunc 已加入 fpath，并执行过 compinit
+# Zsh 保留 _onomedit 文件名，在 ~/.zshrc 中把 fpath 设置放到 compinit 之前
 mkdir -p ~/.zfunc
 onomedit completion zsh > ~/.zfunc/_onomedit
+fpath=(~/.zfunc $fpath)
+autoload -Uz compinit && compinit -D
 
-# fish
-mkdir -p ~/.config/fish/completions
-onomedit completion fish > ~/.config/fish/completions/onomedit.fish
+# Fish 使用 conf.d，让两个命令在新会话中都能补全
+mkdir -p ~/.config/fish/conf.d
+onomedit completion fish > ~/.config/fish/conf.d/onomedit.fish
+source ~/.config/fish/conf.d/onomedit.fish
 ```
 
 以下两种 PowerShell 补全方式选择其一加载：
@@ -199,4 +202,4 @@ onomedit completion pwsh > "$HOME\Documents\PowerShell\onomedit.ps1"
 . "$HOME\Documents\PowerShell\onomedit.ps1"
 ```
 
-补全同时支持 `onomedit` 和 `onomedit.exe`
+PowerShell 和 Bash 也支持 `onomedit.exe` 和 `onomedit-cli.exe`

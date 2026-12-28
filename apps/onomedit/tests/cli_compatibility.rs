@@ -565,7 +565,18 @@ fn localized_completion_covers_all_shell_comments_descriptions_and_labels() {
             let script = String::from_utf8(output.stdout).unwrap();
             assert!(output.status.success() && output.stderr.is_empty());
             assert!(!script.contains('\r') && !script.contains("@@"), "{shell}");
-            assert!(script.contains("onomedit"));
+            let registration = match shell {
+                "bash" => {
+                    "complete -o default -F _onomedit onomedit onomedit.exe onomedit-cli onomedit-cli.exe"
+                }
+                "zsh" => "#compdef onomedit onomedit-cli\n",
+                "fish" => "complete -c onomedit-cli -w onomedit\n",
+                "pwsh" | "psc" => {
+                    "-CommandName onomedit, onomedit.exe, onomedit-cli, onomedit-cli.exe"
+                }
+                _ => unreachable!(),
+            };
+            assert!(script.contains(registration), "{shell}: {script}");
             if language == "en-US" {
                 assert!(
                     !script
@@ -707,6 +718,7 @@ fn english_help_retains_examples_sort_choices_exclusion_and_restore_details() {
                 "completion fish >",
                 "completion psc",
                 "Supported shells: bash, zsh, pwsh, fish, and psc.",
+                "onomedit-cli",
             ],
         ),
         ("restore", vec!["--all", "--partial", "--yes", "Examples:"]),
@@ -2403,6 +2415,7 @@ fn powershell_and_psc_completions_enforce_slot_and_flag_guards() {
             r#"param([string]$CompletionPath)
 . $CompletionPath
 $cases = @(
+    @{ name='cli_rename';       line='onomedit-cli re' },
     @{ name='config_key';       line='onomedit config set excl' },
     @{ name='config_lang';      line='onomedit config set language ' },
     @{ name='config_other_val'; line='onomedit config set editor ' },
@@ -2436,6 +2449,10 @@ foreach ($case in $cases) {
             .filter_map(|line| line.trim().split_once('='))
             .collect();
 
+        assert!(
+            map["cli_rename"].split(',').any(|cmd| cmd == "rename"),
+            "{shell}: {stdout}"
+        );
         assert!(
             map["config_key"].contains("exclude.hidden"),
             "{shell}: {stdout}"

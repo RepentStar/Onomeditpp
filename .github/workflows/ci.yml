@@ -45,3 +45,10 @@ jobs:
       - run: cargo test --locked -p onomedit-platform
       - run: cargo test --locked -p onomedit --no-default-features --test cli_compatibility absolute_cli
       - run: cargo test --locked -p onomedit --no-default-features --test cli_compatibility partial_restore_only
+      - name: Check both command names in Bash, Zsh and Fish
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh fish
+          cargo build --locked -p onomedit --no-default-features --bin onomedit-cli
+          bash scripts/test_completions.sh

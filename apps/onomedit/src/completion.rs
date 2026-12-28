@@ -121,15 +121,15 @@ _onomedit()
 complete -o default -F _onomedit onomedit onomedit.exe onomedit-cli onomedit-cli.exe
 "#;
 
-const ZSH: &str = r#"#compdef onomedit
+const ZSH: &str = r#"#compdef onomedit onomedit-cli
 # zsh completion for onomedit
 # 生成: onomedit completion zsh
 # 安装: 放到 fpath, 如 ~/.zfunc/_onomedit, 并确保 ~/.zfunc 在 fpath 中
 #       然后 compinit.
 
 _onomedit() {
-    local -a commands
-    commands=(
+    local -a subcommands
+    subcommands=(
         'completion:生成 shell 补全脚本'
         'config:查看/设置配置'
         'gui:启动图形界面'
@@ -149,7 +149,7 @@ _onomedit() {
         if [[ "$words[CURRENT]" == -* ]]; then
             _arguments -s '--debug[启用调试日志]'
         else
-            _describe -t commands 'onomedit 子命令' commands
+            _describe -t commands 'onomedit 子命令' subcommands
         fi
         return
     fi
@@ -336,8 +336,9 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
 
 const FISH: &str = r#"# fish completion for onomedit
 # 生成: onomedit completion fish
-# 安装到 ~/.config/fish/completions/onomedit.fish
+# 安装到 ~/.config/fish/conf.d/onomedit.fish
 
+complete -c onomedit-cli -w onomedit
 complete -c onomedit -n 'not __fish_seen_subcommand_from set-editor' -l debug -d '启用调试日志'
 
 complete -c onomedit -f -n '__fish_use_subcommand' -a 'completion'
@@ -615,8 +616,8 @@ const EN_REPLACEMENTS: &[(&str, &str)] = &[
         "# Generate with: onomedit completion fish",
     ),
     (
-        "# 安装到 ~/.config/fish/completions/onomedit.fish",
-        "# Install in ~/.config/fish/completions/onomedit.fish",
+        "# 安装到 ~/.config/fish/conf.d/onomedit.fish",
+        "# Install in ~/.config/fish/conf.d/onomedit.fish",
     ),
     (
         "# 生成: onomedit completion psc",

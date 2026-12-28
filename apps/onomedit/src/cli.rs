@@ -843,6 +843,7 @@ options:
 
 输出指定 shell 的补全脚本到 stdout；把 stdout 重定向到文件后配置到 shell。
 支持: bash, zsh, pwsh, fish, psc。
+脚本同时支持 onomedit 和 onomedit-cli。纯 CLI 用户可用 onomedit-cli 生成脚本。
 
 positional arguments:
   {bash,zsh,pwsh,fish,psc}
@@ -852,7 +853,7 @@ positional arguments:
   onomedit completion bash > ~/.local/share/bash-completion/completions/onomedit
   onomedit completion zsh  > ~/.zfunc/_onomedit
   onomedit completion pwsh > "$HOME\Documents\PowerShell\onomedit.ps1"
-  onomedit completion fish > ~/.config/fish/completions/onomedit.fish
+  onomedit completion fish > ~/.config/fish/conf.d/onomedit.fish
   onomedit completion psc  > "$HOME\Documents\PowerShell\onomedit.psc.ps1""#
         }
         Some("config") => {
@@ -1238,12 +1239,13 @@ Examples:
 
 Write a completion script to stdout and redirect it to your shell's completion directory.
 Supported shells: bash, zsh, pwsh, fish, and psc.
+Scripts support both onomedit and onomedit-cli. Use onomedit-cli to generate them with the CLI-only build.
 
 Examples:
   onomedit completion bash > ~/.local/share/bash-completion/completions/onomedit
   onomedit completion zsh > ~/.zfunc/_onomedit
   onomedit completion pwsh > "$HOME\Documents\PowerShell\onomedit.ps1"
-  onomedit completion fish > ~/.config/fish/completions/onomedit.fish
+  onomedit completion fish > ~/.config/fish/conf.d/onomedit.fish
   onomedit completion psc > "$HOME\Documents\PowerShell\onomedit.psc.ps1""#
         }
         Some("config") => {
