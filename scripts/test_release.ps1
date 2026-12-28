@@ -95,7 +95,24 @@ try {
     if (-not [IO.File]::ReadAllText($changelog).Contains("## R$target`n`n- second`n`n## R$next")) {
         throw 'Changelog history was not preserved'
     }
-    Write-Host 'Release preparation tests passed'
+    $notes = (& "$PSScriptRoot/release-notes.ps1" -Version $target -Repository 'owner/repo' -Changelog $changelog) -join "`n"
+    if (-not $notes.Contains('- second') -or $notes.Contains('- test') -or $notes.Contains('/latest/')) {
+        throw "Wrong changelog section: $notes"
+    }
+    Assert-Failure { & "$PSScriptRoot/release-notes.ps1" -Version $current -Repository 'owner/repo' -Changelog $changelog } 'changelog entry'
+    $assets = "$PSScriptRoot/release-assets.ps1"
+    foreach ($name in 'onomedit.exe','onomedit-cli.exe','onomedit-gui.exe','SHA256SUMS.txt') {
+        if (-not $notes.Contains("/releases/download/vR$target/$name")) { throw "Missing link to $name" }
+        if ($name -ne 'SHA256SUMS.txt') { [IO.File]::WriteAllText((Join-Path $root $name), $name) }
+    }
+    & $assets -Directory $root -WriteChecksums
+    & $assets -Directory $root
+    $sample = Join-Path $root 'onomedit.exe'
+    [IO.File]::AppendAllText($sample, 'changed')
+    Assert-Failure { & $assets -Directory $root } 'does not match'
+    Remove-Item -LiteralPath $sample
+    Assert-Failure { & $assets -Directory $root -WriteChecksums } 'Missing or empty'
+    Write-Host 'Release preparation, notes and checksum tests passed'
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force
