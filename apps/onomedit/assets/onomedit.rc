@@ -1,1 +1,27 @@
-1 ICON "assets/onomedit.ico"
+#pragma code_page(65001)
+1 ICON "@ROOT@/assets/onomedit.ico"
+
+1 VERSIONINFO
+FILEVERSION @NUMBERS@,0
+PRODUCTVERSION @NUMBERS@,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "ProductName", "Onomedit"
+            VALUE "ProductVersion", "R@VERSION@"
+            VALUE "FileVersion", "@VERSION@.0"
+            VALUE "FileDescription", "@DESCRIPTION@"
+            VALUE "InternalName", "@BIN@"
+            VALUE "OriginalFilename", "@BIN@.exe"
+            VALUE "LegalCopyright", "Copyright (c) RepentStar"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

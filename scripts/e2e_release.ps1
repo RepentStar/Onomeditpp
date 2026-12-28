@@ -3,10 +3,28 @@
 param(
     [string]$FullExecutable = (Join-Path $PSScriptRoot "..\target\release\onomedit.exe"),
     [string]$CliExecutable = (Join-Path $PSScriptRoot "..\target\release\onomedit-cli.exe"),
-    [string]$GuiExecutable = (Join-Path $PSScriptRoot "..\target\release\onomedit-gui.exe")
+    [string]$GuiExecutable = (Join-Path $PSScriptRoot "..\target\release\onomedit-gui.exe"),
+    [string]$ExpectedVersion
 )
 
 $ErrorActionPreference = "Stop"
+. "$PSScriptRoot/release-version.ps1"
+if (-not $ExpectedVersion) { $ExpectedVersion = Get-WorkspaceVersion }
+Assert-ReleaseVersion $ExpectedVersion
+
+function Test-ExecutableResources([string]$Path, [string]$Name, [string]$Description) {
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    $numeric = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+    if ($info.ProductName -cne 'Onomedit' -or $info.ProductVersion -cne "R$ExpectedVersion" -or
+        $info.FileVersion -cne "$ExpectedVersion.0" -or $numeric -cne "$ExpectedVersion.0" -or
+        $info.OriginalFilename -cne "$Name.exe" -or $info.InternalName -cne $Name -or
+        $info.FileDescription -cne "Onomedit ($Description)" -or -not $info.LegalCopyright) {
+        throw "Windows 资源与 $Name R$ExpectedVersion 不符: $info"
+    }
+    $icon = [Drawing.Icon]::ExtractAssociatedIcon($Path)
+    if (-not $icon) { throw "图标缺失: $Path" }
+    $icon.Dispose()
+}
 
 function Resolve-Executable([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -30,7 +48,7 @@ function Invoke-GuiSmoke([string]$Executable) {
     if ($subsystem -ne 2) {
         throw "GUI-only 发布物必须使用 Windows GUI subsystem: $Executable"
     }
-    $process = Start-Process -FilePath $Executable -PassThru
+    $process = Start-Process -FilePath $Executable -WindowStyle Hidden -PassThru
     try {
         if (-not $process.WaitForExit(15000)) {
             $process.Kill()
@@ -55,10 +73,14 @@ $env:APPDATA = Join-Path $tempRoot "appdata"
 
 try {
     Write-Host "== 发布物 smoke =="
-    Invoke-Checked $full @("version") | Out-Host
-    Invoke-Checked $full @("help", "rename") | Out-Null
-    Invoke-Checked $cli @("version") | Out-Host
-    Invoke-Checked $cli @("help", "rename") | Out-Null
+    Test-ExecutableResources $full onomedit 'CLI and GUI'
+    Test-ExecutableResources $cli onomedit-cli 'CLI only'
+    Test-ExecutableResources $gui onomedit-gui 'GUI only'
+    foreach ($exe in $full, $cli) {
+        $actual = (Invoke-Checked $exe @("version")) -join "`n"
+        if ($actual -cne "onomedit R$ExpectedVersion") { throw "版本不符: $exe ($actual)" }
+        Invoke-Checked $exe @("help", "rename") | Out-Null
+    }
     $env:ONOMEDIT_GUI_SMOKE = "1"
     try {
         Invoke-GuiSmoke $gui
