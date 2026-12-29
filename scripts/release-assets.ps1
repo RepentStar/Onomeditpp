@@ -41,7 +41,16 @@ if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
 }
 $actual = @(Get-Content -LiteralPath $manifest)
 $expected = @(Get-Checksums)
-if ($actual.Count -ne $names.Count -or ($actual -join "`n") -cne ($expected -join "`n")) {
-    throw "$ManifestName does not match the expected release assets ($Platform)"
+$allNames = $windowsNames + $linuxNames
+$manifestNames = if ($actual.Count -eq $allNames.Count) { $allNames } else { $names }
+$mismatch = "$ManifestName does not match the expected release assets ($Platform)"
+if ($actual.Count -ne $manifestNames.Count) { throw $mismatch }
+for ($i = 0; $i -lt $actual.Count; $i++) {
+    # Require the canonical order and format even for assets outside the selected platform.
+    $name = $manifestNames[$i]
+    if ($actual[$i] -cnotmatch '^[0-9a-f]{64}  ([a-z0-9_.-]+)$' -or $Matches[1] -cne $name) {
+        throw $mismatch
+    }
+    if ($name -cin $names -and $actual[$i] -cnotin $expected) { throw $mismatch }
 }
 Write-Host "Verified all $($names.Count) SHA-256 checksums ($Platform)"

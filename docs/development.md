@@ -61,6 +61,18 @@ pwsh -NoProfile -File scripts/e2e_release.ps1
 
 准备 Windows 完整版的社区分发时，按 [WinGet 清单与验收](winget.md) 核对公开发行文件、生成清单并在隔离环境验证升级和卸载
 
+## 验证发布下载
+
+将同一版本的原始 `SHA256SUMS.txt` 和所选平台的全部文件下载到独立目录。按下载内容选择一条命令，勿加 `-WriteChecksums`，以免覆盖原始清单
+
+```powershell
+./scripts/release-assets.ps1 -Directory <目录> -Platform Windows  # 三个 EXE
+./scripts/release-assets.ps1 -Directory <目录> -Platform Linux    # 两个 Linux 归档
+./scripts/release-assets.ps1 -Directory <目录> -Platform All      # 默认，全部五项
+```
+
+单平台验证接受统一五项清单或对应平台的独立清单。脚本检查整份清单的格式、文件名和顺序，只对所选平台的文件计算哈希。所选文件缺失、为空或哈希不符都会导致验证失败
+
 ## Linux 静态 CLI 本地构建与验收
 
 在 Linux 上可使用 musl 目标构建无 glibc 依赖的纯 CLI 静态归档（Debian/Ubuntu 需先安装 `musl-tools`，补全验收需要 `zsh` 和 `fish`）：

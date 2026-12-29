@@ -110,7 +110,7 @@ GUI 冒烟检查仅覆盖 Windows 子系统和图标资源，不能替代交互�
 1. **准备版本**　在 [CHANGELOG.md](CHANGELOG.md) 的“待发布”下写入至少一条以 `- ` 开头的变更并提交。确认工作区和暂存区干净、标签已同步。在仓库根目录用 PowerShell 7.2+ 运行 `./scripts/test_release.ps1`，再用 `./scripts/release.ps1 -Version X.Y.Z -WhatIf` 预览目标数字版本，也可将 `-Version X.Y.Z` 换成 `-Bump` 加 `patch`、`minor` 或 `major`。
 2. **验证并提交**　核对预览后去掉 `-WhatIf` 执行。确认五项 Windows 检查通过，复核 Cargo.toml、Cargo.lock、命令参考、CLI 样本和更新日志，单独提交版本变更。按[开发文档](docs/development.md#windows-本地构建)构建三个 release 程序并运行 `./scripts/e2e_release.ps1`。
 3. **生成草稿**　推送已验收的发布提交，在该提交上创建并推送对应的 `vRX.Y.Z` 标签。跟踪 [Windows 工作流](.github/workflows/build-windows.yml)的跨平台 CI、构建、验收和草稿创建。手动触发仅生成测试产物。
-4. **复验并公开**　核对草稿版本、说明、升级提示和下载链接。将三个 EXE 和原始 `SHA256SUMS.txt` 下载到独立目录，用 `./scripts/release-assets.ps1 -Directory <目录>` 校验，勿加 `-WriteChecksums`。在隔离环境验收完整版和纯 GUI 的预览、确认与恢复。手动公开后，从 [README](README.md#安装) 的三个链接重新下载并比对已发布的校验清单。
+4. **复验并公开**　核对草稿版本、说明、升级提示和下载链接。将三个 EXE 和原始 `SHA256SUMS.txt` 下载到独立目录，用 `./scripts/release-assets.ps1 -Directory <目录> -Platform Windows` 校验，勿加 `-WriteChecksums`。在隔离环境验收完整版和纯 GUI 的预览、确认与恢复。手动公开后，从 [README](README.md#安装) 的三个链接重新下载并比对已发布的校验清单。
 5. **分发 WinGet**　正式版公开后按 [WinGet 指南](docs/winget.md)运行 `$manifest = & ./scripts/winget.ps1 -Version X.Y.Z` 和 `winget validate --manifest $manifest`。隔离验证安装、升级、卸载和 Python 版共存，复查重名包及待审 PR，仅向 `microsoft/winget-pkgs` 提交该正式版四份 YAML。合并并同步后复验公共源，首次上架通过后更新中英文 README 和排障文档。
 
 ## 操作权限

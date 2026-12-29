@@ -148,6 +148,51 @@ try {
         }
     }
 
+    # A platform download contains only its own assets and the unchanged published manifest.
+    foreach ($platform in 'Windows', 'Linux') {
+        $download = Join-Path $root $platform
+        New-Item -ItemType Directory -Path $download | Out-Null
+        $selected = if ($platform -eq 'Windows') { $windowsAssets } else { $linuxAssets }
+        foreach ($asset in $selected) {
+            Copy-Item -LiteralPath (Join-Path $root $asset) -Destination $download
+        }
+        Assert-Failure { & $assets -Directory $download -Platform $platform } 'Missing checksum manifest'
+        $published = Join-Path $download 'SHA256SUMS.txt'
+        Copy-Item -LiteralPath $manifestPath -Destination $published
+        & $assets -Directory $download -Platform $platform
+        Assert-Failure { & $assets -Directory $download } 'Missing or empty'
+        Assert-Failure { & $assets -Directory $download -Platform All } 'Missing or empty'
+        if ((Get-FileHash -LiteralPath $published).Hash -cne (Get-FileHash -LiteralPath $manifestPath).Hash) {
+            throw 'Verification changed the published manifest'
+        }
+
+        $index = [array]::IndexOf($allAssets, $selected[0])
+        $other = if ($platform -eq 'Windows') { 3 } else { 0 }
+        foreach ($slot in $index, $other) {
+            $line = $manifestLines[$slot]
+            foreach ($invalid in '', $line.Substring(1), $line.Replace('  ', ' '),
+                ('z' + $line.Substring(1)), ($line.Substring(0, 66) + 'extra.bin'),
+                $line.ToUpperInvariant(), $manifestLines[$slot + 1]) {
+                $bad = $manifestLines.Clone()
+                $bad[$slot] = $invalid
+                [IO.File]::WriteAllLines($published, $bad)
+                Assert-Failure { & $assets -Directory $download -Platform $platform } 'does not match'
+            }
+        }
+        [IO.File]::WriteAllLines($published, [string[]]($manifestLines | Where-Object { $_ -cne $manifestLines[$index] }))
+        Assert-Failure { & $assets -Directory $download -Platform $platform } 'does not match'
+        [IO.File]::WriteAllText($published, '')
+        Assert-Failure { & $assets -Directory $download -Platform $platform } 'does not match'
+        [IO.File]::WriteAllBytes($published, $manifestBytes)
+        $sample = Join-Path $download $selected[0]
+        [IO.File]::AppendAllText($sample, 'changed')
+        Assert-Failure { & $assets -Directory $download -Platform $platform } 'does not match'
+        [IO.File]::WriteAllText($sample, '')
+        Assert-Failure { & $assets -Directory $download -Platform $platform } 'Missing or empty'
+        Remove-Item -LiteralPath $sample
+        Assert-Failure { & $assets -Directory $download -Platform $platform } 'Missing or empty'
+    }
+
     # Reject mismatched count (extra line)
     [IO.File]::AppendAllText($manifestPath, "0000000000000000000000000000000000000000000000000000000000000000  extra.bin`n")
     Assert-Failure { & $assets -Directory $root -Platform All } 'does not match'
