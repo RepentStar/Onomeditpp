@@ -3008,3 +3008,800 @@ foreach ($case in $cases) {
         );
     }
 }
+
+#[test]
+fn preset_list_and_show_support_both_languages_and_do_not_create_config() {
+    // Running `onomedit preset` without config.json must not create config.json.
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_out = run(&["preset"], fresh.path(), None);
+    assert!(
+        fresh_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fresh_out.stderr)
+    );
+    assert!(fresh_out.stderr.is_empty());
+    assert!(
+        !test_config_dir(fresh.path()).join("config.json").exists(),
+        "preset list must not create config.json"
+    );
+
+    for (language, expected_source, expected_empty_fav, expected_name) in [
+        ("zh-CN", "内置", "暂无收藏预设", "空格转连字符并小写"),
+        (
+            "en-US",
+            "builtin",
+            "No favorite presets",
+            "Spaces to hyphens & lowercase",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        localized_config(root.path(), language, serde_json::json!({}));
+
+        for args in [vec!["preset"], vec!["preset", "list"]] {
+            let out = run(&args, root.path(), None);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{language} {args:?}: {stdout}");
+            assert!(out.stderr.is_empty());
+            assert!(
+                stdout.contains("builtin.space_to_hyphen_lower")
+                    && stdout.contains(expected_name)
+                    && stdout.contains(expected_source),
+                "{language}: {stdout}"
+            );
+            if language == "en-US" {
+                assert!(
+                    !stdout
+                        .chars()
+                        .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)),
+                    "CJK leaked into en-US preset list: {stdout}"
+                );
+            }
+        }
+
+        for args in [
+            vec!["preset", "--favorites"],
+            vec!["preset", "list", "--favorites"],
+        ] {
+            let out = run(&args, root.path(), None);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{language} {args:?}");
+            assert!(stdout.contains(expected_empty_fav), "{language}: {stdout}");
+        }
+
+        // `preset show` resolves by short slug, full ID, zh name, and en name.
+        for query in [
+            "space_to_hyphen_lower",
+            "builtin.space_to_hyphen_lower",
+            "空格转连字符并小写",
+            "Spaces to hyphens & lowercase",
+        ] {
+            let out = run(&["preset", "show", query], root.path(), None);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{language} {query}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(parsed["id"], "builtin.space_to_hyphen_lower");
+            assert_eq!(parsed["name"], expected_name);
+            assert_eq!(parsed["rules"].as_array().unwrap().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn preset_save_apply_favorite_delete_and_rollback_workflow() {
+    let root = tempfile::tempdir().unwrap();
+    let config_dir = localized_config(
+        root.path(),
+        "zh-CN",
+        serde_json::json!({
+            "version": 1,
+            "unknown_extension_field": "keep-me",
+            "auto_rules": [
+                {"scope": "stem", "kind": "replace", "find": "foo", "replace": "bar", "enabled": true},
+                {"scope": "stem", "kind": "replace", "find": "disabled", "replace": "nope", "enabled": false}
+            ]
+        }),
+    );
+    let config_path = config_dir.join("config.json");
+    let presets_path = config_dir.join("rule_presets.json");
+    let prev_path = presets_path.with_extension("json.prev");
+
+    // 1. Rollback fails when no backup exists yet.
+    let no_backup = run(&["preset", "rollback", "--yes"], root.path(), None);
+    assert_eq!(no_backup.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&no_backup.stderr).contains("没有可回退"));
+
+    // 2. Save with --enabled-only keeps only the enabled rule; first save does not write .prev.
+    let saved = run(
+        &[
+            "preset",
+            "save",
+            "My Pack",
+            "--description",
+            "Only enabled",
+            "--enabled-only",
+            "--favorite",
+        ],
+        root.path(),
+        None,
+    );
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    assert!(String::from_utf8_lossy(&saved.stdout).contains("已保存预设「My Pack」"));
+    assert!(!prev_path.exists());
+
+    let shown = run(&["preset", "show", "My Pack"], root.path(), None);
+    let parsed_saved: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(parsed_saved["name"], "My Pack");
+    assert_eq!(parsed_saved["description"], "Only enabled");
+    assert_eq!(parsed_saved["favorite"], true);
+    assert_eq!(parsed_saved["rules"].as_array().unwrap().len(), 1);
+
+    // 3. Duplicate save without --overwrite creates a copy ("My Pack (2)").
+    let saved_copy = run(&["preset", "save", "My Pack"], root.path(), None);
+    assert!(
+        saved_copy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved_copy.stderr)
+    );
+    let copy_stdout = String::from_utf8_lossy(&saved_copy.stdout);
+    assert!(
+        copy_stdout.contains("已另存副本「My Pack (2)」"),
+        "{copy_stdout}"
+    );
+    let shown_copy = run(&["preset", "show", "My Pack (2)"], root.path(), None);
+    let parsed_copy: serde_json::Value = serde_json::from_slice(&shown_copy.stdout).unwrap();
+    assert_eq!(parsed_copy["rules"].as_array().unwrap().len(), 2);
+
+    // 4. Duplicate save with --overwrite overwrites and creates .prev backup.
+    let overwritten = run(
+        &[
+            "preset",
+            "save",
+            "My Pack",
+            "--description",
+            "Updated desc",
+            "--overwrite",
+        ],
+        root.path(),
+        None,
+    );
+    assert!(
+        overwritten.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overwritten.stderr)
+    );
+    assert!(String::from_utf8_lossy(&overwritten.stdout).contains("已覆盖预设「My Pack」"));
+    assert!(prev_path.exists());
+
+    // 5. Apply preset: default append, then --replace; verify version: 1 and unknown fields preserved!
+    let appended = run(&["preset", "apply", "lowercase_ext"], root.path(), None);
+    assert!(
+        appended.status.success(),
+        "{}",
+        String::from_utf8_lossy(&appended.stderr)
+    );
+    assert!(String::from_utf8_lossy(&appended.stdout).contains("追加"));
+    let cfg_after_append: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(cfg_after_append["version"], 1);
+    assert_eq!(cfg_after_append["unknown_extension_field"], "keep-me");
+    assert_eq!(cfg_after_append["auto_rules"].as_array().unwrap().len(), 3);
+
+    let replaced = run(
+        &["preset", "apply", "space_to_hyphen_lower", "--replace"],
+        root.path(),
+        None,
+    );
+    assert!(
+        replaced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replaced.stderr)
+    );
+    assert!(String::from_utf8_lossy(&replaced.stdout).contains("替换"));
+    let cfg_after_replace: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(cfg_after_replace["version"], 1);
+    assert_eq!(cfg_after_replace["unknown_extension_field"], "keep-me");
+    assert_eq!(cfg_after_replace["auto_rules"].as_array().unwrap().len(), 2);
+
+    // 6. Favorite and --off on both built-in and user presets (idempotent).
+    let fav_builtin = run(&["preset", "favorite", "lowercase_ext"], root.path(), None);
+    assert!(fav_builtin.status.success());
+    let fav_builtin_again = run(&["preset", "favorite", "lowercase_ext"], root.path(), None);
+    assert!(fav_builtin_again.status.success());
+    let fav_user = run(&["preset", "favorite", "My Pack"], root.path(), None);
+    assert!(fav_user.status.success());
+
+    let fav_list = run(&["preset", "list", "--favorites"], root.path(), None);
+    let fav_stdout = String::from_utf8_lossy(&fav_list.stdout);
+    assert!(
+        fav_stdout.contains("[★] builtin.lowercase_ext") && fav_stdout.contains("My Pack"),
+        "{fav_stdout}"
+    );
+
+    let unfav_builtin = run(
+        &["preset", "favorite", "lowercase_ext", "--off"],
+        root.path(),
+        None,
+    );
+    assert!(unfav_builtin.status.success());
+    let fav_list_after = run(&["preset", "list", "--favorites"], root.path(), None);
+    let fav_after_stdout = String::from_utf8_lossy(&fav_list_after.stdout);
+    assert!(!fav_after_stdout.contains("builtin.lowercase_ext"));
+    assert!(fav_after_stdout.contains("My Pack"));
+
+    // 7. Delete: built-in rejected; user preset confirmation cancel / EOF / --yes.
+    let del_builtin = run(
+        &["preset", "delete", "lowercase_ext", "--yes"],
+        root.path(),
+        None,
+    );
+    assert_eq!(del_builtin.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&del_builtin.stderr).contains("只读"));
+
+    let del_cancel = run(&["preset", "delete", "My Pack"], root.path(), Some("n\n"));
+    assert_eq!(del_cancel.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&del_cancel.stdout).contains("已取消删除预设"));
+    assert!(
+        run(&["preset", "show", "My Pack"], root.path(), None)
+            .status
+            .success()
+    );
+
+    let del_eof = run(&["preset", "delete", "My Pack"], root.path(), None);
+    assert_eq!(del_eof.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&del_eof.stdout).contains("已取消删除预设"));
+    assert!(
+        run(&["preset", "show", "My Pack"], root.path(), None)
+            .status
+            .success()
+    );
+
+    let del_yes = run(&["preset", "delete", "My Pack", "--yes"], root.path(), None);
+    assert!(del_yes.status.success());
+    assert!(String::from_utf8_lossy(&del_yes.stdout).contains("已删除预设「My Pack」"));
+    assert_eq!(
+        run(&["preset", "show", "My Pack"], root.path(), None)
+            .status
+            .code(),
+        Some(1)
+    );
+
+    // 8. Rollback: cancel keeps deletion; --yes restores deleted preset from .prev!
+    let rb_cancel = run(&["preset", "rollback"], root.path(), Some("n\n"));
+    assert_eq!(rb_cancel.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&rb_cancel.stdout).contains("已取消回退预设"));
+    assert_eq!(
+        run(&["preset", "show", "My Pack"], root.path(), None)
+            .status
+            .code(),
+        Some(1)
+    );
+
+    let rb_yes = run(&["preset", "rollback", "--yes"], root.path(), None);
+    assert!(
+        rb_yes.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rb_yes.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rb_yes.stdout).contains("已回退到上一次预设备份"));
+    assert!(
+        run(&["preset", "show", "My Pack"], root.path(), None)
+            .status
+            .success()
+    );
+
+    // 9. Save fails cleanly when current auto_rules is empty.
+    let empty_root = tempfile::tempdir().unwrap();
+    localized_config(
+        empty_root.path(),
+        "en-US",
+        serde_json::json!({"auto_rules": []}),
+    );
+    let empty_save = run(&["preset", "save", "Empty"], empty_root.path(), None);
+    assert_eq!(empty_save.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&empty_save.stderr)
+            .contains("no auto rules in current configuration to save")
+    );
+}
+
+#[test]
+fn preset_import_and_export_cover_all_formats_copies_warnings_and_limits() {
+    let root = tempfile::tempdir().unwrap();
+    localized_config(root.path(), "en-US", serde_json::json!({}));
+    let files_dir = root.path().join("io");
+    fs::create_dir(&files_dir).unwrap();
+
+    // 1. Export all fails when no user presets exist, but --preset exports a built-in preset.
+    let empty_export = run(
+        &[
+            "preset",
+            "export",
+            files_dir.join("empty.json").to_str().unwrap(),
+        ],
+        root.path(),
+        None,
+    );
+    assert_eq!(empty_export.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&empty_export.stderr).contains("no user presets to export"));
+
+    let single_export_path = files_dir.join("exported_builtin.json");
+    let single_export = run(
+        &[
+            "preset",
+            "export",
+            single_export_path.to_str().unwrap(),
+            "--preset",
+            "lowercase_ext",
+        ],
+        root.path(),
+        None,
+    );
+    assert!(
+        single_export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&single_export.stderr)
+    );
+    assert!(single_export_path.exists());
+
+    // 2. Import Format A: bundle (`{version, presets: [...]}`), twice to verify duplicate saved as copy.
+    let imp_bundle1 = run(
+        &["preset", "import", single_export_path.to_str().unwrap()],
+        root.path(),
+        None,
+    );
+    assert!(
+        imp_bundle1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imp_bundle1.stderr)
+    );
+    assert!(String::from_utf8_lossy(&imp_bundle1.stdout).contains("Imported 1 preset(s):"));
+
+    let imp_bundle2 = run(
+        &["preset", "import", single_export_path.to_str().unwrap()],
+        root.path(),
+        None,
+    );
+    assert!(imp_bundle2.status.success());
+    assert!(
+        String::from_utf8_lossy(&imp_bundle2.stdout)
+            .contains("Lowercase extension -> Lowercase extension (2)"),
+        "{}",
+        String::from_utf8_lossy(&imp_bundle2.stdout)
+    );
+
+    // 3. Import Format B: single preset object (with invalid regex warning on stderr).
+    let single_obj_path = files_dir.join("single.json");
+    fs::write(
+        &single_obj_path,
+        serde_json::to_vec(&serde_json::json!({
+            "name": "Regex Warn",
+            "description": "Single object",
+            "rules": [
+                {"scope": "stem", "kind": "regex", "find": "[unclosed", "replace": "", "enabled": true}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let imp_single = run(
+        &["preset", "import", single_obj_path.to_str().unwrap()],
+        root.path(),
+        None,
+    );
+    assert!(
+        imp_single.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imp_single.stderr)
+    );
+    assert!(String::from_utf8_lossy(&imp_single.stdout).contains("Regex Warn"));
+    let warn_stderr = String::from_utf8_lossy(&imp_single.stderr);
+    assert!(
+        warn_stderr
+            .contains("Warning: preset 'Regex Warn' contains invalid regex pattern(s) (rule 1)"),
+        "{warn_stderr}"
+    );
+
+    // 4. Import Format C: bare `auto_rules` array (name falls back to filename stem).
+    let bare_array_path = files_dir.join("bare_rules_pack.json");
+    fs::write(
+        &bare_array_path,
+        serde_json::to_vec(&serde_json::json!([
+            {"scope": "stem", "kind": "convert", "convert": "upper", "enabled": true}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let imp_array = run(
+        &["preset", "import", bare_array_path.to_str().unwrap()],
+        root.path(),
+        None,
+    );
+    assert!(
+        imp_array.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imp_array.stderr)
+    );
+    assert!(String::from_utf8_lossy(&imp_array.stdout).contains("bare_rules_pack"));
+
+    // 5. Export all user presets now succeeds and writes all 4 user presets.
+    let all_export_path = files_dir.join("all_user.json");
+    let export_all = run(
+        &["preset", "export", all_export_path.to_str().unwrap()],
+        root.path(),
+        None,
+    );
+    assert!(
+        export_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export_all.stderr)
+    );
+    assert!(String::from_utf8_lossy(&export_all.stdout).contains("Exported 4 user preset(s)"));
+    let exported_doc: serde_json::Value =
+        serde_json::from_slice(&fs::read(&all_export_path).unwrap()).unwrap();
+    assert_eq!(exported_doc["presets"].as_array().unwrap().len(), 4);
+
+    // 6. Reject >1 MiB file and invalid JSON.
+    let huge_path = files_dir.join("huge.json");
+    fs::write(&huge_path, vec![b' '; 1024 * 1024 + 16]).unwrap();
+    let imp_huge = run(
+        &["preset", "import", huge_path.to_str().unwrap()],
+        root.path(),
+        None,
+    );
+    assert_eq!(imp_huge.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&imp_huge.stderr).contains("too large"),
+        "{}",
+        String::from_utf8_lossy(&imp_huge.stderr)
+    );
+
+    let invalid_path = files_dir.join("invalid.json");
+    fs::write(&invalid_path, "{ not valid json").unwrap();
+    let imp_invalid = run(
+        &["preset", "import", invalid_path.to_str().unwrap()],
+        root.path(),
+        None,
+    );
+    assert_eq!(imp_invalid.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&imp_invalid.stderr).contains("Preset JSON error"),
+        "{}",
+        String::from_utf8_lossy(&imp_invalid.stderr)
+    );
+}
+
+#[test]
+fn rename_with_preset_transforms_without_mutating_config_and_enforces_safety_gates() {
+    let root = tempfile::tempdir().unwrap();
+    let files_dir = root.path().join("files");
+    fs::create_dir(&files_dir).unwrap();
+    let sample = files_dir.join("My Photo Final.TXT");
+    fs::write(&sample, "payload").unwrap();
+
+    // 1. `--preset space_to_hyphen_lower --no-editor --dry-run` transforms preview without touching config.json.
+    let cfg_root = root.path().join("cfg1");
+    let cfg_dir = localized_config(
+        &cfg_root,
+        "en-US",
+        serde_json::json!({
+            "apply_rules": true,
+            "enable_auto_rules": false,
+            "auto_rules": [],
+            "expand_subdirs": false,
+            "exclude": {"hidden": false, "system": false, "symlinks": false}
+        }),
+    );
+    let cfg_path = cfg_dir.join("config.json");
+    let cfg_before = fs::read(&cfg_path).unwrap();
+
+    let preview = run(
+        &[
+            "rename",
+            sample.to_str().unwrap(),
+            "--preset",
+            "space_to_hyphen_lower",
+            "--no-editor",
+            "--dry-run",
+        ],
+        &cfg_root,
+        None,
+    );
+    let preview_stdout = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert!(
+        preview_stdout.contains("my-photo-final.TXT"),
+        "{preview_stdout}"
+    );
+    assert!(sample.exists(), "--dry-run must not move source file");
+    assert_eq!(
+        fs::read(&cfg_path).unwrap(),
+        cfg_before,
+        "--preset must not mutate config.json"
+    );
+
+    // 2. `--preset` is rejected with exit 2 when `apply_rules = false` (both languages).
+    for (lang, expected_err) in [
+        ("zh-CN", "当前已关闭 apply_rules，无法应用预设"),
+        (
+            "en-US",
+            "apply_rules is disabled; enable apply_rules before using --preset",
+        ),
+    ] {
+        let off_root = root.path().join(format!("cfg_off_{lang}"));
+        localized_config(
+            &off_root,
+            lang,
+            serde_json::json!({
+                "apply_rules": false,
+                "expand_subdirs": false
+            }),
+        );
+        let blocked = run(
+            &[
+                "rename",
+                sample.to_str().unwrap(),
+                "--preset",
+                "space_to_hyphen_lower",
+                "--no-editor",
+                "--dry-run",
+            ],
+            &off_root,
+            None,
+        );
+        assert_eq!(blocked.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&blocked.stderr).contains(expected_err),
+            "{lang}: {}",
+            String::from_utf8_lossy(&blocked.stderr)
+        );
+    }
+
+    // 3. Template preset (`seq_suffix`) enters frozen template preview under --dry-run
+    //    and rejects non-interactive execution without --dry-run!
+    let tpl_dry = run(
+        &[
+            "rename",
+            sample.to_str().unwrap(),
+            "--preset",
+            "seq_suffix",
+            "--no-editor",
+            "--dry-run",
+        ],
+        &cfg_root,
+        None,
+    );
+    let tpl_dry_stdout = String::from_utf8_lossy(&tpl_dry.stdout);
+    assert!(
+        tpl_dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tpl_dry.stderr)
+    );
+    assert!(
+        tpl_dry_stdout.contains("My Photo Final-001.TXT")
+            && tpl_dry_stdout.contains("Frozen template plan"),
+        "{tpl_dry_stdout}"
+    );
+    assert!(sample.exists());
+
+    let tpl_noninteractive = run(
+        &[
+            "rename",
+            sample.to_str().unwrap(),
+            "--preset",
+            "seq_suffix",
+            "--no-editor",
+        ],
+        &cfg_root,
+        Some("yes\n"),
+    );
+    assert_eq!(tpl_noninteractive.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&tpl_noninteractive.stderr).contains("--dry-run"),
+        "{}",
+        String::from_utf8_lossy(&tpl_noninteractive.stderr)
+    );
+    assert!(
+        sample.exists(),
+        "noninteractive template preset must not move file"
+    );
+}
+
+#[test]
+fn preset_and_rename_preset_appear_in_all_five_shell_completions_in_both_languages() {
+    for language in ["zh-CN", "en-US"] {
+        let root = tempfile::tempdir().unwrap();
+        localized_config(root.path(), language, serde_json::json!({}));
+
+        let help_preset = run(&["help", "preset"], root.path(), None);
+        assert!(help_preset.status.success() && help_preset.stderr.is_empty());
+        let help_stdout = String::from_utf8_lossy(&help_preset.stdout);
+        for word in [
+            "list", "show", "apply", "save", "favorite", "delete", "import", "export", "rollback",
+        ] {
+            assert!(
+                help_stdout.contains(word),
+                "{language} help preset omitted {word}: {help_stdout}"
+            );
+        }
+
+        for shell in ["bash", "zsh", "pwsh", "fish", "psc"] {
+            let output = run(&["completion", shell], root.path(), None);
+            assert!(output.status.success() && output.stderr.is_empty());
+            let script = String::from_utf8(output.stdout).unwrap();
+            assert!(!script.contains('\r') && !script.contains("@@"), "{shell}");
+            for token in [
+                "preset",
+                "list",
+                "show",
+                "apply",
+                "save",
+                "favorite",
+                "delete",
+                "import",
+                "export",
+                "rollback",
+                "space_to_hyphen_lower",
+                "seq_suffix",
+            ] {
+                assert!(
+                    script.contains(token),
+                    "{shell} ({language}) omitted {token}"
+                );
+            }
+            if shell == "fish" {
+                assert!(script.contains("-l preset"), "{shell} ({language})");
+                assert!(script.contains("-l favorites"), "{shell} ({language})");
+                assert!(script.contains("-l replace"), "{shell} ({language})");
+                assert!(script.contains("-l enabled-only"), "{shell} ({language})");
+            } else {
+                assert!(script.contains("--preset"), "{shell} ({language})");
+                assert!(script.contains("--favorites"), "{shell} ({language})");
+                assert!(script.contains("--replace"), "{shell} ({language})");
+                assert!(script.contains("--enabled-only"), "{shell} ({language})");
+            }
+            if language == "en-US" {
+                assert!(
+                    !script
+                        .chars()
+                        .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)),
+                    "{shell} en-US contains CJK:\n{script}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_and_psc_completions_cover_preset_subcommands_and_rename_preset() {
+    for shell in ["pwsh", "psc"] {
+        let root = tempfile::tempdir().unwrap();
+        let output = run(&["completion", shell], root.path(), None);
+        assert!(output.status.success());
+        let completion = root.path().join(format!("completion_preset_{shell}.ps1"));
+        fs::write(&completion, output.stdout).unwrap();
+        let probe = root.path().join(format!("probe_preset_{shell}.ps1"));
+        fs::write(
+            &probe,
+            r#"param([string]$CompletionPath)
+. $CompletionPath
+$cases = @(
+    @{ name='root_preset';       line='onomedit pr' },
+    @{ name='rename_preset_opt'; line='onomedit rename --pr' },
+    @{ name='rename_preset_val'; line='onomedit rename --preset ' },
+    @{ name='preset_actions';    line='onomedit preset ' },
+    @{ name='preset_apply';      line='onomedit preset apply ' },
+    @{ name='preset_save';       line='onomedit preset save --' },
+    @{ name='preset_export_val'; line='onomedit preset export out.json --preset ' }
+)
+foreach ($case in $cases) {
+    $matches = [System.Management.Automation.CommandCompletion]::CompleteInput($case.line, $case.line.Length, $null).CompletionMatches | ForEach-Object CompletionText
+    Write-Output ("$($case.name)=" + ($matches -join ','))
+}
+"#,
+        )
+        .unwrap();
+        let result = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&probe)
+            .arg(&completion)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let map: std::collections::HashMap<_, _> = stdout
+            .lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .collect();
+
+        assert!(map["root_preset"].contains("preset"), "{shell}: {stdout}");
+        assert!(
+            map["rename_preset_opt"].contains("--preset"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            map["rename_preset_val"].contains("space_to_hyphen_lower")
+                && map["rename_preset_val"].contains("seq_suffix"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            map["preset_actions"].contains("rollback") && map["preset_actions"].contains("import"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            map["preset_apply"].contains("--replace")
+                && map["preset_apply"].contains("space_to_hyphen_lower"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            map["preset_save"].contains("--enabled-only")
+                && map["preset_save"].contains("--overwrite"),
+            "{shell}: {stdout}"
+        );
+        assert!(
+            map["preset_export_val"].contains("space_to_hyphen_lower"),
+            "{shell}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn preset_parse_errors_handle_debug_double_dash_and_favorites_scope() {
+    let root = tempfile::tempdir().unwrap();
+    localized_config(root.path(), "en-US", serde_json::json!({}));
+
+    // `--favorites` is rejected on non-list actions.
+    let bad_fav = run(
+        &["preset", "--favorites", "show", "seq_suffix"],
+        root.path(),
+        None,
+    );
+    assert_eq!(bad_fav.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_fav.stderr)
+            .contains("--favorites can only be used with preset list"),
+        "{}",
+        String::from_utf8_lossy(&bad_fav.stderr)
+    );
+
+    // Value-taking `--preset` immediately followed by `--debug` reports missing argument.
+    let bad_export_debug = run(
+        &["preset", "export", "--preset", "--debug", "out.json"],
+        root.path(),
+        None,
+    );
+    assert_eq!(bad_export_debug.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_export_debug.stderr)
+            .contains("argument --preset: expected one argument"),
+        "{}",
+        String::from_utf8_lossy(&bad_export_debug.stderr)
+    );
+
+    // `--` treats subsequent hyphenated tokens as positional arguments, not missing preset.
+    let double_dash = run(&["preset", "show", "--", "-a", "-b"], root.path(), None);
+    assert_eq!(double_dash.status.code(), Some(2));
+    assert!(
+        !String::from_utf8_lossy(&double_dash.stderr)
+            .contains("the following arguments are required: preset"),
+        "{}",
+        String::from_utf8_lossy(&double_dash.stderr)
+    );
+}

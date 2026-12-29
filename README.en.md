@@ -76,6 +76,7 @@ If the program directory is on `PATH`, use `onomedit` as shown below. Otherwise 
 - **Move files** with `onomedit rename "*.jpg" --path-type full --dry-run`. Change a path to `.\archive\photo-a.jpg` relative to the working directory. Add `--absolute` to edit absolute paths. Templates in `full` mode require absolute targets
 - **Undo part of a batch** after checking `onomedit history`. Run `onomedit restore --partial` and keep only the complete, unchanged lines you want to undo. Saving and closing confirms the selection. The remaining entries stay available
 - **Use the GUI** with `onomedit gui`. Drag in files and use Preview to inspect a read-only plan. Ordinary batches can skip confirmation. Template execution and restore require confirmation
+- **Reuse rules with presets** via `onomedit preset` or `onomedit rename "*.jpg" --preset space_to_hyphen_lower --no-editor --dry-run`, or manage built-in presets, favorites, and JSON import/export in the GUI auto-rules view
 
 ## Documentation
 

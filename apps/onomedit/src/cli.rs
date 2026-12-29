@@ -9,6 +9,7 @@ use onomedit_core::journal::{RenameLogger, RestoreSnapshot, SEPARATOR, partial_i
 use onomedit_core::model::PipelineError;
 use onomedit_core::path::PathType;
 use onomedit_core::pipeline::{PipelineOutcome, RenamePipeline, RenameResult, restore_snapshot};
+use onomedit_core::presets::{self, DuplicatePolicy, PresetError, PresetSource};
 use onomedit_platform::{clipboard, editor};
 
 use crate::completion;
@@ -72,6 +73,14 @@ enum Command {
     /// 编辑器模式批量重命名
     #[command(disable_help_flag = true)]
     Rename(RenameArgs),
+    /// 管理自动规则预设与收藏
+    #[command(disable_help_flag = true)]
+    Preset {
+        #[arg(long)]
+        favorites: bool,
+        #[command(subcommand)]
+        action: Option<PresetAction>,
+    },
     /// 恢复重命名
     #[command(disable_help_flag = true)]
     Restore {
@@ -109,6 +118,69 @@ enum HistoryAction {
     /// 清空重命名历史
     #[command(disable_help_flag = true)]
     Clear {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PresetAction {
+    /// 列出所有内置和自定义预设
+    #[command(disable_help_flag = true)]
+    List {
+        #[arg(long)]
+        favorites: bool,
+    },
+    /// 查看预设详情（JSON）
+    #[command(disable_help_flag = true)]
+    Show { preset: String },
+    /// 将预设规则应用到配置（默认追加，--replace 替换）
+    #[command(disable_help_flag = true)]
+    Apply {
+        preset: String,
+        #[arg(long)]
+        replace: bool,
+    },
+    /// 将当前配置的自动规则保存为新预设
+    #[command(disable_help_flag = true)]
+    Save {
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        favorite: bool,
+        #[arg(long)]
+        enabled_only: bool,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// 收藏或取消收藏预设
+    #[command(disable_help_flag = true)]
+    Favorite {
+        preset: String,
+        #[arg(long)]
+        off: bool,
+    },
+    /// 删除自定义预设
+    #[command(disable_help_flag = true)]
+    Delete {
+        preset: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 从 JSON 文件导入预设（重名自动另存副本）
+    #[command(disable_help_flag = true)]
+    Import { file: PathBuf },
+    /// 导出预设到 JSON 文件
+    #[command(disable_help_flag = true)]
+    Export {
+        file: PathBuf,
+        #[arg(long)]
+        preset: Option<String>,
+    },
+    /// 回退到上一次保存前的预设备份
+    #[command(disable_help_flag = true)]
+    Rollback {
         #[arg(long)]
         yes: bool,
     },
@@ -178,6 +250,8 @@ struct RenameArgs {
         help = "临时追加排除路径类型（可多次/多值）"
     )]
     exclude: Vec<String>,
+    #[arg(long, help = "本次临时使用指定自动规则预设（名称或 ID）")]
+    preset: Option<String>,
 }
 
 pub(crate) fn command_names() -> Vec<String> {
@@ -371,6 +445,7 @@ fn run_entry(arguments: &[OsString], scan: &DebugScan, gui_available: bool) -> i
         Command::Help { .. } => "help",
         Command::Config { .. } => "config",
         Command::Rename(_) => "rename",
+        Command::Preset { .. } => "preset",
         Command::Restore { .. } => "restore",
         Command::History { .. } => "history",
         Command::Gui => "gui",
@@ -382,7 +457,8 @@ fn run_entry(arguments: &[OsString], scan: &DebugScan, gui_available: bool) -> i
         | Command::Version
         | Command::Completion { .. }
         | Command::Gui
-        | Command::History { .. } => true,
+        | Command::History { .. }
+        | Command::Preset { .. } => true,
         Command::Config { action: Some(_) } => true,
         Command::Rename(args) => args.help,
         _ => false,
@@ -412,6 +488,7 @@ fn run_entry(arguments: &[OsString], scan: &DebugScan, gui_available: bool) -> i
         Command::Config { action } => command_config(action, settings),
         Command::Rename(args) if args.help => command_help(Some("rename")),
         Command::Rename(args) => command_rename(args, settings),
+        Command::Preset { favorites, action } => command_preset(favorites, action),
         Command::Restore { all, partial, yes } => command_restore(all, partial, yes, &settings),
         Command::History { all, action } => match action {
             Some(HistoryAction::Clear { yes }) => command_history_clear(yes),
@@ -551,7 +628,15 @@ const COMPLETION_USAGE: &str = "usage: onomedit completion {bash,zsh,pwsh,fish,p
 const CONFIG_USAGE: &str = "usage: onomedit config <操作> ...";
 const CONFIG_SET_USAGE: &str = "usage: onomedit config set key value";
 const CONFIG_SET_EDITOR_USAGE: &str = "usage: onomedit config set-editor command [command ...]";
-const RENAME_USAGE: &str = "usage: onomedit rename [--dry-run] [--no-editor] [--no-gitignore]\n                       [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]\n                       [--timeout TIMEOUT] [--sort-by KEY] [--reverse]\n                       [-r | --recursive] [--depth N] [--exclude TYPE [TYPE ...]]\n                       [paths ...]";
+const PRESET_USAGE: &str = "usage: onomedit preset <操作> ...";
+const PRESET_SHOW_USAGE: &str = "usage: onomedit preset show preset";
+const PRESET_APPLY_USAGE: &str = "usage: onomedit preset apply [--replace] preset";
+const PRESET_SAVE_USAGE: &str = "usage: onomedit preset save [--description TEXT] [--favorite] [--enabled-only] [--overwrite] name";
+const PRESET_FAVORITE_USAGE: &str = "usage: onomedit preset favorite [--off] preset";
+const PRESET_DELETE_USAGE: &str = "usage: onomedit preset delete [--yes] preset";
+const PRESET_IMPORT_USAGE: &str = "usage: onomedit preset import file";
+const PRESET_EXPORT_USAGE: &str = "usage: onomedit preset export [--preset PRESET] file";
+const RENAME_USAGE: &str = "usage: onomedit rename [--dry-run] [--no-editor] [--no-gitignore]\n                       [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]\n                       [--timeout TIMEOUT] [--sort-by KEY] [--reverse]\n                       [-r | --recursive] [--depth N] [--exclude TYPE [TYPE ...]]\n                       [--preset PRESET] [paths ...]";
 
 fn compatible_parse_error(arguments: &[OsString]) -> Option<String> {
     let scan = scan_debug_args(arguments);
@@ -563,7 +648,7 @@ fn compatible_parse_error(arguments: &[OsString]) -> Option<String> {
     let command = args.first()?.as_str();
     if !command_names().iter().any(|known| known == command) {
         return Some(format!(
-            "{ROOT_USAGE}\nonomedit: error: argument <子命令>: invalid choice: {} (choose from 'help', 'config', 'rename', 'restore', 'history', 'gui', 'version', 'completion')",
+            "{ROOT_USAGE}\nonomedit: error: argument <子命令>: invalid choice: {} (choose from 'help', 'config', 'rename', 'preset', 'restore', 'history', 'gui', 'version', 'completion')",
             python_quote(command)
         ));
     }
@@ -579,6 +664,14 @@ fn compatible_parse_error(arguments: &[OsString]) -> Option<String> {
             _ => root_unrecognized(&args, 2),
         },
         "config" => compatible_config_parse_error(&args),
+        "preset" => {
+            let preset_args: Vec<String> = arguments
+                .iter()
+                .skip_while(|value| *value == "--debug")
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect();
+            compatible_preset_parse_error(&preset_args)
+        }
         "rename" => {
             let rename_args: Vec<String> = arguments
                 .iter()
@@ -646,6 +739,207 @@ fn compatible_config_parse_error(args: &[String]) -> Option<String> {
             python_quote(action)
         )),
         None => None,
+    }
+}
+
+fn compatible_preset_parse_error(args: &[String]) -> Option<String> {
+    let mut action_idx = 1usize;
+    while let Some(arg) = args.get(action_idx).map(String::as_str) {
+        if matches!(arg, "--favorites" | "--debug") {
+            action_idx += 1;
+        } else {
+            break;
+        }
+    }
+    let rest = args.get(action_idx + 1..).unwrap_or(&[]);
+    let count_positionals = |tokens: &[String], allowed_flags: &[&str]| -> usize {
+        let mut count = 0usize;
+        let mut after_double_dash = false;
+        for token in tokens {
+            let arg = token.as_str();
+            if after_double_dash {
+                count += 1;
+                continue;
+            }
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if arg == "--debug" || allowed_flags.contains(&arg) {
+                continue;
+            }
+            if !arg.starts_with('-') {
+                count += 1;
+            }
+        }
+        count
+    };
+    match args.get(action_idx).map(String::as_str) {
+        Some("list") => {
+            let unexpected: Vec<_> = rest
+                .iter()
+                .filter(|arg| !matches!(arg.as_str(), "--favorites" | "--debug"))
+                .map(String::as_str)
+                .collect();
+            (!unexpected.is_empty()).then(|| {
+                format!(
+                    "{ROOT_USAGE}\nonomedit: error: unrecognized arguments: {}",
+                    unexpected.join(" ")
+                )
+            })
+        }
+        Some("show") => {
+            if count_positionals(rest, &[]) == 0 {
+                Some(format!(
+                    "{PRESET_SHOW_USAGE}\nonomedit preset show: error: the following arguments are required: preset"
+                ))
+            } else {
+                None
+            }
+        }
+        Some("apply") => {
+            if count_positionals(rest, &["--replace"]) == 0 {
+                Some(format!(
+                    "{PRESET_APPLY_USAGE}\nonomedit preset apply: error: the following arguments are required: preset"
+                ))
+            } else {
+                None
+            }
+        }
+        Some("save") => {
+            let mut positional = 0usize;
+            let mut idx = 0usize;
+            let mut after_double_dash = false;
+            while idx < rest.len() {
+                let arg = rest[idx].as_str();
+                if after_double_dash {
+                    positional += 1;
+                    idx += 1;
+                    continue;
+                }
+                if arg == "--" {
+                    after_double_dash = true;
+                    idx += 1;
+                    continue;
+                }
+                if arg == "--description" {
+                    if rest.get(idx + 1).is_none_or(|v| v.starts_with("--")) {
+                        return Some(format!(
+                            "{PRESET_SAVE_USAGE}\nonomedit preset save: error: argument --description: expected one argument"
+                        ));
+                    }
+                    idx += 2;
+                    continue;
+                }
+                if arg.starts_with("--description=")
+                    || matches!(
+                        arg,
+                        "--favorite" | "--enabled-only" | "--overwrite" | "--debug"
+                    )
+                {
+                    idx += 1;
+                    continue;
+                }
+                if !arg.starts_with('-') {
+                    positional += 1;
+                }
+                idx += 1;
+            }
+            if positional == 0 {
+                Some(format!(
+                    "{PRESET_SAVE_USAGE}\nonomedit preset save: error: the following arguments are required: name"
+                ))
+            } else {
+                None
+            }
+        }
+        Some("favorite") => {
+            if count_positionals(rest, &["--off"]) == 0 {
+                Some(format!(
+                    "{PRESET_FAVORITE_USAGE}\nonomedit preset favorite: error: the following arguments are required: preset"
+                ))
+            } else {
+                None
+            }
+        }
+        Some("delete") => {
+            if count_positionals(rest, &["--yes"]) == 0 {
+                Some(format!(
+                    "{PRESET_DELETE_USAGE}\nonomedit preset delete: error: the following arguments are required: preset"
+                ))
+            } else {
+                None
+            }
+        }
+        Some("import") => {
+            if count_positionals(rest, &[]) == 0 {
+                Some(format!(
+                    "{PRESET_IMPORT_USAGE}\nonomedit preset import: error: the following arguments are required: file"
+                ))
+            } else {
+                None
+            }
+        }
+        Some("export") => {
+            let mut positional = 0usize;
+            let mut idx = 0usize;
+            let mut after_double_dash = false;
+            while idx < rest.len() {
+                let arg = rest[idx].as_str();
+                if after_double_dash {
+                    positional += 1;
+                    idx += 1;
+                    continue;
+                }
+                if arg == "--" {
+                    after_double_dash = true;
+                    idx += 1;
+                    continue;
+                }
+                if arg == "--preset" {
+                    if rest.get(idx + 1).is_none_or(|v| v.starts_with("--")) {
+                        return Some(format!(
+                            "{PRESET_EXPORT_USAGE}\nonomedit preset export: error: argument --preset: expected one argument"
+                        ));
+                    }
+                    idx += 2;
+                    continue;
+                }
+                if arg.starts_with("--preset=") || arg == "--debug" {
+                    idx += 1;
+                    continue;
+                }
+                if !arg.starts_with('-') {
+                    positional += 1;
+                }
+                idx += 1;
+            }
+            if positional == 0 {
+                Some(format!(
+                    "{PRESET_EXPORT_USAGE}\nonomedit preset export: error: the following arguments are required: file"
+                ))
+            } else {
+                None
+            }
+        }
+        Some("rollback") => {
+            let unexpected: Vec<_> = rest
+                .iter()
+                .filter(|arg| !matches!(arg.as_str(), "--yes" | "--debug"))
+                .map(String::as_str)
+                .collect();
+            (!unexpected.is_empty()).then(|| {
+                format!(
+                    "{ROOT_USAGE}\nonomedit: error: unrecognized arguments: {}",
+                    unexpected.join(" ")
+                )
+            })
+        }
+        Some(action) if !action.starts_with('-') => Some(format!(
+            "{PRESET_USAGE}\nonomedit preset: error: argument <操作>: invalid choice: {} (choose from 'list', 'show', 'apply', 'save', 'favorite', 'delete', 'import', 'export', 'rollback')",
+            python_quote(action)
+        )),
+        _ => None,
     }
 }
 
@@ -775,6 +1069,14 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                 }
                 index += consumed;
             }
+            "--preset" => {
+                if value.is_none_or(|value| value.starts_with("--")) {
+                    return Some(format!(
+                        "{RENAME_USAGE}\nonomedit rename: error: argument --preset: expected one argument"
+                    ));
+                }
+                index += consumed;
+            }
             _ => index += 1,
         }
     }
@@ -821,6 +1123,7 @@ positional arguments:
     help      显示帮助信息（可指定子命令）
     config    查看/设置配置
     rename    编辑器模式批量重命名
+    preset    管理自动规则预设与收藏
     restore   恢复重命名
     history   查看重命名日志（最近一次）
     gui       启动图形界面
@@ -910,12 +1213,42 @@ options:
   onomedit history clear
   onomedit history clear --yes"#
         }
+        Some("preset") => {
+            r#"usage: onomedit preset [--favorites]
+       onomedit preset <操作> ...
+
+管理内置与自定义自动规则预设、收藏、导入导出与回退。
+
+positional arguments:
+  <操作>
+    list      列出全部预设（--favorites 仅显示收藏）
+    show      查看指定预设的 JSON 内容
+    apply     应用预设到配置（默认追加，--replace 替换）
+    save      保存当前配置的 auto_rules 为自定义预设
+    favorite  收藏或取消收藏预设（--off 取消收藏）
+    delete    删除自定义预设（--yes 跳过确认）
+    import    从 JSON 文件导入预设（重名自动另存副本）
+    export    导出预设到 JSON 文件（--preset 导出单个预设）
+    rollback  回退到上一次保存前的预设备份（--yes 跳过确认）
+
+示例:
+  onomedit preset
+  onomedit preset list --favorites
+  onomedit preset show space_to_hyphen_lower
+  onomedit preset apply space_to_hyphen_lower
+  onomedit preset apply space_to_hyphen_lower --replace
+  onomedit preset save "我的规则" --enabled-only --favorite
+  onomedit preset favorite space_to_hyphen_lower
+  onomedit preset export presets.json
+  onomedit preset import presets.json
+  onomedit preset rollback --yes"#
+        }
         Some("rename") => {
             r#"usage: onomedit rename [--dry-run] [--no-editor] [--no-gitignore]
                        [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]
                        [--timeout TIMEOUT] [--sort-by KEY] [--reverse]
                        [-r | --recursive] [--depth N] [--exclude TYPE [TYPE ...]]
-                       [paths ...]
+                       [--preset PRESET] [paths ...]
 
 把文件名列表写入临时文件并拉起编辑器；用户修改保存后读回并批量重命名。
 路径可含通配符。* 匹配单个路径段内的名称，独立的 ** 匹配零层或任意多层目录。
@@ -943,6 +1276,7 @@ options:
                         临时排除路径类型（可多次/多值）：f/file 文件、d/dir 目录、l/link
                         符号链接、r/readonly 只读、h/hidden 隐藏、s/system 系统；在现有配置
                         exclude.* 基础上追加
+  --preset PRESET       本次临时使用指定自动规则预设（名称或 ID），不写入配置
   --debug               启用调试日志（输出到 stderr，并追加写入配置目录 debug.log）
 
 示例:
@@ -988,6 +1322,102 @@ fn localized_error(error: &impl std::fmt::Display) {
     match current() {
         Language::ZhCn => error_line!("错误: {text}"),
         Language::EnUs => error_line!("Error: {text}"),
+    }
+}
+
+fn localized_preset_error(error: &PresetError) {
+    let message = format_preset_error(error, current());
+    match current() {
+        Language::ZhCn => error_line!("错误: {message}"),
+        Language::EnUs => error_line!("Error: {message}"),
+    }
+}
+
+fn format_preset_error(error: &PresetError, language: Language) -> String {
+    match (language, error) {
+        (Language::ZhCn, PresetError::Io(err)) => format!("预设 I/O 错误: {err}"),
+        (Language::EnUs, PresetError::Io(err)) => format!("Preset I/O error: {err}"),
+        (Language::ZhCn, PresetError::Json(err)) => format!("预设 JSON 错误: {err}"),
+        (Language::EnUs, PresetError::Json(err)) => format!("Preset JSON error: {err}"),
+        (Language::ZhCn, PresetError::NotFound(query)) => format!("未找到预设: {query}"),
+        (Language::EnUs, PresetError::NotFound(query)) => format!("Preset not found: {query}"),
+        (Language::ZhCn, PresetError::Ambiguous(query)) => {
+            format!("预设名称或标识存在歧义: {query}")
+        }
+        (Language::EnUs, PresetError::Ambiguous(query)) => {
+            format!("Ambiguous preset name or ID: {query}")
+        }
+        (Language::ZhCn, PresetError::DuplicateName(name)) => {
+            format!("已存在同名预设: {name}")
+        }
+        (Language::EnUs, PresetError::DuplicateName(name)) => {
+            format!("A preset with this name already exists: {name}")
+        }
+        (Language::ZhCn, PresetError::ReadOnlyBuiltin(id)) => {
+            format!("内置预设为只读，不能修改或删除: {id}")
+        }
+        (Language::EnUs, PresetError::ReadOnlyBuiltin(id)) => {
+            format!("Built-in presets are read-only and cannot be modified or deleted: {id}")
+        }
+        (Language::ZhCn, PresetError::Invalid(message)) => message.clone(),
+        (Language::EnUs, PresetError::Invalid(message)) => localize_preset_invalid_en(message),
+        (Language::ZhCn, PresetError::ExternalChange) => {
+            "预设文件已被外部修改，请重新加载后再保存".into()
+        }
+        (Language::EnUs, PresetError::ExternalChange) => {
+            "The preset file changed externally; reload and try again".into()
+        }
+        (Language::ZhCn, PresetError::NoPreviousBackup) => "没有可回退的上一次预设备份".into(),
+        (Language::EnUs, PresetError::NoPreviousBackup) => {
+            "No previous preset backup is available to roll back to".into()
+        }
+        (Language::ZhCn, PresetError::ImportTooLarge { actual, max }) => {
+            format!("导入文件过大（{actual} 字节，上限 {max} 字节）")
+        }
+        (Language::EnUs, PresetError::ImportTooLarge { actual, max }) => {
+            format!("Import file is too large ({actual} bytes; maximum is {max} bytes)")
+        }
+    }
+}
+
+fn localize_preset_invalid_en(message: &str) -> String {
+    match message {
+        "预设名称不能为空" => "Preset name cannot be empty".into(),
+        "预设至少需要包含一条规则" => "A preset must contain at least one rule".into(),
+        "导入文件不包含任何预设" => "The import file does not contain any presets".into(),
+        "预设文件根节点必须是 JSON 对象" => "Preset file root must be a JSON object".into(),
+        "presets 字段必须是 JSON 数组" => "The 'presets' field must be a JSON array".into(),
+        "rules 字段必须是 JSON 数组" => "The 'rules' field must be a JSON array".into(),
+        "导入的规则数组不能为空" => "The imported rule array cannot be empty".into(),
+        "无法识别的预设导入格式，需要包含 presets 或 rules 的 JSON 对象或规则数组" => {
+            "Unrecognized preset import format; expected a JSON object with 'presets' or 'rules', or a rule array".into()
+        }
+        value if value.starts_with("预设文件不是有效的 UTF-8 文本: ") => {
+            format!(
+                "Preset file is not valid UTF-8 text: {}",
+                &value["预设文件不是有效的 UTF-8 文本: ".len()..]
+            )
+        }
+        value if value.starts_with("导入文件不是有效的 UTF-8 文本: ") => {
+            format!(
+                "Import file is not valid UTF-8 text: {}",
+                &value["导入文件不是有效的 UTF-8 文本: ".len()..]
+            )
+        }
+        value if value.starts_with("第 ") && value.contains(" 条规则无效: ") => {
+            let rest = &value["第 ".len()..];
+            if let Some((index, reason)) = rest.split_once(" 条规则无效: ") {
+                let localized_reason =
+                    localize_config_validation_message_for_language(reason, Language::EnUs);
+                format!(
+                    "Rule {index} is invalid: {}",
+                    translate_core_message(&localized_reason, Language::EnUs)
+                )
+            } else {
+                translate_core_message(value, Language::EnUs)
+            }
+        }
+        other => translate_core_message(other, Language::EnUs),
     }
 }
 
@@ -1218,6 +1648,7 @@ commands:
   help        Show help (optionally for a command)
   config      View or change configuration
   rename      Batch rename in editor mode
+  preset      Manage auto-rule presets and favorites
   restore     Restore renames
   history     View rename history
   gui         Start the graphical interface
@@ -1281,12 +1712,41 @@ Examples:
         Some("history") => {
             "usage: onomedit history [--all]\n       onomedit history clear [--yes]\n\nShow rename records; clear removes rename history.\n\nOptions:\n  --all  Show all history\n  clear  Clear history\n  --yes  Skip clear confirmation\n\nExamples:\n  onomedit history\n  onomedit history --all\n  onomedit history clear\n  onomedit history clear --yes"
         }
+        Some("preset") => {
+            r#"usage: onomedit preset [--favorites]
+       onomedit preset <action> ...
+
+Manage built-in and user auto-rule presets, favorites, import/export, and rollback.
+
+actions:
+  list      List all presets (--favorites shows only favorites)
+  show      Print a preset definition as JSON
+  apply     Apply a preset to config.json (appends by default; --replace replaces)
+  save      Save current auto_rules from config.json as a user preset
+  favorite  Mark or unmark a preset as favorite (--off removes favorite)
+  delete    Delete a user preset (--yes skips confirmation)
+  import    Import presets from a JSON file (duplicates are saved as copies)
+  export    Export presets to a JSON file (--preset exports one preset)
+  rollback  Restore the previous preset backup (--yes skips confirmation)
+
+Examples:
+  onomedit preset
+  onomedit preset list --favorites
+  onomedit preset show space_to_hyphen_lower
+  onomedit preset apply space_to_hyphen_lower
+  onomedit preset apply space_to_hyphen_lower --replace
+  onomedit preset save "My rules" --enabled-only --favorite
+  onomedit preset favorite space_to_hyphen_lower
+  onomedit preset export presets.json
+  onomedit preset import presets.json
+  onomedit preset rollback --yes"#
+        }
         Some("rename") => {
             r#"usage: onomedit rename [--dry-run] [--no-editor] [--no-gitignore]
                        [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]
                        [--timeout TIMEOUT] [--sort-by KEY] [--reverse]
                        [-r | --recursive] [--depth N] [--exclude TYPE [TYPE ...]]
-                       [paths ...]
+                       [--preset PRESET] [paths ...]
 
 Write names to an edit file, open it in your editor, then apply the saved names.
 In globs, * matches within one path segment and a standalone ** matches zero or more directory levels.
@@ -1309,6 +1769,7 @@ options:
   --exclude      Temporarily exclude path types: f/file files, d/dir directories,
                   l/link symbolic links, r/readonly read-only, h/hidden, s/system;
                   exclusions are added to the configured exclude.* values.
+  --preset PRESET  Temporarily apply an auto-rule preset (name or ID) for this run
   --debug        Enable debug logging (writes to stderr and appends to debug.log in the config directory)
 
 Examples:
@@ -1759,6 +2220,48 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
     if !args.exclude.is_empty() {
         settings.exclude = config::merge_exclude_tags(&settings.exclude, &args.exclude);
     }
+    if let Some(preset_query) = args.preset {
+        if !settings.apply_rules {
+            onomedit_core::debug_warn!("cli.rename", "rejected --preset because apply_rules=false");
+            localized_error(&match current() {
+                Language::ZhCn => "当前已关闭 apply_rules，无法应用预设；请先开启 apply_rules",
+                Language::EnUs => {
+                    "apply_rules is disabled; enable apply_rules before using --preset"
+                }
+            });
+            return 2;
+        }
+        let store = match presets::try_load() {
+            Ok(store) => store,
+            Err(error) => {
+                onomedit_core::debug_warn!("cli.rename", "preset load error={}", error);
+                localized_preset_error(&error);
+                return 1;
+            }
+        };
+        let entry = match store.resolve(&preset_query, current().code()) {
+            Ok(entry) => entry,
+            Err(error) => {
+                onomedit_core::debug_warn!(
+                    "cli.rename",
+                    "preset resolve query={:?} error={}",
+                    preset_query,
+                    error
+                );
+                localized_preset_error(&error);
+                return 1;
+            }
+        };
+        onomedit_core::debug_event!(
+            "cli.rename",
+            "preset_override id={} rules={}",
+            entry.preset.id,
+            entry.preset.rules.len()
+        );
+        settings.auto_rules = entry.preset.rules;
+        settings.enable_auto_rules = true;
+        settings.legacy_values.remove("auto_rules");
+    }
 
     if let Err(error) = config::validate(&settings) {
         onomedit_core::debug_warn!("cli.rename", "validate status=error error={}", error);
@@ -2141,6 +2644,597 @@ fn print_result(result: &RenameResult, restoring: bool) -> i32 {
             || !result.log_errors.is_empty()
             || !result.state_errors.is_empty(),
     )
+}
+
+fn command_preset(favorites: bool, action: Option<PresetAction>) -> i32 {
+    if favorites && !matches!(action, None | Some(PresetAction::List { .. })) {
+        localized_error(&match current() {
+            Language::ZhCn => "--favorites 仅适用于 preset list",
+            Language::EnUs => "--favorites can only be used with preset list",
+        });
+        return 2;
+    }
+    match action {
+        None => command_preset_list(favorites),
+        Some(PresetAction::List {
+            favorites: list_favorites,
+        }) => command_preset_list(favorites || list_favorites),
+        Some(PresetAction::Show { preset }) => command_preset_show(&preset),
+        Some(PresetAction::Apply { preset, replace }) => command_preset_apply(&preset, replace),
+        Some(PresetAction::Save {
+            name,
+            description,
+            favorite,
+            enabled_only,
+            overwrite,
+        }) => command_preset_save(&name, &description, favorite, enabled_only, overwrite),
+        Some(PresetAction::Favorite { preset, off }) => command_preset_favorite(&preset, off),
+        Some(PresetAction::Delete { preset, yes }) => command_preset_delete(&preset, yes),
+        Some(PresetAction::Import { file }) => command_preset_import(&file),
+        Some(PresetAction::Export { file, preset }) => {
+            command_preset_export(&file, preset.as_deref())
+        }
+        Some(PresetAction::Rollback { yes }) => command_preset_rollback(yes),
+    }
+}
+
+fn command_preset_list(favorites_only: bool) -> i32 {
+    onomedit_core::debug_event!("cli.preset", "action=list favorites={}", favorites_only);
+    let store = match presets::try_load() {
+        Ok(store) => store,
+        Err(error) => {
+            onomedit_core::debug_warn!("cli.preset", "action=list status=error error={}", error);
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    let mut entries = store.all_entries(current().code());
+    if favorites_only {
+        entries.retain(|entry| entry.preset.favorite);
+    }
+    if entries.is_empty() {
+        output_line!(
+            "{}",
+            match (current(), favorites_only) {
+                (Language::ZhCn, true) => "暂无收藏预设",
+                (Language::EnUs, true) => "No favorite presets",
+                (Language::ZhCn, false) => "暂无预设",
+                (Language::EnUs, false) => "No presets",
+            }
+        );
+        return 0;
+    }
+    for entry in entries {
+        let star = if entry.preset.favorite { "★" } else { " " };
+        let source_label = match (current(), entry.source) {
+            (Language::ZhCn, PresetSource::Builtin) => "内置",
+            (Language::ZhCn, PresetSource::User) => "自定义",
+            (Language::EnUs, PresetSource::Builtin) => "builtin",
+            (Language::EnUs, PresetSource::User) => "user",
+        };
+        let rule_count = entry.preset.rules.len();
+        let rules_label = match current() {
+            Language::ZhCn => format!("{rule_count} 条规则"),
+            Language::EnUs => {
+                if rule_count == 1 {
+                    "1 rule".to_owned()
+                } else {
+                    format!("{rule_count} rules")
+                }
+            }
+        };
+        let desc = if entry.preset.description.is_empty() {
+            String::new()
+        } else {
+            format!(" - {}", entry.preset.description)
+        };
+        output_line!(
+            "[{star}] {}  {}  ({source_label}, {rules_label}){desc}",
+            entry.preset.id,
+            entry.preset.name
+        );
+    }
+    0
+}
+
+fn command_preset_show(query: &str) -> i32 {
+    onomedit_core::debug_event!("cli.preset", "action=show query={:?}", query);
+    let store = match presets::try_load() {
+        Ok(store) => store,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    let entry = match store.resolve(query, current().code()) {
+        Ok(entry) => entry,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    match serde_json::to_string_pretty(&entry.preset) {
+        Ok(json) => {
+            output_line!("{json}");
+            0
+        }
+        Err(error) => {
+            localized_preset_error(&PresetError::Json(error));
+            1
+        }
+    }
+}
+
+fn command_preset_apply(query: &str, replace: bool) -> i32 {
+    onomedit_core::debug_event!(
+        "cli.preset",
+        "action=apply query={:?} replace={}",
+        query,
+        replace
+    );
+    let store = match presets::try_load() {
+        Ok(store) => store,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    let entry = match store.resolve(query, current().code()) {
+        Ok(entry) => entry,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    let mut cfg = match config::try_load() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            localized_config_error(&error);
+            return 1;
+        }
+    };
+    cfg.auto_rules = presets::apply_preset_rules(&cfg.auto_rules, &entry.preset.rules, replace);
+    let total = cfg.auto_rules.len();
+    if let Err(error) = config::validate_user_update(&mut cfg, &["auto_rules"]) {
+        localized_config_error(&error);
+        return 1;
+    }
+    if let Err(error) = config::commit_candidate_at(cfg, &config::config_path()) {
+        localized_config_error(&error);
+        return 1;
+    }
+    match current() {
+        Language::ZhCn => {
+            let mode = if replace { "替换" } else { "追加" };
+            output_line!(
+                "已应用预设「{}」（{mode}），当前共 {total} 条自动规则",
+                entry.preset.name
+            );
+        }
+        Language::EnUs => {
+            let mode = if replace { "replaced" } else { "appended" };
+            output_line!(
+                "Applied preset '{}' ({mode}); total auto rules: {total}",
+                entry.preset.name
+            );
+        }
+    }
+    0
+}
+
+fn command_preset_save(
+    name: &str,
+    description: &str,
+    favorite: bool,
+    enabled_only: bool,
+    overwrite: bool,
+) -> i32 {
+    onomedit_core::debug_event!(
+        "cli.preset",
+        "action=save name={:?} favorite={} enabled_only={} overwrite={}",
+        name,
+        favorite,
+        enabled_only,
+        overwrite
+    );
+    let cfg = match config::try_load() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            localized_config_error(&error);
+            return 1;
+        }
+    };
+    let selected_rules: Vec<_> = if enabled_only {
+        cfg.auto_rules
+            .into_iter()
+            .filter(|rule| rule.enabled)
+            .collect()
+    } else {
+        cfg.auto_rules
+    };
+    if selected_rules.is_empty() {
+        match current() {
+            Language::ZhCn => error_line!(
+                "错误: 当前配置没有可保存的{}自动规则",
+                if enabled_only { "已启用" } else { "" }
+            ),
+            Language::EnUs => error_line!(
+                "Error: no{} auto rules in current configuration to save",
+                if enabled_only { " enabled" } else { "" }
+            ),
+        }
+        return 1;
+    }
+    let mut store = match presets::try_load() {
+        Ok(store) => store,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    let policy = if overwrite {
+        DuplicatePolicy::Overwrite
+    } else {
+        DuplicatePolicy::SaveCopy
+    };
+    let outcome = match store.save_user_preset(name, description, selected_rules, favorite, policy)
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    if let Err(error) = presets::commit(store, outcome.overwritten) {
+        localized_preset_error(&error);
+        return 1;
+    }
+    let count = outcome.preset.rules.len();
+    match (current(), outcome.overwritten, outcome.renamed_from) {
+        (Language::ZhCn, true, _) => output_line!(
+            "已覆盖预设「{}」（{}，{count} 条规则）",
+            outcome.preset.name,
+            outcome.preset.id
+        ),
+        (Language::EnUs, true, _) => output_line!(
+            "Overwrote preset '{}' ({}, {count} rule{})",
+            outcome.preset.name,
+            outcome.preset.id,
+            if count == 1 { "" } else { "s" }
+        ),
+        (Language::ZhCn, false, Some(original)) => output_line!(
+            "已另存副本「{}」（原名「{original}」，{}，{count} 条规则）",
+            outcome.preset.name,
+            outcome.preset.id
+        ),
+        (Language::EnUs, false, Some(original)) => output_line!(
+            "Saved copy '{}' (from '{original}', {}, {count} rule{})",
+            outcome.preset.name,
+            outcome.preset.id,
+            if count == 1 { "" } else { "s" }
+        ),
+        (Language::ZhCn, false, None) => output_line!(
+            "已保存预设「{}」（{}，{count} 条规则）",
+            outcome.preset.name,
+            outcome.preset.id
+        ),
+        (Language::EnUs, false, None) => output_line!(
+            "Saved preset '{}' ({}, {count} rule{})",
+            outcome.preset.name,
+            outcome.preset.id,
+            if count == 1 { "" } else { "s" }
+        ),
+    }
+    0
+}
+
+fn command_preset_favorite(query: &str, off: bool) -> i32 {
+    onomedit_core::debug_event!(
+        "cli.preset",
+        "action=favorite query={:?} off={}",
+        query,
+        off
+    );
+    let mut store = match presets::try_load() {
+        Ok(store) => store,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    let entry = match store.set_favorite(query, !off, current().code()) {
+        Ok(entry) => entry,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    if let Err(error) = presets::commit(store, false) {
+        localized_preset_error(&error);
+        return 1;
+    }
+    match (current(), off) {
+        (Language::ZhCn, false) => {
+            output_line!("已收藏预设「{}」（{}）", entry.preset.name, entry.preset.id)
+        }
+        (Language::EnUs, false) => output_line!(
+            "Favorited preset '{}' ({})",
+            entry.preset.name,
+            entry.preset.id
+        ),
+        (Language::ZhCn, true) => output_line!(
+            "已取消收藏预设「{}」（{}）",
+            entry.preset.name,
+            entry.preset.id
+        ),
+        (Language::EnUs, true) => output_line!(
+            "Removed favorite from preset '{}' ({})",
+            entry.preset.name,
+            entry.preset.id
+        ),
+    }
+    0
+}
+
+fn command_preset_delete(query: &str, yes: bool) -> i32 {
+    onomedit_core::debug_event!("cli.preset", "action=delete query={:?} yes={}", query, yes);
+    let mut store = match presets::try_load() {
+        Ok(store) => store,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    let entry = match store.resolve(query, current().code()) {
+        Ok(entry) => entry,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    if entry.source == PresetSource::Builtin {
+        localized_preset_error(&PresetError::ReadOnlyBuiltin(entry.preset.id));
+        return 1;
+    }
+    if !yes {
+        match current() {
+            Language::ZhCn => print!(
+                "将删除自定义预设「{}」（{}）。确认继续? [y/N] ",
+                entry.preset.name, entry.preset.id
+            ),
+            Language::EnUs => print!(
+                "Delete user preset '{}' ({})? [y/N] ",
+                entry.preset.name, entry.preset.id
+            ),
+        }
+        if let Err(error) = io::stdout().flush() {
+            localized_error(&error);
+            return 1;
+        }
+        let mut response = String::new();
+        if let Err(error) = io::stdin().read_line(&mut response) {
+            localized_error(&error);
+            return 1;
+        }
+        if !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            onomedit_core::debug_event!("cli.preset", "action=delete confirmation=cancelled");
+            match current() {
+                Language::ZhCn => output_line!("已取消删除预设"),
+                Language::EnUs => output_line!("Preset deletion cancelled"),
+            }
+            return 0;
+        }
+    }
+    let removed = match store.delete_user_preset(&entry.preset.id, current().code()) {
+        Ok(removed) => removed,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    if let Err(error) = presets::commit(store, true) {
+        localized_preset_error(&error);
+        return 1;
+    }
+    match current() {
+        Language::ZhCn => output_line!("已删除预设「{}」（{}）", removed.name, removed.id),
+        Language::EnUs => output_line!("Deleted preset '{}' ({})", removed.name, removed.id),
+    }
+    0
+}
+
+fn command_preset_import(file: &std::path::Path) -> i32 {
+    onomedit_core::debug_event!("cli.preset", "action=import file={:?}", file.display());
+    let mut store = match presets::try_load() {
+        Ok(store) => store,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    let report = match presets::import_from_file(&mut store, file) {
+        Ok(report) => report,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    if let Err(error) = presets::commit(store, true) {
+        localized_preset_error(&error);
+        return 1;
+    }
+    match current() {
+        Language::ZhCn => output_line!("已导入 {} 个预设:", report.items.len()),
+        Language::EnUs => output_line!("Imported {} preset(s):", report.items.len()),
+    }
+    for item in &report.items {
+        let count = item.rule_count;
+        if item.saved_name != item.original_name {
+            match current() {
+                Language::ZhCn => output_line!(
+                    "  {} -> {} ({}, {count} 条规则)",
+                    item.original_name,
+                    item.saved_name,
+                    item.id
+                ),
+                Language::EnUs => output_line!(
+                    "  {} -> {} ({}, {count} rule{})",
+                    item.original_name,
+                    item.saved_name,
+                    item.id,
+                    if count == 1 { "" } else { "s" }
+                ),
+            }
+        } else {
+            match current() {
+                Language::ZhCn => {
+                    output_line!("  {} ({}, {count} 条规则)", item.saved_name, item.id)
+                }
+                Language::EnUs => output_line!(
+                    "  {} ({}, {count} rule{})",
+                    item.saved_name,
+                    item.id,
+                    if count == 1 { "" } else { "s" }
+                ),
+            }
+        }
+        if !item.regex_warning_rules.is_empty() {
+            let indices = item
+                .regex_warning_rules
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            match current() {
+                Language::ZhCn => error_line!(
+                    "提示: 预设「{}」包含无效正则表达式（规则 {indices}）",
+                    item.saved_name
+                ),
+                Language::EnUs => error_line!(
+                    "Warning: preset '{}' contains invalid regex pattern(s) (rule {indices})",
+                    item.saved_name
+                ),
+            }
+        }
+    }
+    0
+}
+
+fn command_preset_export(file: &std::path::Path, preset_query: Option<&str>) -> i32 {
+    onomedit_core::debug_event!(
+        "cli.preset",
+        "action=export file={:?} preset={:?}",
+        file.display(),
+        preset_query
+    );
+    let store = match presets::try_load() {
+        Ok(store) => store,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    if let Some(query) = preset_query {
+        let entry = match store.resolve(query, current().code()) {
+            Ok(entry) => entry,
+            Err(error) => {
+                localized_preset_error(&error);
+                return 1;
+            }
+        };
+        if let Err(error) = presets::export_to_file(file, std::slice::from_ref(&entry.preset)) {
+            localized_preset_error(&error);
+            return 1;
+        }
+        match current() {
+            Language::ZhCn => {
+                output_line!("已导出预设「{}」到 {}", entry.preset.name, file.display())
+            }
+            Language::EnUs => output_line!(
+                "Exported preset '{}' to {}",
+                entry.preset.name,
+                file.display()
+            ),
+        }
+        return 0;
+    }
+    if store.presets.is_empty() {
+        match current() {
+            Language::ZhCn => {
+                error_line!("错误: 当前没有可导出的自定义预设（如需导出内置预设，请指定 --preset）")
+            }
+            Language::EnUs => error_line!(
+                "Error: no user presets to export (use --preset to export a specific built-in preset)"
+            ),
+        }
+        return 1;
+    }
+    if let Err(error) = presets::export_to_file(file, &store.presets) {
+        localized_preset_error(&error);
+        return 1;
+    }
+    match current() {
+        Language::ZhCn => output_line!(
+            "已导出 {} 个自定义预设到 {}",
+            store.presets.len(),
+            file.display()
+        ),
+        Language::EnUs => output_line!(
+            "Exported {} user preset(s) to {}",
+            store.presets.len(),
+            file.display()
+        ),
+    }
+    0
+}
+
+fn command_preset_rollback(yes: bool) -> i32 {
+    onomedit_core::debug_event!("cli.preset", "action=rollback yes={}", yes);
+    if !presets::has_previous_backup(&presets::presets_path()) {
+        localized_preset_error(&PresetError::NoPreviousBackup);
+        return 1;
+    }
+    if !yes {
+        match current() {
+            Language::ZhCn => print!("将回退预设文件到上一次保存前的备份。确认继续? [y/N] "),
+            Language::EnUs => print!("Roll back presets to the previous backup? [y/N] "),
+        }
+        if let Err(error) = io::stdout().flush() {
+            localized_error(&error);
+            return 1;
+        }
+        let mut response = String::new();
+        if let Err(error) = io::stdin().read_line(&mut response) {
+            localized_error(&error);
+            return 1;
+        }
+        if !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            onomedit_core::debug_event!("cli.preset", "action=rollback confirmation=cancelled");
+            match current() {
+                Language::ZhCn => output_line!("已取消回退预设"),
+                Language::EnUs => output_line!("Preset rollback cancelled"),
+            }
+            return 0;
+        }
+    }
+    let restored = match presets::restore_previous() {
+        Ok(restored) => restored,
+        Err(error) => {
+            localized_preset_error(&error);
+            return 1;
+        }
+    };
+    match current() {
+        Language::ZhCn => output_line!(
+            "已回退到上一次预设备份（当前 {} 个自定义预设）",
+            restored.presets.len()
+        ),
+        Language::EnUs => output_line!(
+            "Rolled back to previous preset backup ({} user preset(s))",
+            restored.presets.len()
+        ),
+    }
+    0
 }
 
 fn command_restore(all: bool, partial: bool, yes: bool, settings: &Config) -> i32 {
@@ -3103,6 +4197,7 @@ mod tests {
             Some("gui"),
             Some("help"),
             Some("history"),
+            Some("preset"),
             Some("rename"),
             Some("restore"),
             Some("version"),
@@ -3118,5 +4213,75 @@ mod tests {
         assert!(help_text_en(None).unwrap().contains("--debug"));
         assert!(help_text_en(Some("gui")).unwrap().contains("--debug"));
         assert!(help_text_en(Some("rename")).unwrap().contains("--debug"));
+        assert!(help_text_en(Some("rename")).unwrap().contains("--preset"));
+        assert!(help_text_en(Some("preset")).unwrap().contains("rollback"));
+    }
+
+    #[test]
+    fn cli_surface_parses_preset_subcommands_and_rename_preset() {
+        let Command::Rename(args) = Cli::try_parse_from([
+            "onomedit",
+            "rename",
+            "a.txt",
+            "--preset",
+            "space_to_hyphen_lower",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        assert_eq!(args.preset.as_deref(), Some("space_to_hyphen_lower"));
+
+        assert!(Cli::try_parse_from(["onomedit", "preset"]).is_ok());
+        assert!(Cli::try_parse_from(["onomedit", "preset", "--favorites"]).is_ok());
+        assert!(Cli::try_parse_from(["onomedit", "preset", "list", "--favorites"]).is_ok());
+        assert!(Cli::try_parse_from(["onomedit", "preset", "show", "seq_suffix"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["onomedit", "preset", "apply", "seq_suffix", "--replace"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "onomedit",
+                "preset",
+                "save",
+                "My preset",
+                "--description",
+                "Desc",
+                "--favorite",
+                "--enabled-only",
+                "--overwrite",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["onomedit", "preset", "favorite", "seq_suffix", "--off"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["onomedit", "preset", "delete", "foo", "--yes"]).is_ok());
+        assert!(Cli::try_parse_from(["onomedit", "preset", "import", "in.json"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "onomedit",
+                "preset",
+                "export",
+                "out.json",
+                "--preset",
+                "seq_suffix"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["onomedit", "preset", "rollback", "--yes"]).is_ok());
+
+        let missing_preset = compatible_parse_error(&[
+            OsString::from("rename"),
+            OsString::from("--preset"),
+            OsString::from("--debug"),
+            OsString::from("seq_suffix"),
+        ])
+        .unwrap();
+        assert!(
+            missing_preset.contains("argument --preset: expected one argument"),
+            "{missing_preset}"
+        );
     }
 }

@@ -10,6 +10,7 @@ pub mod model;
 mod native_move;
 pub mod path;
 pub mod pipeline;
+pub mod presets;
 pub mod rules;
 pub mod safe_name;
 pub mod template;

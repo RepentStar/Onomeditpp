@@ -245,7 +245,7 @@ pub fn load() -> Config {
     load_from(&config_path())
 }
 
-fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+pub(crate) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
@@ -390,6 +390,10 @@ pub fn save_to(config: &Config, path: &Path) -> Result<(), ConfigError> {
 }
 
 fn lock_config(path: &Path) -> Result<crate::native_move::LockedFile, ConfigError> {
+    lock_json_file(path).map_err(Into::into)
+}
+
+pub(crate) fn lock_json_file(path: &Path) -> std::io::Result<crate::native_move::LockedFile> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -434,10 +438,29 @@ fn lock_config(path: &Path) -> Result<crate::native_move::LockedFile, ConfigErro
                     started.elapsed().as_millis(),
                     error
                 );
-                return Err(error.into());
+                return Err(error);
             }
         }
     }
+}
+
+pub(crate) fn write_bytes_atomically(
+    path: &Path,
+    prefix: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempfile_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn document_value(config: &Config) -> Result<Value, ConfigError> {
@@ -474,21 +497,9 @@ fn unknown_fields(raw: &Value, modeled: &Value) -> Option<Value> {
 }
 
 fn save_unlocked(config: &Config, path: &Path) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let mut json = serde_json::to_string_pretty(&document_value(config)?)?;
     json.push('\n');
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".onomedit-config-")
-        .tempfile_in(parent)?;
-    temporary.write_all(json.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
+    write_bytes_atomically(path, ".onomedit-config-", json.as_bytes())?;
     crate::debug_event!(
         "core.config",
         "save_unlocked path={:?} bytes={}",

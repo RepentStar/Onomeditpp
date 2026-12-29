@@ -25,6 +25,7 @@ _onomedit()
             --path-type) COMPREPLY=( $(compgen -W "@@PATH_TYPES@@" -- "$cur") ); return 0 ;;
             --sort-by) COMPREPLY=( $(compgen -W "@@SORT_KEYS@@" -- "$cur") ); return 0 ;;
             --exclude) COMPREPLY=( $(compgen -W "@@EXCLUDE_TYPES@@" -- "$cur") ); return 0 ;;
+            --preset) COMPREPLY=( $(compgen -W "@@BUILTIN_PRESETS@@" -- "$cur") ); return 0 ;;
             *) ;;
         esac
         if [[ "$cur" != -* ]]; then
@@ -38,6 +39,11 @@ _onomedit()
                 fi
             done
         fi
+    elif [ "$cmd" = "preset" ] && [ "$sub_cword" -ge 1 ]; then
+        case "$prev" in
+            --preset) COMPREPLY=( $(compgen -W "@@BUILTIN_PRESETS@@" -- "$cur") ); return 0 ;;
+            *) ;;
+        esac
     fi
 
     local comps=""
@@ -59,7 +65,26 @@ _onomedit()
 
         case "$cmd" in
         rename)
-            comps="--dry-run --no-editor --no-gitignore --absolute --multi-tab --reverse -r --recursive --timeout --depth --sort-by --exclude --path-type --debug"
+            comps="--dry-run --no-editor --no-gitignore --absolute --multi-tab --reverse -r --recursive --timeout --depth --sort-by --exclude --path-type --preset --debug"
+            ;;
+
+        preset)
+            if [ "$pos_count" -eq 0 ]; then
+                comps="list show apply save favorite delete import export rollback --favorites --debug"
+            else
+                case "$arg1" in
+                    list) comps="--favorites --debug" ;;
+                    show) comps="@@BUILTIN_PRESETS@@ --debug" ;;
+                    apply) comps="@@BUILTIN_PRESETS@@ --replace --debug" ;;
+                    save) comps="--description --favorite --enabled-only --overwrite --debug" ;;
+                    favorite) comps="@@BUILTIN_PRESETS@@ --off --debug" ;;
+                    delete) comps="--yes --debug" ;;
+                    import) comps="--debug" ;;
+                    export) comps="--preset --debug" ;;
+                    rollback) comps="--yes --debug" ;;
+                    *) comps="--debug" ;;
+                esac
+            fi
             ;;
 
         restore)
@@ -135,6 +160,7 @@ _onomedit() {
         'gui:启动图形界面'
         'help:显示帮助信息'
         'history:查看重命名日志'
+        'preset:管理自动规则预设与收藏'
         'rename:编辑器模式批量重命名'
         'restore:恢复重命名'
         'version:版本信息'
@@ -178,7 +204,86 @@ _onomedit() {
                 '--path-type=[路径类型]:类型:(@@PATH_TYPES@@)' \
                 '--sort-by=[重命名顺序]:键:(@@SORT_KEYS@@)' \
                 '*--exclude=[排除类型]:类型:(@@EXCLUDE_TYPES@@)' \
+                '--preset=[临时应用自动规则预设]:预设:(@@BUILTIN_PRESETS@@)' \
                 '*:文件:_files'
+            ;;
+        preset)
+            local -a preset_actions
+            preset_actions=(
+                'list:列出预设'
+                'show:查看预设详情'
+                'apply:应用预设到配置'
+                'save:保存当前规则为预设'
+                'favorite:收藏或取消收藏预设'
+                'delete:删除自定义预设'
+                'import:从 JSON 文件导入预设'
+                'export:导出预设到 JSON 文件'
+                'rollback:回退到上一次预设备份'
+            )
+            if (( ${#pos_words} == 0 )); then
+                if [[ "$words[CURRENT]" == -* ]]; then
+                    _arguments -s '--debug[启用调试日志]' '--favorites[仅显示收藏预设]'
+                else
+                    _describe -t actions 'preset 操作' preset_actions
+                fi
+            else
+                case "${pos_words[1]}" in
+                    list)
+                        _arguments -s '--debug[启用调试日志]' '--favorites[仅显示收藏预设]'
+                        ;;
+                    show)
+                        if [[ "$words[CURRENT]" == -* ]]; then
+                            _arguments -s '--debug[启用调试日志]'
+                        elif (( ${#pos_words} == 1 )); then
+                            _values '预设' @@BUILTIN_PRESETS@@
+                        fi
+                        ;;
+                    apply)
+                        if [[ "$words[CURRENT]" == -* ]]; then
+                            _arguments -s '--debug[启用调试日志]' '--replace[替换现有自动规则]'
+                        elif (( ${#pos_words} == 1 )); then
+                            _values '预设' @@BUILTIN_PRESETS@@
+                        fi
+                        ;;
+                    save)
+                        _arguments -s \
+                            '--debug[启用调试日志]' \
+                            '--description=[预设说明]:说明' \
+                            '--favorite[同时加入收藏]' \
+                            '--enabled-only[仅保存已启用的规则]' \
+                            '--overwrite[覆盖同名预设]'
+                        ;;
+                    favorite)
+                        if [[ "$words[CURRENT]" == -* ]]; then
+                            _arguments -s '--debug[启用调试日志]' '--off[取消收藏]'
+                        elif (( ${#pos_words} == 1 )); then
+                            _values '预设' @@BUILTIN_PRESETS@@
+                        fi
+                        ;;
+                    delete)
+                        _arguments -s '--debug[启用调试日志]' '--yes[跳过删除确认]'
+                        ;;
+                    import)
+                        if [[ "$words[CURRENT]" == -* ]]; then
+                            _arguments -s '--debug[启用调试日志]'
+                        elif (( ${#pos_words} == 1 )); then
+                            _files
+                        fi
+                        ;;
+                    export)
+                        if [[ "$words[CURRENT-1]" == "--preset" ]]; then
+                            _values '预设' @@BUILTIN_PRESETS@@
+                        elif [[ "$words[CURRENT]" == -* ]]; then
+                            _arguments -s '--debug[启用调试日志]' '--preset=[指定导出的预设]:预设:(@@BUILTIN_PRESETS@@)'
+                        elif (( ${#pos_words} == 1 )); then
+                            _files
+                        fi
+                        ;;
+                    rollback)
+                        _arguments -s '--debug[启用调试日志]' '--yes[跳过回退确认]'
+                        ;;
+                esac
+            fi
             ;;
         restore)
             _arguments -s '--debug[启用调试日志]' '--all[恢复全部历史]' '--partial[编辑器筛选日志行]' '--yes[跳过恢复确认]'
@@ -222,7 +327,7 @@ _onomedit() {
             if [[ "$words[CURRENT]" == -* ]]; then
                 _arguments -s '--debug[启用调试日志]'
             elif (( ${#pos_words} == 0 )); then
-                _values 'topic' completion config gui help history rename restore version
+                _values 'topic' completion config gui help history preset rename restore version
             fi
             ;;
         gui|version)
@@ -269,6 +374,7 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
         '--path-type' = 'full','name','stem','ext'
         '--sort-by'   = 'default','name','path','mtime','ctime','size'
         '--exclude'   = 'f','file','d','dir','l','link','r','readonly','h','hidden','s','system'
+        '--preset'    = '@@BUILTIN_PRESETS@@'.Split(' ')
     }
 
     $last = if ($prevIdx -ge 0) { $tokens[$prevIdx] } else { '' }
@@ -293,7 +399,7 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
             ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
         return
     }
-    if ($cmd -eq 'rename' -and $valueMap.ContainsKey($last) -and -not $wordToComplete.StartsWith('-')) {
+    if (($cmd -eq 'rename' -or ($cmd -eq 'preset' -and $last -eq '--preset')) -and $valueMap.ContainsKey($last) -and -not $wordToComplete.StartsWith('-')) {
         $valueMap[$last] | Where-Object { $_ -like "$wordToComplete*" } |
             ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
         return
@@ -304,7 +410,25 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
         '' { $candidates = $cmds + '--debug' }
         'rename' {
             $candidates = '--dry-run','--no-editor','--no-gitignore','--absolute','--multi-tab','--reverse','-r','--recursive',
-                '--timeout','--depth','--sort-by','--exclude','--path-type','--debug'
+                '--timeout','--depth','--sort-by','--exclude','--path-type','--preset','--debug'
+        }
+        'preset' {
+            if ($posArgs.Count -eq 0) {
+                $candidates = 'list','show','apply','save','favorite','delete','import','export','rollback','--favorites','--debug'
+            } else {
+                switch ($posArgs[0]) {
+                    'list'     { $candidates = '--favorites','--debug' }
+                    'show'     { $candidates = '@@BUILTIN_PRESETS@@'.Split(' ') + @('--debug') }
+                    'apply'    { $candidates = '@@BUILTIN_PRESETS@@'.Split(' ') + @('--replace','--debug') }
+                    'save'     { $candidates = '--description','--favorite','--enabled-only','--overwrite','--debug' }
+                    'favorite' { $candidates = '@@BUILTIN_PRESETS@@'.Split(' ') + @('--off','--debug') }
+                    'delete'   { $candidates = '--yes','--debug' }
+                    'import'   { $candidates = @('--debug') }
+                    'export'   { $candidates = '--preset','--debug' }
+                    'rollback' { $candidates = '--yes','--debug' }
+                    default    { $candidates = @('--debug') }
+                }
+            }
         }
         'restore' { $candidates = '--all','--partial','--yes','--debug' }
         'history' {
@@ -346,6 +470,7 @@ complete -c onomedit -f -n '__fish_use_subcommand' -a 'config'
 complete -c onomedit -f -n '__fish_use_subcommand' -a 'gui'
 complete -c onomedit -f -n '__fish_use_subcommand' -a 'help'
 complete -c onomedit -f -n '__fish_use_subcommand' -a 'history'
+complete -c onomedit -f -n '__fish_use_subcommand' -a 'preset'
 complete -c onomedit -f -n '__fish_use_subcommand' -a 'rename'
 complete -c onomedit -f -n '__fish_use_subcommand' -a 'restore'
 complete -c onomedit -f -n '__fish_use_subcommand' -a 'version'
@@ -363,6 +488,31 @@ complete -c onomedit -n '__fish_seen_subcommand_from rename' -l sort-by -x -a 'd
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l exclude -x -a 'f file d dir l link r readonly h hidden s system' -d 'exclude'
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l timeout -r -d 'timeout'
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l depth -r -d 'depth'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l preset -x -a '@@BUILTIN_PRESETS@@' -d '临时应用自动规则预设'
+
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and not __fish_seen_subcommand_from list show apply save favorite delete import export rollback' -l favorites -d '仅显示收藏预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'list' -d '列出预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'show' -d '查看预设详情'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'apply' -d '应用预设到配置'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'save' -d '保存当前规则为预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'favorite' -d '收藏或取消收藏预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'delete' -d '删除自定义预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'import' -d '从 JSON 文件导入预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'export' -d '导出预设到 JSON 文件'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'rollback' -d '回退到上一次预设备份'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from list' -l favorites -d '仅显示收藏预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from show' -a '@@BUILTIN_PRESETS@@' -d '内置预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from apply' -l replace -d '替换现有自动规则'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from apply' -a '@@BUILTIN_PRESETS@@' -d '内置预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from save' -l description -r -d '预设说明'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from save' -l favorite -d '同时加入收藏'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from save' -l enabled-only -d '仅保存已启用的规则'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from save' -l overwrite -d '覆盖同名预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from favorite' -l off -d '取消收藏'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from favorite' -a '@@BUILTIN_PRESETS@@' -d '内置预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from delete' -l yes -d '跳过删除确认'
+complete -c onomedit -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from export' -l preset -x -a '@@BUILTIN_PRESETS@@' -d '指定导出的预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from rollback' -l yes -d '跳过回退确认'
 
 complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l all -d '--all'
 complete -c onomedit -f -n '__fish_seen_subcommand_from restore' -l partial -d '--partial'
@@ -376,7 +526,7 @@ complete -c onomedit -f -n '__fish_seen_subcommand_from config; and __fish_is_nt
 complete -c onomedit -f -n '__fish_seen_subcommand_from config; and __fish_seen_subcommand_from set; and __fish_is_nth_token 3' -a '@@CONFIG_KEYS@@'
 complete -c onomedit -f -n '__fish_seen_subcommand_from config; and __fish_seen_subcommand_from set; and __fish_seen_subcommand_from language; and __fish_is_nth_token 4' -a 'zh-CN en-US'
 complete -c onomedit -f -n '__fish_seen_subcommand_from completion; and __fish_is_nth_token 2' -a 'bash zsh pwsh fish psc'
-complete -c onomedit -f -n '__fish_seen_subcommand_from help; and __fish_is_nth_token 2' -a 'completion config gui help history rename restore version'
+complete -c onomedit -f -n '__fish_seen_subcommand_from help; and __fish_is_nth_token 2' -a 'completion config gui help history preset rename restore version'
 "#;
 
 const PSC: &str = r#"# PSCompletions completion for onomedit
@@ -420,10 +570,13 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
         @{ name='gui'; tip='启动图形界面' }
         @{ name='help'; tip='显示帮助信息' }
         @{ name='history'; tip='查看重命名日志' }
+        @{ name='preset'; tip='管理自动规则预设与收藏' }
         @{ name='rename'; tip='编辑器模式批量重命名' }
         @{ name='restore'; tip='恢复重命名' }
         @{ name='version'; tip='版本信息' }
     )
+
+    $builtinPresets = @('@@BUILTIN_PRESETS@@'.Split(' ') | ForEach-Object { @{ name=$_; tip='内置预设' } })
 
     # 值型选项 -> 取值候选（带 tip）
     $valueMap = @{
@@ -455,6 +608,7 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
             @{ name='s'; tip='系统' },
             @{ name='system'; tip='系统' }
         )
+        '--preset' = $builtinPresets
     }
 
     # rename 子命令的选项候选（带 tip）；布尔选项与值型选项
@@ -472,6 +626,7 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
         @{ name='--sort-by'; tip='重命名顺序' }
         @{ name='--exclude'; tip='排除的类型' }
         @{ name='--path-type'; tip='路径类型' }
+        @{ name='--preset'; tip='临时应用自动规则预设' }
         $debugOpt
     )
 
@@ -503,7 +658,7 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
         }
         return
     }
-    if ($cmd -eq 'rename' -and $valueMap.ContainsKey($last) -and -not $wordToComplete.StartsWith('-')) {
+    if (($cmd -eq 'rename' -or ($cmd -eq 'preset' -and $last -eq '--preset')) -and $valueMap.ContainsKey($last) -and -not $wordToComplete.StartsWith('-')) {
         $valueMap[$last] | Where-Object { $_.name -like "$wordToComplete*" } |
             ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.name, $_.name, 'ParameterValue', $_.tip) }
         return
@@ -513,6 +668,44 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
     switch ($cmd) {
         ''           { $candidates = $commands + @($debugOpt) }
         'rename'     { $candidates = $renameOpts }
+        'preset'     {
+            if ($posArgs.Count -eq 0) {
+                $candidates = @(
+                    @{ name='list'; tip='列出预设' }
+                    @{ name='show'; tip='查看预设详情' }
+                    @{ name='apply'; tip='应用预设到配置' }
+                    @{ name='save'; tip='保存当前规则为预设' }
+                    @{ name='favorite'; tip='收藏或取消收藏预设' }
+                    @{ name='delete'; tip='删除自定义预设' }
+                    @{ name='import'; tip='从 JSON 文件导入预设' }
+                    @{ name='export'; tip='导出预设到 JSON 文件' }
+                    @{ name='rollback'; tip='回退到上一次预设备份' }
+                    @{ name='--favorites'; tip='仅显示收藏预设' }
+                    $debugOpt
+                )
+            } else {
+                switch ($posArgs[0]) {
+                    'list'     { $candidates = @(@{ name='--favorites'; tip='仅显示收藏预设' }, $debugOpt) }
+                    'show'     { $candidates = $builtinPresets + @($debugOpt) }
+                    'apply'    { $candidates = $builtinPresets + @(@{ name='--replace'; tip='替换现有自动规则' }, $debugOpt) }
+                    'save'     {
+                        $candidates = @(
+                            @{ name='--description'; tip='预设说明' }
+                            @{ name='--favorite'; tip='同时加入收藏' }
+                            @{ name='--enabled-only'; tip='仅保存已启用的规则' }
+                            @{ name='--overwrite'; tip='覆盖同名预设' }
+                            $debugOpt
+                        )
+                    }
+                    'favorite' { $candidates = $builtinPresets + @(@{ name='--off'; tip='取消收藏' }, $debugOpt) }
+                    'delete'   { $candidates = @(@{ name='--yes'; tip='跳过删除确认' }, $debugOpt) }
+                    'import'   { $candidates = @($debugOpt) }
+                    'export'   { $candidates = @(@{ name='--preset'; tip='指定导出的预设' }, $debugOpt) }
+                    'rollback' { $candidates = @(@{ name='--yes'; tip='跳过回退确认' }, $debugOpt) }
+                    default    { $candidates = @($debugOpt) }
+                }
+            }
+        }
         'restore'    { $candidates = @(@{ name='--all'; tip='恢复全部历史' }, @{ name='--partial'; tip='用编辑器筛选日志行' }, @{ name='--yes'; tip='跳过恢复确认' }, $debugOpt) }
         'history'    {
             if ($posArgs.Count -gt 0 -and $posArgs[0] -eq 'clear') {
@@ -734,6 +927,43 @@ const EN_REPLACEMENTS: &[(&str, &str)] = &[
     ("系统", "System"),
     ("递归匹配通配符", "Match globs recursively"),
     ("启用调试日志", "Enable debug logging"),
+    (
+        "管理自动规则预设与收藏",
+        "Manage auto-rule presets and favorites",
+    ),
+    (
+        "临时应用自动规则预设",
+        "Temporarily apply an auto-rule preset",
+    ),
+    ("preset 操作", "preset actions"),
+    ("列出预设", "List presets"),
+    ("查看预设详情", "Show preset details"),
+    ("应用预设到配置", "Apply a preset to configuration"),
+    ("保存当前规则为预设", "Save current rules as a preset"),
+    ("收藏或取消收藏预设", "Favorite or unfavorite a preset"),
+    ("删除自定义预设", "Delete a user preset"),
+    ("从 JSON 文件导入预设", "Import presets from a JSON file"),
+    ("导出预设到 JSON 文件", "Export presets to a JSON file"),
+    (
+        "回退到上一次预设备份",
+        "Roll back to previous preset backup",
+    ),
+    ("仅显示收藏预设", "Show only favorite presets"),
+    ("替换现有自动规则", "Replace existing auto rules"),
+    ("预设说明", "Preset description"),
+    ("同时加入收藏", "Also mark as favorite"),
+    ("仅保存已启用的规则", "Save only enabled rules"),
+    (
+        "覆盖同名预设",
+        "Overwrite existing preset with the same name",
+    ),
+    ("取消收藏", "Remove from favorites"),
+    ("跳过删除确认", "Skip delete confirmation"),
+    ("指定导出的预设", "Preset to export"),
+    ("跳过回退确认", "Skip rollback confirmation"),
+    ("内置预设", "Built-in preset"),
+    ("预设", "preset"),
+    ("说明", "description"),
 ];
 
 pub fn generate(shell: &str) -> Option<String> {
@@ -749,6 +979,14 @@ pub(crate) fn generate_for_language(shell: &str, language: Language) -> Option<S
         "psc" => Some(PSC.to_owned()),
         _ => None,
     }?;
+    let builtin_presets = onomedit_core::presets::builtin_preset_ids()
+        .iter()
+        .map(|id| {
+            id.strip_prefix(onomedit_core::presets::BUILTIN_PREFIX)
+                .unwrap_or(id)
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     let script = script
         .replace("@@COMMANDS@@", &crate::cli::command_names().join(" "))
         .replace("@@CONFIG_KEYS@@", &onomedit_core::config::keys().join(" "))
@@ -763,7 +1001,8 @@ pub(crate) fn generate_for_language(shell: &str, language: Language) -> Option<S
         .replace(
             "@@EXCLUDE_TYPES@@",
             &onomedit_core::config::EXCLUDE_CHOICES.join(" "),
-        );
+        )
+        .replace("@@BUILTIN_PRESETS@@", &builtin_presets);
     if language == Language::ZhCn {
         return Some(script);
     }
@@ -784,21 +1023,27 @@ mod tests {
     fn every_shell_contains_contract_surface() {
         for shell in SHELLS {
             let script = generate_for_language(shell, Language::ZhCn).unwrap();
-            for command in
-                "completion config gui help history rename restore version".split_whitespace()
+            for command in "completion config gui help history preset rename restore version"
+                .split_whitespace()
             {
                 assert!(script.contains(command), "{shell} omitted {command}");
             }
             assert!(script.contains("--yes"), "{shell} omitted --yes");
             assert!(script.contains("clear"), "{shell} omitted history clear");
+            assert!(
+                script.contains("space_to_hyphen_lower"),
+                "{shell} omitted built-in preset completion"
+            );
             assert!(!script.as_bytes().windows(2).any(|bytes| bytes == b"\r\n"));
             if shell == "fish" {
                 assert!(script.contains("-l debug"), "{shell} omitted -l debug");
+                assert!(script.contains("-l preset"), "{shell} omitted -l preset");
                 assert!(script.contains("-l recursive"));
                 assert!(script.contains("-l absolute"));
                 assert!(script.contains("-s r "));
             } else {
                 assert!(script.contains("--debug"), "{shell} omitted --debug");
+                assert!(script.contains("--preset"), "{shell} omitted --preset");
                 assert!(
                     script.contains("--recursive"),
                     "{shell} omitted --recursive"
@@ -812,7 +1057,9 @@ mod tests {
         assert!(bash.contains("comps=\"--yes --debug\""));
         assert!(bash.contains("comps=\"--all clear --debug\""));
         assert!(bash.contains("gui|version)"));
-        assert!(bash.contains("--timeout --depth --sort-by --exclude --path-type --debug"));
+        assert!(
+            bash.contains("--timeout --depth --sort-by --exclude --path-type --preset --debug")
+        );
         assert!(!bash.contains("--path-type="));
         assert!(bash.contains(
             "complete -o default -F _onomedit onomedit onomedit.exe onomedit-cli onomedit-cli.exe"

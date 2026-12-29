@@ -11,14 +11,15 @@ use onomedit_core::path::PathType;
 use onomedit_core::pipeline::{
     IdentitySnapshot, RenamePair, RenamePipeline, RenameResult, Renamer, restore_snapshot,
 };
+use onomedit_core::presets::{self, DuplicatePolicy, PresetSource};
 use onomedit_core::rules::Rule;
 use onomedit_platform::editor;
 
 use crate::i18n::{ALL_LANGUAGES, Language};
 
 use super::state::{
-    AddBaseline, ConfirmationState, Operation, PendingAddStatus, QuickEditState, RulesDraft,
-    SettingsDraft, View, WorkerEvent,
+    AddBaseline, ConfirmationState, MAX_RULES_UNDO_STEPS, Operation, PendingAddStatus,
+    PresetFilter, QuickEditState, RulesDraft, SavePresetForm, SettingsDraft, View, WorkerEvent,
 };
 use super::theme::ThemeMode;
 use super::{
@@ -2277,7 +2278,7 @@ fn rules_editor_saves_rules_atomically_and_preserves_unknown_fields() {
         replace: "-".into(),
         ..Rule::default()
     });
-    app.save_rules_to(draft, &config_path);
+    app.save_rules_to(*draft, &config_path);
     assert!(matches!(app.view, View::Main));
     assert_eq!(app.status, "规则已保存");
     assert_eq!(app.config.auto_rules.len(), 1);
@@ -2321,7 +2322,7 @@ fn all_refactored_views_render_cleanly_in_dark_and_light_modes() {
         });
 
         // Rules view
-        app.view = View::Rules(RulesDraft::new(&app.config));
+        app.view = View::Rules(Box::new(RulesDraft::new(&app.config)));
         let _ = context.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 app.show_rules(ctx, ui, &palette);
@@ -2559,5 +2560,641 @@ fn mini_viewport_threshold_and_mini_views_render_cleanly() {
                 app.show_settings(ctx, ui, &palette);
             });
         });
+    }
+}
+
+// --- Auto-Rules Presets & Favorites GUI tests ---
+
+fn render_rules_texts(
+    context: &egui::Context,
+    app: &mut OnomeditApp,
+    size: [f32; 2],
+) -> Vec<String> {
+    let palette = app.palette();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(size[0], size[1]),
+        )),
+        ..Default::default()
+    };
+    // Run two frames so egui settles TopBottomPanel::bottom measured height on a fresh context.
+    let _ = context.run(input.clone(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            app.show_rules(ctx, ui, &palette);
+        });
+    });
+    let output = context.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            app.show_rules(ctx, ui, &palette);
+        });
+    });
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn open_rules_loads_seven_builtins_without_creating_presets_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let presets_path = dir.path().join("rule_presets.json");
+    fs::write(&config_path, r#"{"editor":"notepad","auto_rules":[]}"#).unwrap();
+
+    let mut app = test_app();
+    app.busy = false;
+    app.open_rules_with_presets(&config_path, &presets_path);
+
+    let View::Rules(draft) = &app.view else {
+        panic!("expected rules view");
+    };
+    let entries = draft.preset_store.all_entries("zh-CN");
+    assert_eq!(entries.len(), 7);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.source == PresetSource::Builtin)
+    );
+    assert!(!draft.has_previous_backup);
+    assert!(draft.preset_panel_open);
+    assert_eq!(draft.preset_filter, PresetFilter::All);
+    assert!(
+        !presets_path.exists(),
+        "opening rules view must not create rule_presets.json on disk"
+    );
+}
+
+#[test]
+fn applying_builtin_preset_updates_draft_and_preview_without_touching_config_and_supports_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let presets_path = dir.path().join("rule_presets.json");
+    let initial_config_json = r#"{"editor":"notepad","apply_rules":true,"enable_auto_rules":true,"auto_rules":[{"scope":"stem","kind":"replace","find":"draft","replace":"final","enabled":true}]}"#;
+    fs::write(&config_path, initial_config_json).unwrap();
+    let original_bytes = fs::read(&config_path).unwrap();
+
+    let mut app = test_app();
+    app.busy = false;
+    app.open_rules_with_presets(&config_path, &presets_path);
+
+    let space_lower = presets::builtin_presets("zh-CN")
+        .into_iter()
+        .find(|preset| preset.id == "builtin.space_to_hyphen_lower")
+        .unwrap();
+    let lower_ext = presets::builtin_presets("zh-CN")
+        .into_iter()
+        .find(|preset| preset.id == "builtin.lowercase_ext")
+        .unwrap();
+
+    // Append built-in preset rules
+    {
+        let View::Rules(draft) = &mut app.view else {
+            panic!("expected rules view");
+        };
+        assert_eq!(draft.config.auto_rules.len(), 1);
+        draft.apply_preset(&space_lower.rules, false);
+        assert_eq!(draft.config.auto_rules.len(), 3);
+        assert_eq!(draft.undo_stack.len(), 1);
+    }
+
+    // Live preview reflects appended rules ("My Photo 01.JPG" -> "my-photo-01.JPG")
+    let context = egui::Context::default();
+    let texts = render_rules_texts(&context, &mut app, [1020.0, 690.0]);
+    assert!(
+        texts.iter().any(|t| t == "my-photo-01.JPG"),
+        "live preview should reflect appended rules: {texts:?}"
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), original_bytes);
+
+    // Replace with another built-in preset ("My Photo 01.JPG" -> "My Photo 01.jpg")
+    {
+        let View::Rules(draft) = &mut app.view else {
+            panic!("expected rules view");
+        };
+        draft.apply_preset(&lower_ext.rules, true);
+        assert_eq!(draft.config.auto_rules.len(), 1);
+        assert_eq!(draft.undo_stack.len(), 2);
+    }
+    let texts = render_rules_texts(&context, &mut app, [1020.0, 690.0]);
+    assert!(
+        texts.iter().any(|t| t == "My Photo 01.jpg"),
+        "live preview should reflect replaced rules: {texts:?}"
+    );
+
+    // Undo restores previous 3-rule state, then initial 1-rule state
+    {
+        let View::Rules(draft) = &mut app.view else {
+            panic!("expected rules view");
+        };
+        assert!(draft.undo_last_apply());
+        assert_eq!(draft.config.auto_rules.len(), 3);
+        assert!(draft.undo_last_apply());
+        assert_eq!(draft.config.auto_rules.len(), 1);
+        assert_eq!(draft.config.auto_rules, draft.initial_rules);
+        assert!(!draft.undo_last_apply());
+
+        // Clear all + restore initial + bounded undo cap
+        assert!(draft.clear_all_rules());
+        assert!(draft.config.auto_rules.is_empty());
+        assert!(draft.restore_initial_rules());
+        assert_eq!(draft.config.auto_rules, draft.initial_rules);
+
+        for idx in 0..(MAX_RULES_UNDO_STEPS + 5) {
+            draft.apply_preset(
+                &[Rule {
+                    scope: PathType::Stem,
+                    kind: "replace".into(),
+                    find: format!("k{idx}"),
+                    replace: "v".into(),
+                    ..Rule::default()
+                }],
+                true,
+            );
+        }
+        assert_eq!(draft.undo_stack.len(), MAX_RULES_UNDO_STEPS);
+    }
+
+    // Cancel discards all unsaved changes and never writes config.json
+    app.view = View::Main;
+    assert_eq!(fs::read(&config_path).unwrap(), original_bytes);
+    assert!(!presets_path.exists());
+}
+
+#[test]
+fn saving_user_preset_handles_enabled_only_and_duplicate_conflict_policies_without_touching_config()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let presets_path = dir.path().join("rule_presets.json");
+    fs::write(&config_path, r#"{"editor":"notepad","auto_rules":[]}"#).unwrap();
+    let original_config_bytes = fs::read(&config_path).unwrap();
+
+    let mut app = test_app();
+    app.busy = false;
+    app.open_rules_with_presets(&config_path, &presets_path);
+
+    let rule_enabled = Rule {
+        scope: PathType::Stem,
+        kind: "replace".into(),
+        find: "IMG_".into(),
+        replace: "trip_".into(),
+        enabled: true,
+        ..Rule::default()
+    };
+    let rule_disabled = Rule {
+        scope: PathType::Ext,
+        kind: "convert".into(),
+        convert: "lower".into(),
+        enabled: false,
+        ..Rule::default()
+    };
+
+    {
+        let View::Rules(draft) = &mut app.view else {
+            panic!("expected rules view");
+        };
+        draft.config.auto_rules = vec![rule_enabled.clone(), rule_disabled.clone()];
+        draft.save_preset_modal = Some(SavePresetForm {
+            name: "照片整理".into(),
+            description: "仅保留启用规则".into(),
+            favorite: true,
+            enabled_only: true,
+            duplicate_conflict: false,
+        });
+    }
+
+    app.save_current_as_preset(DuplicatePolicy::Reject);
+
+    assert_eq!(fs::read(&config_path).unwrap(), original_config_bytes);
+    assert!(presets_path.exists());
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert!(draft.save_preset_modal.is_none());
+        assert_eq!(draft.preset_store.presets.len(), 1);
+        assert_eq!(draft.preset_store.presets[0].name, "照片整理");
+        assert!(draft.preset_store.presets[0].favorite);
+        assert_eq!(draft.preset_store.presets[0].rules, vec![rule_enabled]);
+        assert!(!draft.has_previous_backup);
+    }
+
+    // Submitting a duplicate name with Reject triggers conflict instead of overwriting
+    let new_rule = Rule {
+        scope: PathType::Stem,
+        kind: "convert".into(),
+        convert: "upper".into(),
+        enabled: true,
+        ..Rule::default()
+    };
+    {
+        let View::Rules(draft) = &mut app.view else {
+            panic!("expected rules view");
+        };
+        draft.config.auto_rules = vec![new_rule.clone()];
+        draft.save_preset_modal = Some(SavePresetForm {
+            name: "照片整理".into(),
+            description: "新版本".into(),
+            favorite: false,
+            enabled_only: false,
+            duplicate_conflict: false,
+        });
+    }
+
+    app.save_current_as_preset(DuplicatePolicy::Reject);
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert!(
+            draft
+                .save_preset_modal
+                .as_ref()
+                .is_some_and(|form| form.duplicate_conflict),
+            "duplicate name must set duplicate_conflict=true"
+        );
+        assert_eq!(draft.preset_store.presets.len(), 1);
+    }
+
+    // Choosing SaveCopy creates "照片整理 (2)" and preserves original
+    app.save_current_as_preset(DuplicatePolicy::SaveCopy);
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert!(draft.save_preset_modal.is_none());
+        assert_eq!(draft.preset_store.presets.len(), 2);
+        assert_eq!(draft.preset_store.presets[0].name, "照片整理");
+        assert_eq!(draft.preset_store.presets[1].name, "照片整理 (2)");
+        assert_eq!(draft.preset_store.presets[1].rules, vec![new_rule.clone()]);
+    }
+
+    // Choosing Overwrite updates original in place and writes .prev backup
+    {
+        let View::Rules(draft) = &mut app.view else {
+            panic!("expected rules view");
+        };
+        draft.save_preset_modal = Some(SavePresetForm {
+            name: "照片整理".into(),
+            description: "覆盖后的说明".into(),
+            favorite: false,
+            enabled_only: false,
+            duplicate_conflict: true,
+        });
+    }
+    app.save_current_as_preset(DuplicatePolicy::Overwrite);
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert!(draft.save_preset_modal.is_none());
+        assert_eq!(draft.preset_store.presets.len(), 2);
+        assert_eq!(draft.preset_store.presets[0].description, "覆盖后的说明");
+        assert_eq!(draft.preset_store.presets[0].rules, vec![new_rule]);
+        assert!(draft.has_previous_backup);
+        assert!(presets::previous_backup_path(&presets_path).exists());
+    }
+    assert_eq!(fs::read(&config_path).unwrap(), original_config_bytes);
+}
+
+#[test]
+fn toggling_favorite_persists_builtin_and_user_presets_without_touching_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let presets_path = dir.path().join("rule_presets.json");
+    fs::write(&config_path, r#"{"editor":"notepad"}"#).unwrap();
+    let original_config_bytes = fs::read(&config_path).unwrap();
+
+    let mut app = test_app();
+    app.busy = false;
+    app.open_rules_with_presets(&config_path, &presets_path);
+
+    // Toggle built-in favorite on
+    app.toggle_preset_favorite("builtin.url_decode");
+    assert!(presets_path.exists());
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert!(draft.preset_store.is_favorite("builtin.url_decode"));
+    }
+
+    // Save a user preset (not favorite) then toggle favorite on
+    {
+        let View::Rules(draft) = &mut app.view else {
+            panic!("expected rules view");
+        };
+        draft.config.auto_rules = vec![Rule {
+            scope: PathType::Stem,
+            kind: "convert".into(),
+            convert: "lower".into(),
+            ..Rule::default()
+        }];
+        draft.save_preset_modal = Some(SavePresetForm {
+            name: "Custom Fav".into(),
+            description: String::new(),
+            favorite: false,
+            enabled_only: false,
+            duplicate_conflict: false,
+        });
+    }
+    app.save_current_as_preset(DuplicatePolicy::Reject);
+    let user_id = {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        draft.preset_store.presets[0].id.clone()
+    };
+    app.toggle_preset_favorite(&user_id);
+
+    // Reload from disk and verify both persisted while config.json remained untouched
+    let reloaded = presets::try_load_from(&presets_path).unwrap();
+    assert!(reloaded.is_favorite("builtin.url_decode"));
+    assert!(reloaded.is_favorite(&user_id));
+    assert_eq!(fs::read(&config_path).unwrap(), original_config_bytes);
+}
+
+#[test]
+fn import_export_delete_rollback_and_external_change_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let presets_path = dir.path().join("rule_presets.json");
+    fs::write(&config_path, r#"{"editor":"notepad"}"#).unwrap();
+
+    let mut app = test_app();
+    app.busy = false;
+    app.open_rules_with_presets(&config_path, &presets_path);
+
+    // 1. Import bundle with regex warning
+    let bundle_path = dir.path().join("bundle.json");
+    fs::write(
+        &bundle_path,
+        r#"{"version":1,"presets":[{"name":"Shared","rules":[{"scope":"stem","kind":"regex","find":"(","replace":""}]}]}"#,
+    )
+    .unwrap();
+    app.import_presets_from_path(&bundle_path);
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert_eq!(draft.preset_store.presets.len(), 1);
+        assert_eq!(draft.preset_store.presets[0].name, "Shared");
+        assert!(draft.has_previous_backup);
+        let (notice, is_error) = draft.preset_notice.as_ref().unwrap();
+        assert!(!is_error);
+        assert!(notice.contains("无效正则警告"), "{notice}");
+    }
+
+    // 2. Import single preset with duplicate name -> saved as "Shared (2)"
+    let single_path = dir.path().join("single.json");
+    fs::write(
+        &single_path,
+        r#"{"name":"Shared","description":"copy","rules":[{"scope":"stem","kind":"replace","find":"a","replace":"b"}]}"#,
+    )
+    .unwrap();
+    app.import_presets_from_path(&single_path);
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert_eq!(draft.preset_store.presets.len(), 2);
+        assert_eq!(draft.preset_store.presets[1].name, "Shared (2)");
+        let (notice, is_error) = draft.preset_notice.as_ref().unwrap();
+        assert!(!is_error);
+        assert!(notice.contains("Shared -> Shared (2)"), "{notice}");
+    }
+
+    // 3. Import bare auto_rules array -> named after file stem
+    let bare_path = dir.path().join("camera_cleanup.json");
+    fs::write(
+        &bare_path,
+        r#"[{"scope":"ext","kind":"convert","convert":"lower"}]"#,
+    )
+    .unwrap();
+    app.import_presets_from_path(&bare_path);
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert_eq!(draft.preset_store.presets.len(), 3);
+        assert_eq!(draft.preset_store.presets[2].name, "camera_cleanup");
+    }
+
+    // 4. Export all user presets and single preset
+    let export_all = dir.path().join("export_all.json");
+    app.export_presets_to_path(&export_all, None);
+    let parsed_all =
+        presets::parse_import_bytes(&fs::read(&export_all).unwrap(), "fallback").unwrap();
+    assert_eq!(parsed_all.len(), 3);
+
+    let first_id = {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        draft.preset_store.presets[0].id.clone()
+    };
+    let export_one = dir.path().join("export_one.json");
+    app.export_presets_to_path(&export_one, Some(&first_id));
+    let parsed_one =
+        presets::parse_import_bytes(&fs::read(&export_one).unwrap(), "fallback").unwrap();
+    assert_eq!(parsed_one.len(), 1);
+    assert_eq!(parsed_one[0].name, "Shared");
+
+    // 5. Delete user preset creates .prev, rollback restores deleted preset
+    app.delete_user_preset(&first_id);
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert_eq!(draft.preset_store.presets.len(), 2);
+        assert!(draft.has_previous_backup);
+    }
+    app.rollback_preset_store();
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert_eq!(draft.preset_store.presets.len(), 3);
+        assert_eq!(draft.preset_store.presets[0].name, "Shared");
+    }
+
+    // 6. External modification sets preset_external_change and reload_presets recovers cleanly
+    let mut external = presets::try_load_from(&presets_path).unwrap();
+    external
+        .set_favorite("builtin.seq_suffix", true, "zh-CN")
+        .unwrap();
+    presets::commit_at(external, &presets_path, false).unwrap();
+
+    app.toggle_preset_favorite("builtin.url_decode");
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert!(draft.preset_external_change);
+        assert!(draft.preset_notice.as_ref().is_some_and(|(_, err)| *err));
+        assert!(!draft.preset_store.is_favorite("builtin.url_decode"));
+    }
+
+    app.reload_presets();
+    {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view");
+        };
+        assert!(!draft.preset_external_change);
+        assert!(draft.preset_store.is_favorite("builtin.seq_suffix"));
+    }
+}
+
+#[test]
+fn rules_view_with_presets_forms_and_confirmations_renders_cleanly_in_both_languages_and_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let presets_path = dir.path().join("rule_presets.json");
+    fs::write(&config_path, r#"{"editor":"notepad","auto_rules":[]}"#).unwrap();
+
+    for language in ALL_LANGUAGES {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for size in [
+                [1020.0, 690.0],
+                [760.0, 520.0],
+                [420.0, 420.0],
+                [340.0, 340.0],
+            ] {
+                let context = egui::Context::default();
+                let mut app = test_app();
+                app.busy = false;
+                app.theme_mode = mode;
+                app.config.language = language.code().into();
+                app.open_rules_with_presets(&config_path, &presets_path);
+
+                // 1. Save-as-preset form with duplicate conflict + external-change notice
+                {
+                    let View::Rules(draft) = &mut app.view else {
+                        panic!("expected rules view");
+                    };
+                    draft.config.auto_rules.push(Rule {
+                        scope: PathType::Stem,
+                        kind: "replace".into(),
+                        find: " ".into(),
+                        replace: "-".into(),
+                        ..Rule::default()
+                    });
+                    draft.preset_panel_open = true;
+                    draft.has_previous_backup = true;
+                    draft.preset_external_change = true;
+                    draft.preset_notice =
+                        Some((language.text("已重新加载预设库").to_owned(), true));
+                    draft.confirm_delete_preset = None;
+                    draft.confirm_rollback_presets = false;
+                    draft.save_preset_modal = Some(SavePresetForm {
+                        name: "Demo Preset".into(),
+                        description: "desc".into(),
+                        favorite: true,
+                        enabled_only: true,
+                        duplicate_conflict: true,
+                    });
+                }
+
+                let texts = render_rules_texts(&context, &mut app, size);
+                assert!(
+                    texts.iter().any(|t| t == language.text("自动规则管理")),
+                    "missing heading for {language:?} {size:?}: {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|t| t == language.text("实时规则预览")),
+                    "live preview must never clip for {language:?} {size:?}: {texts:?}"
+                );
+                let is_compact = size[0] < 560.0 || size[1] < 460.0;
+                if !is_compact {
+                    assert!(
+                        texts.iter().any(|t| t == language.text("另存副本")),
+                        "duplicate conflict save-copy button must render for {language:?} {size:?}"
+                    );
+                    assert!(
+                        texts.iter().any(|t| t == language.text("覆盖已有预设")),
+                        "duplicate conflict overwrite button must render for {language:?} {size:?}"
+                    );
+                }
+
+                // 2. Delete and rollback confirmation bars
+                {
+                    let View::Rules(draft) = &mut app.view else {
+                        panic!("expected rules view");
+                    };
+                    draft.save_preset_modal = None;
+                    draft.preset_notice = None;
+                    draft.preset_external_change = false;
+                    draft.confirm_delete_preset = Some(("user.demo".into(), "Demo Preset".into()));
+                    draft.confirm_rollback_presets = true;
+                }
+                let confirm_texts = render_rules_texts(&context, &mut app, size);
+                assert!(
+                    confirm_texts
+                        .iter()
+                        .any(|t| t == language.text("实时规则预览")),
+                    "live preview must stay visible during confirmations for {language:?} {size:?}"
+                );
+                if !is_compact {
+                    assert!(
+                        confirm_texts.iter().any(|t| t == language.text("确认删除")),
+                        "delete confirmation bar must render for {language:?} {size:?}"
+                    );
+                    assert!(
+                        confirm_texts.iter().any(|t| t == language.text("确认恢复")),
+                        "rollback confirmation bar must render for {language:?} {size:?}"
+                    );
+                }
+
+                // 3. Cycle through all filter tabs without panicking
+                {
+                    let View::Rules(draft) = &mut app.view else {
+                        panic!("expected rules view");
+                    };
+                    draft.confirm_delete_preset = None;
+                    draft.confirm_rollback_presets = false;
+                }
+                for filter in [
+                    PresetFilter::All,
+                    PresetFilter::Favorites,
+                    PresetFilter::Builtin,
+                    PresetFilter::User,
+                ] {
+                    if let View::Rules(draft) = &mut app.view {
+                        draft.preset_filter = filter;
+                    }
+                    let _ = render_rules_texts(&context, &mut app, size);
+                }
+
+                // 4. Notice bar remains visible even when preset library panel is collapsed
+                {
+                    let View::Rules(draft) = &mut app.view else {
+                        panic!("expected rules view");
+                    };
+                    draft.preset_panel_open = false;
+                    draft.preset_notice =
+                        Some((language.text("已撤销上一次规则套用").to_owned(), false));
+                }
+                let collapsed_texts = render_rules_texts(&context, &mut app, size);
+                assert!(
+                    collapsed_texts
+                        .iter()
+                        .any(|t| t == language.text("实时规则预览")),
+                    "live preview must stay visible when preset panel is collapsed for {language:?} {size:?}"
+                );
+                if size[1] >= 420.0 {
+                    assert!(
+                        collapsed_texts
+                            .iter()
+                            .any(|t| t == language.text("已撤销上一次规则套用")),
+                        "notice bar must stay visible when preset panel is collapsed for {language:?} {size:?}"
+                    );
+                }
+            }
+        }
     }
 }

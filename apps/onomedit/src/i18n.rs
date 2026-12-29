@@ -271,6 +271,64 @@ impl Language {
             "批量工具（查找替换 / 前后缀 / 模板）" => {
                 "Batch tools (find/replace, prefix/suffix, templates)"
             }
+            "存为预设" => "Save as preset",
+            "撤销套用" => "Undo apply",
+            "撤销上一次预设套用或清空操作" => {
+                "Undo the last preset apply or clear action"
+            }
+            "恢复初始" => "Revert",
+            "恢复为打开规则管理时的规则列表" => {
+                "Revert to the rules loaded when opening this view"
+            }
+            "预设库" => "Presets",
+            "展开或收起常用预设与收藏面板" => {
+                "Show or hide the presets and favorites panel"
+            }
+            "全部" => "All",
+            "收藏" => "Favorites",
+            "常用预设" => "Built-in",
+            "我的预设" => "My presets",
+            "导入…" => "Import…",
+            "导出…" => "Export…",
+            "恢复上次预设库" => "Restore previous",
+            "重新加载预设库" => "Reload presets",
+            "将当前规则存为预设" => "Save current rules as preset",
+            "预设名称" => "Preset name",
+            "例如：照片日期整理" => "e.g. Photo date cleanup",
+            "预设说明（可选）" => "Description (optional)",
+            "简要说明此预设的用途" => "Brief description of what this preset does",
+            "加入收藏" => "Add to favorites",
+            "取消收藏" => "Remove from favorites",
+            "仅保存已启用规则" => "Save enabled rules only",
+            "已存在同名自定义预设，请选择处理方式：" => {
+                "A custom preset with this name already exists. Choose how to proceed:"
+            }
+            "另存副本" => "Save as copy",
+            "覆盖已有预设" => "Overwrite existing",
+            "保存预设" => "Save preset",
+            "内置" => "Built-in",
+            "自定义" => "Custom",
+            "追加" => "Append",
+            "替换" => "Replace",
+            "确认删除" => "Confirm delete",
+            "确认将预设库恢复到上一次保存/删除前的状态？" => {
+                "Restore the preset library to its previous state?"
+            }
+            "暂无收藏预设" => "No favorite presets yet",
+            "点击预设左侧的星标即可加入收藏" => {
+                "Click the star next to any preset to favorite it"
+            }
+            "暂无自定义预设" => "No custom presets yet",
+            "点击上方“存为预设”或“导入…”添加自定义预设" => {
+                "Click 'Save as preset' or 'Import…' above to add custom presets"
+            }
+            "暂无预设" => "No presets available",
+            "没有可导出的自定义预设" => "No custom presets to export",
+            "已重新加载预设库" => "Reloaded preset library",
+            "已恢复到上一次预设库状态" => "Restored previous preset library state",
+            "已撤销上一次规则套用" => "Undid last preset apply",
+            "已恢复为初始规则列表" => "Reverted to initial rules",
+            "已清空规则列表（可撤销套用）" => "Cleared rule list (can undo apply)",
             _ => source,
         }
     }
@@ -581,6 +639,43 @@ pub const CLI_TRANSLATIONS: &[(&str, &str)] = &[
         "编辑器命令中的引号未闭合",
         "Unclosed quote in editor command",
     ),
+    (
+        "预设文件已被外部修改，请重新加载后再保存",
+        "The preset file was modified externally; reload before saving",
+    ),
+    (
+        "没有可回退的上一次预设备份",
+        "No previous preset backup is available to restore",
+    ),
+    ("预设名称不能为空", "Preset name cannot be empty"),
+    (
+        "预设至少需要包含一条规则",
+        "A preset must contain at least one rule",
+    ),
+    (
+        "导入文件不包含任何预设",
+        "Import file does not contain any presets",
+    ),
+    (
+        "预设文件根节点必须是 JSON 对象",
+        "Preset file root must be a JSON object",
+    ),
+    (
+        "presets 字段必须是 JSON 数组",
+        "The 'presets' field must be a JSON array",
+    ),
+    (
+        "rules 字段必须是 JSON 数组",
+        "The 'rules' field must be a JSON array",
+    ),
+    (
+        "导入的规则数组不能为空",
+        "Imported rule array cannot be empty",
+    ),
+    (
+        "无法识别的预设导入格式，需要包含 presets 或 rules 的 JSON 对象或规则数组",
+        "Unrecognized preset import format; expected a JSON object with 'presets' or 'rules', or a rule array",
+    ),
 ];
 
 pub fn translate_core_message(message: &str, language: Language) -> String {
@@ -632,6 +727,22 @@ fn translate_core_line_en(line: &str) -> String {
         return Language::EnUs
             .text("  目标: {target}")
             .replace("{target}", rest);
+    }
+
+    if let Some(rest) = line.strip_prefix("导入文件过大（")
+        && let Some((actual, rest)) = rest.split_once(" 字节，上限 ")
+        && let Some(max) = rest.strip_suffix(" 字节）")
+    {
+        return format!("Import file is too large ({actual} bytes; limit is {max} bytes)");
+    }
+
+    if let Some(rest) = line.strip_prefix("第 ")
+        && let Some((index, reason)) = rest.split_once(" 条规则无效: ")
+    {
+        return format!(
+            "Rule #{index} is invalid: {}",
+            translate_core_line_en(reason)
+        );
     }
 
     if let Some(rest) = line.strip_prefix("第 ")
@@ -773,6 +884,36 @@ fn translate_core_line_en(line: &str) -> String {
         ),
         ("配置 I/O 错误: ", "Configuration I/O error: ", false),
         ("配置 JSON 错误: ", "Configuration JSON error: ", false),
+        ("预设 I/O 错误: ", "Preset I/O error: ", false),
+        ("预设 JSON 错误: ", "Preset JSON error: ", false),
+        ("未找到预设: ", "Preset not found: ", false),
+        (
+            "预设名称或标识存在歧义: ",
+            "Ambiguous preset name or ID: ",
+            false,
+        ),
+        (
+            "已存在同名预设: ",
+            "A preset with this name already exists: ",
+            false,
+        ),
+        (
+            "内置预设为只读，不能修改或删除: ",
+            "Built-in presets are read-only and cannot be modified or deleted: ",
+            false,
+        ),
+        (
+            "预设文件不是有效的 UTF-8 文本: ",
+            "Preset file is not valid UTF-8 text: ",
+            false,
+        ),
+        (
+            "导入文件不是有效的 UTF-8 文本: ",
+            "Import file is not valid UTF-8 text: ",
+            false,
+        ),
+        ("未知规则种类: ", "Unknown rule kind: ", false),
+        ("未知插入位置: ", "Unknown insertion position: ", false),
     ] {
         if let Some(rest) = line.strip_prefix(zh_prefix) {
             return if recurse_tail {
@@ -902,6 +1043,18 @@ mod tests {
                 "Generating rename plan from built-in editor…",
             ),
             ("已移除 1 项", "Removed 1 item"),
+            ("存为预设", "Save as preset"),
+            ("撤销套用", "Undo apply"),
+            ("预设库", "Presets"),
+            ("全部", "All"),
+            ("收藏", "Favorites"),
+            ("常用预设", "Built-in"),
+            ("我的预设", "My presets"),
+            ("另存副本", "Save as copy"),
+            ("覆盖已有预设", "Overwrite existing"),
+            ("恢复上次预设库", "Restore previous"),
+            ("重新加载预设库", "Reload presets"),
+            ("确认删除", "Confirm delete"),
         ];
 
         for (source, expected) in cases {
@@ -913,5 +1066,29 @@ mod tests {
             );
             assert_eq!(Language::ZhCn.text(source), source);
         }
+    }
+
+    #[test]
+    fn translate_core_message_localizes_preset_errors() {
+        assert_eq!(
+            translate_core_message("预设文件已被外部修改，请重新加载后再保存", Language::EnUs,),
+            "The preset file was modified externally; reload before saving"
+        );
+        assert_eq!(
+            translate_core_message("没有可回退的上一次预设备份", Language::EnUs),
+            "No previous preset backup is available to restore"
+        );
+        assert_eq!(
+            translate_core_message("已存在同名预设: Demo", Language::EnUs),
+            "A preset with this name already exists: Demo"
+        );
+        assert_eq!(
+            translate_core_message("导入文件过大（2048 字节，上限 1024 字节）", Language::EnUs,),
+            "Import file is too large (2048 bytes; limit is 1024 bytes)"
+        );
+        assert_eq!(
+            translate_core_message("第 2 条规则无效: 未知规则种类: bogus", Language::EnUs),
+            "Rule #2 is invalid: Unknown rule kind: bogus"
+        );
     }
 }

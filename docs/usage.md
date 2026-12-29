@@ -129,7 +129,7 @@ onomedit rename [--dry-run] [--no-editor] [--no-gitignore]
                 [--path-type {full,name,stem,ext}] [--absolute] [--multi-tab]
                 [--timeout 秒] [--sort-by 键] [--reverse]
                 [-r | --recursive] [--depth N] [--exclude 类型 [类型 ...]]
-                [paths ...]
+                [--preset PRESET] [paths ...]
 ```
 
 ### 位置参数 `paths`
@@ -282,3 +282,14 @@ onomedit rename .\素材 --exclude file --exclude dir
 ```powershell
 onomedit config set exclude.hidden false
 ```
+
+### `--preset PRESET`
+
+本次运行临时使用指定自动规则预设（可填完整 ID、内置短名如 `space_to_hyphen_lower` 或预设名称），仅覆盖本次调用的 `auto_rules` 并临时启用自动规则，不修改 `config.json`
+
+```powershell
+onomedit rename "*.jpg" --preset space_to_hyphen_lower --no-editor --dry-run
+onomedit rename "*.jpg" --preset "我的规则" --no-editor
+```
+
+该参数遵循 `apply_rules` 总开关：若配置中 `apply_rules = false`，命令会报错退出而不应用预设。若所选预设包含 `${...}` 模板表达式（例如内置的 `mtime_date_prefix`、`seq_suffix`），仍会进入[模板预览与确认流程](templates.md#校验与确认)。预设管理命令见 [`preset`](commands.md#preset)

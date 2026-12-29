@@ -1,15 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use onomedit_core::path::{PathItem, PathType};
+use onomedit_core::presets::{DuplicatePolicy, PresetEntry, PresetSource};
 use onomedit_core::rules::{CompiledRule, Rule, compile_rules, is_valid_regex};
 
 use crate::i18n::Language;
 
 use super::OnomeditApp;
 use super::icons::{Icon, draw_inline_icon};
-use super::state::View;
+use super::state::{PresetFilter, SavePresetForm, View};
 use super::theme::{self, Palette};
 
 const RULE_KINDS: [&str; 5] = ["replace", "replace_icase", "regex", "convert", "insert"];
@@ -34,6 +35,16 @@ enum RuleListOp {
     MoveDown(usize),
     Duplicate(usize),
     Delete(usize),
+}
+
+enum PresetAction {
+    ToggleFavorite(String),
+    SaveCurrent(DuplicatePolicy),
+    DeleteUser(String),
+    ImportFile(PathBuf),
+    ExportFile(PathBuf, Option<String>),
+    RollbackStore,
+    ReloadStore,
 }
 
 impl OnomeditApp {
@@ -70,66 +81,20 @@ impl OnomeditApp {
             return;
         };
 
+        let compact_view = ui.available_width() < 560.0 || ui.available_height() < 460.0;
+
         let mut save = false;
         let mut cancel = false;
+        let mut preset_action: Option<PresetAction> = None;
 
-        // Top header card
-        theme::card_frame(palette).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(language.text("自动规则管理"));
+        let all_entries = draft.preset_store.all_entries(language.code());
+        let favorite_count = all_entries
+            .iter()
+            .filter(|entry| entry.preset.favorite)
+            .count();
 
-                let enabled_count = draft
-                    .config
-                    .auto_rules
-                    .iter()
-                    .filter(|rule| rule.enabled)
-                    .count();
-                let count_badge = match language {
-                    Language::ZhCn => {
-                        format!("{enabled_count} / {} 条启用", draft.config.auto_rules.len())
-                    }
-                    Language::EnUs => {
-                        format!("{enabled_count} / {} active", draft.config.auto_rules.len())
-                    }
-                };
-                theme::badge(ui, &count_badge, palette.accent, palette.accent_soft);
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if theme::primary_button(ui, palette, language.text("保存规则")).clicked() {
-                        save = true;
-                    }
-                    if theme::tinted_button(ui, palette, language.text("添加规则")).clicked() {
-                        draft.config.auto_rules.push(Rule::default());
-                    }
-                    if ui.button(language.text("取消")).clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                ui.checkbox(
-                    &mut draft.config.apply_rules,
-                    language.text("应用规则（模板与自动规则）"),
-                );
-                ui.add_enabled_ui(draft.config.apply_rules, |ui| {
-                    ui.checkbox(
-                        &mut draft.config.enable_auto_rules,
-                        language.text("自动替换规则"),
-                    );
-                });
-            });
-        });
-
-        ui.add_space(8.0);
-
-        // Bottom Live Preview Card placed via TopBottomPanel::bottom so it never clips.
+        // Bottom Live Preview Card placed first via TopBottomPanel::bottom so it never clips
+        // even on compact/mini windows (e.g. 340x340).
         let rules_active = draft.config.apply_rules && draft.config.enable_auto_rules;
         let sanitize = draft.config.safety.sanitize;
         let compiled_rules = if rules_active {
@@ -139,7 +104,7 @@ impl OnomeditApp {
         };
 
         egui::TopBottomPanel::bottom("rules_preview_panel")
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+            .frame(egui::Frame::NONE.inner_margin(Margin {
                 left: 0,
                 right: 0,
                 top: 8,
@@ -206,18 +171,758 @@ impl OnomeditApp {
                 });
             });
 
-        // Middle scrollable list of rule cards filling remaining space cleanly
-        let list_height = ui.available_height().max(60.0);
-
         let mut list_op: Option<RuleListOp> = None;
-        let total_rules = draft.config.auto_rules.len();
 
-        egui::ScrollArea::vertical()
-            .id_salt("rules_list_scroll")
-            .auto_shrink([false, false])
-            .min_scrolled_height(list_height)
-            .max_height(list_height)
-            .show(ui, |ui| {
+        let render_body = |ui: &mut egui::Ui| {
+            // Top header card
+            theme::card_frame(palette).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(language.text("自动规则管理"));
+
+                    let enabled_count = draft
+                        .config
+                        .auto_rules
+                        .iter()
+                        .filter(|rule| rule.enabled)
+                        .count();
+                    let count_badge = match language {
+                        Language::ZhCn => {
+                            format!("{enabled_count} / {} 条启用", draft.config.auto_rules.len())
+                        }
+                        Language::EnUs => {
+                            format!("{enabled_count} / {} active", draft.config.auto_rules.len())
+                        }
+                    };
+                    theme::badge(ui, &count_badge, palette.accent, palette.accent_soft);
+
+                    if !compact_view {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if theme::primary_button(ui, palette, language.text("保存规则"))
+                                .clicked()
+                            {
+                                save = true;
+                            }
+                            if theme::tinted_button(ui, palette, language.text("添加规则"))
+                                .clicked()
+                            {
+                                draft.config.auto_rules.push(Rule::default());
+                            }
+                            if ui.button(language.text("取消")).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    }
+                });
+
+                if compact_view {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        if theme::primary_button(ui, palette, language.text("保存规则")).clicked()
+                        {
+                            save = true;
+                        }
+                        if theme::tinted_button(ui, palette, language.text("添加规则")).clicked()
+                        {
+                            draft.config.auto_rules.push(Rule::default());
+                        }
+                        if ui.button(language.text("取消")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                let render_secondary_actions =
+                    |ui: &mut egui::Ui,
+                     draft: &mut super::state::RulesDraft,
+                     favorite_count: usize,
+                     language: Language,
+                     palette: &Palette| {
+                        let presets_label = if favorite_count > 0 {
+                            format!("{} ★{favorite_count}", language.text("预设库"))
+                        } else {
+                            language.text("预设库").to_owned()
+                        };
+                        let presets_btn = egui::Button::new(
+                            RichText::new(presets_label)
+                                .color(if draft.preset_panel_open {
+                                    palette.accent
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .strong(),
+                        )
+                        .fill(if draft.preset_panel_open {
+                            palette.accent_soft
+                        } else {
+                            palette.bg_elevated
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if draft.preset_panel_open {
+                                palette.accent.linear_multiply(0.55)
+                            } else {
+                                palette.border
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(7));
+                        if ui
+                            .add(presets_btn)
+                            .on_hover_text(language.text("展开或收起常用预设与收藏面板"))
+                            .clicked()
+                        {
+                            draft.preset_panel_open = !draft.preset_panel_open;
+                        }
+
+                        let undo_steps = draft.undo_stack.len();
+                        let undo_label = if undo_steps > 0 {
+                            format!("{} ({undo_steps})", language.text("撤销套用"))
+                        } else {
+                            language.text("撤销套用").to_owned()
+                        };
+                        if ui
+                            .add_enabled(undo_steps > 0, egui::Button::new(undo_label))
+                            .on_hover_text(language.text("撤销上一次预设套用或清空操作"))
+                            .clicked()
+                            && draft.undo_last_apply()
+                        {
+                            draft.preset_notice =
+                                Some((language.text("已撤销上一次规则套用").to_owned(), false));
+                        }
+
+                        if draft.config.auto_rules != draft.initial_rules
+                            && ui
+                                .button(language.text("恢复初始"))
+                                .on_hover_text(language.text("恢复为打开规则管理时的规则列表"))
+                                .clicked()
+                            && draft.restore_initial_rules()
+                        {
+                            draft.preset_notice =
+                                Some((language.text("已恢复为初始规则列表").to_owned(), false));
+                        }
+
+                        if !draft.config.auto_rules.is_empty()
+                            && theme::soft_danger_button(ui, palette, language.text("清空"))
+                                .clicked()
+                            && draft.clear_all_rules()
+                        {
+                            draft.preset_notice = Some((
+                                language.text("已清空规则列表（可撤销套用）").to_owned(),
+                                false,
+                            ));
+                        }
+
+                        if ui
+                            .add_enabled(
+                                !draft.config.auto_rules.is_empty(),
+                                egui::Button::new(language.text("存为预设")),
+                            )
+                            .clicked()
+                        {
+                            draft.preset_panel_open = true;
+                            draft.confirm_delete_preset = None;
+                            draft.confirm_rollback_presets = false;
+                            draft.save_preset_modal = Some(SavePresetForm::default());
+                        }
+                    };
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.checkbox(
+                        &mut draft.config.apply_rules,
+                        language.text("应用规则（模板与自动规则）"),
+                    );
+                    ui.add_enabled_ui(draft.config.apply_rules, |ui| {
+                        ui.checkbox(
+                            &mut draft.config.enable_auto_rules,
+                            language.text("自动替换规则"),
+                        );
+                    });
+
+                    if !compact_view {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            render_secondary_actions(ui, draft, favorite_count, language, palette);
+                        });
+                    }
+                });
+
+                if compact_view {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        render_secondary_actions(ui, draft, favorite_count, language, palette);
+                    });
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Inline feedback notice bar (kept outside collapsible preset panel so top-bar actions
+            // like undo/reset/clear and load/external-change errors stay visible when collapsed).
+            if let Some((notice_text, is_error)) = draft.preset_notice.clone() {
+                let (fg, bg, stroke) = if is_error {
+                    (
+                        palette.danger,
+                        palette.danger_soft,
+                        palette.danger.linear_multiply(0.55),
+                    )
+                } else {
+                    (
+                        palette.accent,
+                        palette.accent_soft,
+                        palette.accent.linear_multiply(0.5),
+                    )
+                };
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0_f32, stroke))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&notice_text).color(fg).small());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        draft.preset_notice = None;
+                                        draft.preset_external_change = false;
+                                    }
+                                    if draft.preset_external_change
+                                        && ui
+                                            .small_button(language.text("重新加载预设库"))
+                                            .clicked()
+                                    {
+                                        preset_action = Some(PresetAction::ReloadStore);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+
+            // Collapsible Presets & Favorites Card
+            if draft.preset_panel_open {
+                theme::subtle_card_frame(palette).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+
+                // Filter pills on left + Import / Export / Rollback on right
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for filter in [
+                        PresetFilter::All,
+                        PresetFilter::Favorites,
+                        PresetFilter::Builtin,
+                        PresetFilter::User,
+                    ] {
+                        let active = draft.preset_filter == filter;
+                        let label = if filter == PresetFilter::Favorites && favorite_count > 0 {
+                            format!("{} ({favorite_count})", preset_filter_label(language, filter))
+                        } else {
+                            preset_filter_label(language, filter).to_owned()
+                        };
+                        let text = if active {
+                            RichText::new(label).color(palette.accent_fg).strong().small()
+                        } else {
+                            RichText::new(label).color(palette.text_secondary).small()
+                        };
+                        let pill = egui::Button::new(text)
+                            .fill(if active {
+                                palette.accent
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active {
+                                    palette.accent_hover
+                                } else {
+                                    palette.border
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(6));
+                        if ui.add(pill).clicked() {
+                            draft.preset_filter = filter;
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if draft.has_previous_backup
+                            && ui.button(language.text("恢复上次预设库")).clicked()
+                        {
+                            draft.confirm_rollback_presets = true;
+                            draft.confirm_delete_preset = None;
+                            draft.save_preset_modal = None;
+                        }
+                        if ui
+                            .add_enabled(
+                                !draft.preset_store.presets.is_empty(),
+                                egui::Button::new(language.text("导出…")),
+                            )
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("JSON", &["json"])
+                                .set_file_name("onomedit_presets.json")
+                                .save_file()
+                        {
+                            preset_action = Some(PresetAction::ExportFile(path, None));
+                        }
+                        if ui.button(language.text("导入…")).clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("JSON", &["json"])
+                                .pick_file()
+                        {
+                            preset_action = Some(PresetAction::ImportFile(path));
+                        }
+                    });
+                });
+
+                // Inline delete confirmation bar
+                if let Some((delete_id, delete_name)) = draft.confirm_delete_preset.clone() {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(palette.danger_soft)
+                        .stroke(Stroke::new(1.0_f32, palette.danger.linear_multiply(0.55)))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let prompt = match language {
+                                    Language::ZhCn => {
+                                        format!("确认删除自定义预设“{delete_name}”？")
+                                    }
+                                    Language::EnUs => {
+                                        format!("Delete custom preset \"{delete_name}\"?")
+                                    }
+                                };
+                                ui.label(RichText::new(prompt).color(palette.danger).strong());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button(language.text("取消")).clicked() {
+                                            draft.confirm_delete_preset = None;
+                                        }
+                                        if theme::danger_button(
+                                            ui,
+                                            palette,
+                                            language.text("确认删除"),
+                                        )
+                                        .clicked()
+                                        {
+                                            preset_action =
+                                                Some(PresetAction::DeleteUser(delete_id));
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+
+                // Inline rollback confirmation bar
+                if draft.confirm_rollback_presets {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(palette.warning_soft)
+                        .stroke(Stroke::new(1.0_f32, palette.warning.linear_multiply(0.55)))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        language.text("确认将预设库恢复到上一次保存/删除前的状态？"),
+                                    )
+                                    .color(palette.warning)
+                                    .strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button(language.text("取消")).clicked() {
+                                            draft.confirm_rollback_presets = false;
+                                        }
+                                        if theme::primary_button(
+                                            ui,
+                                            palette,
+                                            language.text("确认恢复"),
+                                        )
+                                        .clicked()
+                                        {
+                                            preset_action = Some(PresetAction::RollbackStore);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+
+                // Inline "Save as Preset" form card
+                let mut close_save_modal = false;
+                if let Some(form) = draft.save_preset_modal.as_mut() {
+                    ui.add_space(6.0);
+                    theme::card_frame(palette).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new(language.text("将当前规则存为预设"))
+                                .color(palette.text_primary)
+                                .strong(),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(language.text("预设名称"))
+                                    .color(palette.text_secondary),
+                            );
+                            let name_resp = ui.add_sized(
+                                [190.0, 24.0],
+                                egui::TextEdit::singleline(&mut form.name)
+                                    .hint_text(language.text("例如：照片日期整理")),
+                            );
+                            if name_resp.changed() {
+                                form.duplicate_conflict = false;
+                            }
+                            ui.label(
+                                RichText::new(language.text("预设说明（可选）"))
+                                    .color(palette.text_secondary),
+                            );
+                            ui.add_sized(
+                                [220.0, 24.0],
+                                egui::TextEdit::singleline(&mut form.description)
+                                    .hint_text(language.text("简要说明此预设的用途")),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.checkbox(&mut form.favorite, language.text("加入收藏"));
+                            ui.checkbox(&mut form.enabled_only, language.text("仅保存已启用规则"));
+                        });
+                        ui.add_space(4.0);
+                        if form.duplicate_conflict {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new(
+                                        language.text("已存在同名自定义预设，请选择处理方式："),
+                                    )
+                                    .color(palette.warning)
+                                    .strong()
+                                    .small(),
+                                );
+                                if theme::tinted_button(ui, palette, language.text("另存副本"))
+                                    .clicked()
+                                {
+                                    preset_action = Some(PresetAction::SaveCurrent(
+                                        DuplicatePolicy::SaveCopy,
+                                    ));
+                                }
+                                if theme::soft_danger_button(
+                                    ui,
+                                    palette,
+                                    language.text("覆盖已有预设"),
+                                )
+                                .clicked()
+                                {
+                                    preset_action = Some(PresetAction::SaveCurrent(
+                                        DuplicatePolicy::Overwrite,
+                                    ));
+                                }
+                                if ui.button(language.text("取消")).clicked() {
+                                    close_save_modal = true;
+                                }
+                            });
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add_enabled_ui(!form.name.trim().is_empty(), |ui| {
+                                    if theme::primary_button(
+                                        ui,
+                                        palette,
+                                        language.text("保存预设"),
+                                    )
+                                    .clicked()
+                                    {
+                                        preset_action = Some(PresetAction::SaveCurrent(
+                                            DuplicatePolicy::Reject,
+                                        ));
+                                    }
+                                });
+                                if ui.button(language.text("取消")).clicked() {
+                                    close_save_modal = true;
+                                }
+                            });
+                        }
+                    });
+                }
+                if close_save_modal {
+                    draft.save_preset_modal = None;
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Filter and sort presets (favorites first)
+                let mut visible_entries: Vec<PresetEntry> = all_entries
+                    .into_iter()
+                    .filter(|entry| match draft.preset_filter {
+                        PresetFilter::All => true,
+                        PresetFilter::Favorites => entry.preset.favorite,
+                        PresetFilter::Builtin => entry.source == PresetSource::Builtin,
+                        PresetFilter::User => entry.source == PresetSource::User,
+                    })
+                    .collect();
+                visible_entries.sort_by_key(|entry| !entry.preset.favorite);
+
+                let preset_scroll_max = if compact_view {
+                    140.0
+                } else {
+                    let remaining_for_presets = (ui.available_height() - 88.0).max(0.0);
+                    (ui.available_height() * 0.38)
+                        .min(remaining_for_presets)
+                        .clamp(0.0, 170.0)
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt("rules_presets_scroll")
+                    .auto_shrink([false, true])
+                    .max_height(preset_scroll_max)
+                    .show(ui, |ui| {
+                        if visible_entries.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(10.0);
+                                let (title, hint) = match draft.preset_filter {
+                                    PresetFilter::Favorites => (
+                                        language.text("暂无收藏预设"),
+                                        language.text("点击预设左侧的星标即可加入收藏"),
+                                    ),
+                                    PresetFilter::User => (
+                                        language.text("暂无自定义预设"),
+                                        language.text("点击上方“存为预设”或“导入…”添加自定义预设"),
+                                    ),
+                                    PresetFilter::All | PresetFilter::Builtin => {
+                                        (language.text("暂无预设"), "")
+                                    }
+                                };
+                                ui.label(RichText::new(title).color(palette.text_secondary));
+                                if !hint.is_empty() {
+                                    ui.label(
+                                        RichText::new(hint).color(palette.text_muted).small(),
+                                    );
+                                }
+                                ui.add_space(10.0);
+                            });
+                        } else {
+                            for entry in &visible_entries {
+                                ui.push_id(&entry.preset.id, |ui| {
+                                    egui::Frame::new()
+                                        .fill(palette.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, palette.border))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+
+                                                // Star toggle
+                                                let star =
+                                                    if entry.preset.favorite { "★" } else { "☆" };
+                                                let star_color = if entry.preset.favorite {
+                                                    palette.warning
+                                                } else {
+                                                    palette.text_muted
+                                                };
+                                                let star_btn = egui::Button::new(
+                                                    RichText::new(star).color(star_color),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE);
+                                                let star_tip = if entry.preset.favorite {
+                                                    language.text("取消收藏")
+                                                } else {
+                                                    language.text("加入收藏")
+                                                };
+                                                if ui
+                                                    .add(star_btn)
+                                                    .on_hover_text(star_tip)
+                                                    .clicked()
+                                                {
+                                                    preset_action =
+                                                        Some(PresetAction::ToggleFavorite(
+                                                            entry.preset.id.clone(),
+                                                        ));
+                                                }
+
+                                                // Preset name + tooltip
+                                                let tooltip = preset_tooltip(language, entry);
+                                                ui.label(
+                                                    RichText::new(&entry.preset.name)
+                                                        .color(palette.text_primary)
+                                                        .strong(),
+                                                )
+                                                .on_hover_text(&tooltip);
+
+                                                // Source badge
+                                                let (src_label, src_fg, src_bg) = match entry.source
+                                                {
+                                                    PresetSource::Builtin => (
+                                                        language.text("内置"),
+                                                        palette.accent,
+                                                        palette.accent_soft,
+                                                    ),
+                                                    PresetSource::User => (
+                                                        language.text("自定义"),
+                                                        palette.text_secondary,
+                                                        palette.bg_elevated,
+                                                    ),
+                                                };
+                                                theme::badge(ui, src_label, src_fg, src_bg);
+
+                                                // Rule count badge
+                                                let count_text = match language {
+                                                    Language::ZhCn => {
+                                                        format!("{} 条", entry.preset.rules.len())
+                                                    }
+                                                    Language::EnUs => {
+                                                        if entry.preset.rules.len() == 1 {
+                                                            "1 rule".to_owned()
+                                                        } else {
+                                                            format!(
+                                                                "{} rules",
+                                                                entry.preset.rules.len()
+                                                            )
+                                                        }
+                                                    }
+                                                };
+                                                theme::badge(
+                                                    ui,
+                                                    &count_text,
+                                                    palette.text_muted,
+                                                    palette.bg_elevated,
+                                                );
+
+                                                // Right-aligned action buttons
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if entry.source == PresetSource::User {
+                                                            if theme::soft_danger_button(
+                                                                ui,
+                                                                palette,
+                                                                language.text("删除"),
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                draft.confirm_delete_preset = Some(
+                                                                    (
+                                                                        entry.preset.id.clone(),
+                                                                        entry.preset.name.clone(),
+                                                                    ),
+                                                                );
+                                                                draft.confirm_rollback_presets =
+                                                                    false;
+                                                                draft.save_preset_modal = None;
+                                                            }
+                                                            if ui
+                                                                .button(language.text("导出…"))
+                                                                .clicked()
+                                                                && let Some(path) =
+                                                                    rfd::FileDialog::new()
+                                                                        .add_filter(
+                                                                            "JSON",
+                                                                            &["json"],
+                                                                        )
+                                                                        .set_file_name(format!(
+                                                                            "{}.json",
+                                                                            safe_export_stem(
+                                                                                &entry.preset.name
+                                                                            )
+                                                                        ))
+                                                                        .save_file()
+                                                            {
+                                                                preset_action = Some(
+                                                                    PresetAction::ExportFile(
+                                                                        path,
+                                                                        Some(
+                                                                            entry.preset.id.clone(),
+                                                                        ),
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                        if ui
+                                                            .button(language.text("替换"))
+                                                            .clicked()
+                                                        {
+                                                            draft.apply_preset(
+                                                                &entry.preset.rules,
+                                                                true,
+                                                            );
+                                                            let msg = match language {
+                                                                Language::ZhCn => format!(
+                                                                    "已用预设替换规则: {}",
+                                                                    entry.preset.name
+                                                                ),
+                                                                Language::EnUs => format!(
+                                                                    "Replaced rules with preset: {}",
+                                                                    entry.preset.name
+                                                                ),
+                                                            };
+                                                            draft.preset_notice =
+                                                                Some((msg, false));
+                                                        }
+                                                        if theme::tinted_button(
+                                                            ui,
+                                                            palette,
+                                                            language.text("追加"),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            draft.apply_preset(
+                                                                &entry.preset.rules,
+                                                                false,
+                                                            );
+                                                            let msg = match language {
+                                                                Language::ZhCn => format!(
+                                                                    "已追加预设规则: {}",
+                                                                    entry.preset.name
+                                                                ),
+                                                                Language::EnUs => format!(
+                                                                    "Appended rules from preset: {}",
+                                                                    entry.preset.name
+                                                                ),
+                                                            };
+                                                            draft.preset_notice =
+                                                                Some((msg, false));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                });
+                            }
+                        }
+                    });
+            });
+
+                ui.add_space(8.0);
+            }
+
+            // Middle scrollable list of rule cards filling remaining space cleanly
+            let total_rules = draft.config.auto_rules.len();
+            let mut render_rules_cards = |ui: &mut egui::Ui| {
                 if draft.config.auto_rules.is_empty() {
                     theme::subtle_card_frame(palette).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -464,7 +1169,33 @@ impl OnomeditApp {
                         ui.add_space(6.0);
                     }
                 }
-            });
+            };
+
+            if compact_view {
+                render_rules_cards(ui);
+            } else {
+                let list_height = ui.available_height().max(0.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("rules_list_scroll")
+                    .auto_shrink([false, false])
+                    .min_scrolled_height(list_height)
+                    .max_height(list_height)
+                    .show(ui, |ui| {
+                        render_rules_cards(ui);
+                    });
+            }
+        };
+
+        if compact_view {
+            egui::ScrollArea::vertical()
+                .id_salt("rules_compact_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    render_body(ui);
+                });
+        } else {
+            render_body(ui);
+        }
 
         if let Some(op) = list_op {
             match op {
@@ -485,13 +1216,92 @@ impl OnomeditApp {
             }
         }
 
-        if save {
-            let draft = draft.clone();
+        let save_draft = if save { Some((**draft).clone()) } else { None };
+
+        if let Some(action) = preset_action {
+            match action {
+                PresetAction::ToggleFavorite(id) => self.toggle_preset_favorite(&id),
+                PresetAction::SaveCurrent(policy) => self.save_current_as_preset(policy),
+                PresetAction::DeleteUser(id) => self.delete_user_preset(&id),
+                PresetAction::ImportFile(path) => self.import_presets_from_path(&path),
+                PresetAction::ExportFile(path, id) => {
+                    self.export_presets_to_path(&path, id.as_deref());
+                }
+                PresetAction::RollbackStore => self.rollback_preset_store(),
+                PresetAction::ReloadStore => self.reload_presets(),
+            }
+        }
+
+        if let Some(draft) = save_draft {
             self.save_rules(context, draft);
         } else if cancel {
             self.view = View::Main;
             self.status = language.text("规则未更改").to_owned();
         }
+    }
+}
+
+fn preset_filter_label(language: Language, filter: PresetFilter) -> &'static str {
+    match filter {
+        PresetFilter::All => language.text("全部"),
+        PresetFilter::Favorites => language.text("收藏"),
+        PresetFilter::Builtin => language.text("常用预设"),
+        PresetFilter::User => language.text("我的预设"),
+    }
+}
+
+fn preset_tooltip(language: Language, entry: &PresetEntry) -> String {
+    let mut lines = Vec::new();
+    if !entry.preset.description.is_empty() {
+        lines.push(entry.preset.description.clone());
+    }
+    for (idx, rule) in entry.preset.rules.iter().enumerate() {
+        lines.push(format!("{}. {}", idx + 1, summarize_rule(language, rule)));
+    }
+    lines.join("\n")
+}
+
+fn summarize_rule(language: Language, rule: &Rule) -> String {
+    let scope = rule.scope.to_string();
+    let detail = match rule.kind.as_str() {
+        "replace" | "replace_icase" | "regex" => {
+            format!(
+                "{}: {:?} -> {:?}",
+                rule_kind_label(language, &rule.kind),
+                rule.find,
+                rule.replace
+            )
+        }
+        "convert" => format!(
+            "{}: {}",
+            rule_kind_label(language, &rule.kind),
+            convert_label(language, &rule.convert)
+        ),
+        "insert" => format!(
+            "{} ({}): {:?}",
+            rule_kind_label(language, &rule.kind),
+            insert_at_label(language, &rule.insert_at),
+            rule.insert
+        ),
+        other => other.to_owned(),
+    };
+    let status = if rule.enabled {
+        ""
+    } else {
+        match language {
+            Language::ZhCn => " [已停用]",
+            Language::EnUs => " [disabled]",
+        }
+    };
+    format!("[{scope}] {detail}{status}")
+}
+
+fn safe_export_stem(name: &str) -> String {
+    let sanitized = onomedit_core::safe_name::sanitize_name(name.trim(), "_");
+    if sanitized.is_empty() {
+        "preset".to_owned()
+    } else {
+        sanitized
     }
 }
 

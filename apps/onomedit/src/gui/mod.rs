@@ -29,6 +29,7 @@ use onomedit_core::pipeline::{
     DuplicateTargetError, RenamePipeline, RenameResult, Renamer, find_duplicate_targets,
     restore_snapshot,
 };
+use onomedit_core::presets::{self, DuplicatePolicy, PresetError, PresetStore};
 use onomedit_platform::{clipboard, editor};
 
 use icons::{Icon, paint_icon};
@@ -992,28 +993,355 @@ impl OnomeditApp {
     }
 
     pub(crate) fn open_rules(&mut self, path: &Path) {
+        let presets_path = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.join("rule_presets.json"))
+            .unwrap_or_else(presets::presets_path);
+        self.open_rules_with_presets(path, &presets_path);
+    }
+
+    pub(crate) fn open_rules_with_presets(&mut self, config_path: &Path, presets_path: &Path) {
         if self.busy {
             return;
         }
         self.pending_add_status = None;
-        match config::try_load_from(path) {
+        let language = self.language();
+        match config::try_load_from(config_path) {
             Ok(current) => {
+                let (store, notice) = match presets::try_load_from(presets_path) {
+                    Ok(store) => (store, None),
+                    Err(error) => {
+                        onomedit_core::debug_warn!(
+                            "gui.rules",
+                            "presets_load path={} status=error error={}",
+                            presets_path.display(),
+                            error
+                        );
+                        (
+                            PresetStore::default(),
+                            Some((translate_core_message(&error.to_string(), language), true)),
+                        )
+                    }
+                };
                 onomedit_core::debug_event!(
                     "gui.rules",
-                    "open path={} count={}",
-                    path.display(),
-                    current.auto_rules.len()
+                    "open path={} count={} presets_path={} user_presets={}",
+                    config_path.display(),
+                    current.auto_rules.len(),
+                    presets_path.display(),
+                    store.presets.len()
                 );
-                self.view = View::Rules(RulesDraft::new(&current));
+                let mut draft =
+                    RulesDraft::new_with_presets(&current, store, presets_path.to_path_buf());
+                draft.has_previous_backup = presets::has_previous_backup(presets_path);
+                draft.preset_notice = notice;
+                self.view = View::Rules(Box::new(draft));
             }
             Err(error) => {
                 onomedit_core::debug_warn!(
                     "gui.rules",
                     "open path={} status=error error={}",
-                    path.display(),
+                    config_path.display(),
                     error
                 );
-                self.status = translate_core_message(&error.to_string(), self.language());
+                self.status = translate_core_message(&error.to_string(), language);
+            }
+        }
+    }
+
+    pub(crate) fn reload_presets(&mut self) {
+        let language = self.language();
+        let View::Rules(draft) = &mut self.view else {
+            return;
+        };
+        match presets::try_load_from(&draft.presets_path) {
+            Ok(store) => {
+                draft.preset_store = store;
+                draft.has_previous_backup = presets::has_previous_backup(&draft.presets_path);
+                draft.preset_external_change = false;
+                draft.confirm_delete_preset = None;
+                draft.confirm_rollback_presets = false;
+                draft.preset_notice = Some((language.text("已重新加载预设库").to_owned(), false));
+            }
+            Err(error) => {
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
+            }
+        }
+    }
+
+    pub(crate) fn toggle_preset_favorite(&mut self, id: &str) {
+        let language = self.language();
+        let View::Rules(draft) = &mut self.view else {
+            return;
+        };
+        let mut candidate = draft.preset_store.clone();
+        let entry = match candidate.toggle_favorite(id, language.code()) {
+            Ok(entry) => entry,
+            Err(error) => {
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
+                return;
+            }
+        };
+        match presets::commit_at(candidate, &draft.presets_path, false) {
+            Ok(saved) => {
+                draft.preset_store = saved;
+                draft.has_previous_backup = presets::has_previous_backup(&draft.presets_path);
+                draft.preset_external_change = false;
+                let message = match (language, entry.preset.favorite) {
+                    (Language::ZhCn, true) => format!("已收藏预设: {}", entry.preset.name),
+                    (Language::ZhCn, false) => format!("已取消收藏: {}", entry.preset.name),
+                    (Language::EnUs, true) => format!("Favorited preset: {}", entry.preset.name),
+                    (Language::EnUs, false) => {
+                        format!("Removed from favorites: {}", entry.preset.name)
+                    }
+                };
+                draft.preset_notice = Some((message, false));
+            }
+            Err(PresetError::ExternalChange) => {
+                draft.preset_external_change = true;
+                draft.preset_notice = Some((
+                    translate_core_message(&PresetError::ExternalChange.to_string(), language),
+                    true,
+                ));
+            }
+            Err(error) => {
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
+            }
+        }
+    }
+
+    pub(crate) fn save_current_as_preset(&mut self, policy: DuplicatePolicy) {
+        let language = self.language();
+        let View::Rules(draft) = &mut self.view else {
+            return;
+        };
+        let Some(form) = draft.save_preset_modal.as_ref() else {
+            return;
+        };
+        let name = form.name.clone();
+        let description = form.description.clone();
+        let favorite = form.favorite;
+        let enabled_only = form.enabled_only;
+
+        let rules = if enabled_only {
+            draft
+                .config
+                .auto_rules
+                .iter()
+                .filter(|rule| rule.enabled)
+                .cloned()
+                .collect()
+        } else {
+            draft.config.auto_rules.clone()
+        };
+
+        let mut candidate = draft.preset_store.clone();
+        let outcome = match candidate.save_user_preset(
+            &name,
+            &description,
+            rules,
+            favorite,
+            policy.clone(),
+        ) {
+            Ok(outcome) => outcome,
+            Err(PresetError::DuplicateName(_)) if policy == DuplicatePolicy::Reject => {
+                if let Some(form) = draft.save_preset_modal.as_mut() {
+                    form.duplicate_conflict = true;
+                }
+                draft.preset_notice = None;
+                return;
+            }
+            Err(error) => {
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
+                return;
+            }
+        };
+
+        match presets::commit_at(candidate, &draft.presets_path, outcome.overwritten) {
+            Ok(saved) => {
+                draft.preset_store = saved;
+                draft.has_previous_backup = presets::has_previous_backup(&draft.presets_path);
+                draft.preset_external_change = false;
+                draft.save_preset_modal = None;
+                let saved_name = &outcome.preset.name;
+                let message = if outcome.overwritten {
+                    match language {
+                        Language::ZhCn => format!("已覆盖预设: {saved_name}"),
+                        Language::EnUs => format!("Overwrote preset: {saved_name}"),
+                    }
+                } else if outcome.renamed_from.is_some() {
+                    match language {
+                        Language::ZhCn => format!("已另存为副本: {saved_name}"),
+                        Language::EnUs => format!("Saved as copy: {saved_name}"),
+                    }
+                } else {
+                    match language {
+                        Language::ZhCn => format!("已保存预设: {saved_name}"),
+                        Language::EnUs => format!("Saved preset: {saved_name}"),
+                    }
+                };
+                draft.preset_notice = Some((message, false));
+            }
+            Err(PresetError::ExternalChange) => {
+                draft.preset_external_change = true;
+                draft.preset_notice = Some((
+                    translate_core_message(&PresetError::ExternalChange.to_string(), language),
+                    true,
+                ));
+            }
+            Err(error) => {
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
+            }
+        }
+    }
+
+    pub(crate) fn delete_user_preset(&mut self, id: &str) {
+        let language = self.language();
+        let View::Rules(draft) = &mut self.view else {
+            return;
+        };
+        let mut candidate = draft.preset_store.clone();
+        let deleted = match candidate.delete_user_preset(id, language.code()) {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                draft.confirm_delete_preset = None;
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
+                return;
+            }
+        };
+        match presets::commit_at(candidate, &draft.presets_path, true) {
+            Ok(saved) => {
+                draft.preset_store = saved;
+                draft.has_previous_backup = presets::has_previous_backup(&draft.presets_path);
+                draft.preset_external_change = false;
+                draft.confirm_delete_preset = None;
+                let message = match language {
+                    Language::ZhCn => format!("已删除预设: {}", deleted.name),
+                    Language::EnUs => format!("Deleted preset: {}", deleted.name),
+                };
+                draft.preset_notice = Some((message, false));
+            }
+            Err(PresetError::ExternalChange) => {
+                draft.preset_external_change = true;
+                draft.confirm_delete_preset = None;
+                draft.preset_notice = Some((
+                    translate_core_message(&PresetError::ExternalChange.to_string(), language),
+                    true,
+                ));
+            }
+            Err(error) => {
+                draft.confirm_delete_preset = None;
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
+            }
+        }
+    }
+
+    pub(crate) fn import_presets_from_path(&mut self, file_path: &Path) {
+        let language = self.language();
+        let View::Rules(draft) = &mut self.view else {
+            return;
+        };
+        let mut candidate = draft.preset_store.clone();
+        let report = match presets::import_from_file(&mut candidate, file_path) {
+            Ok(report) => report,
+            Err(error) => {
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
+                return;
+            }
+        };
+        match presets::commit_at(candidate, &draft.presets_path, true) {
+            Ok(saved) => {
+                draft.preset_store = saved;
+                draft.has_previous_backup = presets::has_previous_backup(&draft.presets_path);
+                draft.preset_external_change = false;
+                draft.preset_notice = Some((format_import_notice(language, &report), false));
+            }
+            Err(PresetError::ExternalChange) => {
+                draft.preset_external_change = true;
+                draft.preset_notice = Some((
+                    translate_core_message(&PresetError::ExternalChange.to_string(), language),
+                    true,
+                ));
+            }
+            Err(error) => {
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
+            }
+        }
+    }
+
+    pub(crate) fn export_presets_to_path(&mut self, file_path: &Path, preset_id: Option<&str>) {
+        let language = self.language();
+        let View::Rules(draft) = &mut self.view else {
+            return;
+        };
+        let presets_to_export = match preset_id {
+            Some(id) => match draft.preset_store.resolve(id, language.code()) {
+                Ok(entry) => vec![entry.preset],
+                Err(error) => {
+                    draft.preset_notice =
+                        Some((translate_core_message(&error.to_string(), language), true));
+                    return;
+                }
+            },
+            None => {
+                if draft.preset_store.presets.is_empty() {
+                    draft.preset_notice =
+                        Some((language.text("没有可导出的自定义预设").to_owned(), true));
+                    return;
+                }
+                draft.preset_store.presets.clone()
+            }
+        };
+
+        match presets::export_to_file(file_path, &presets_to_export) {
+            Ok(()) => {
+                let count = presets_to_export.len();
+                let message = match language {
+                    Language::ZhCn => {
+                        format!("已导出 {count} 个预设至 {}", file_path.display())
+                    }
+                    Language::EnUs => {
+                        format!("Exported {count} preset(s) to {}", file_path.display())
+                    }
+                };
+                draft.preset_notice = Some((message, false));
+            }
+            Err(error) => {
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
+            }
+        }
+    }
+
+    pub(crate) fn rollback_preset_store(&mut self) {
+        let language = self.language();
+        let View::Rules(draft) = &mut self.view else {
+            return;
+        };
+        match presets::restore_previous_at(&draft.presets_path) {
+            Ok(restored) => {
+                draft.preset_store = restored;
+                draft.has_previous_backup = presets::has_previous_backup(&draft.presets_path);
+                draft.preset_external_change = false;
+                draft.confirm_rollback_presets = false;
+                draft.confirm_delete_preset = None;
+                draft.preset_notice =
+                    Some((language.text("已恢复到上一次预设库状态").to_owned(), false));
+            }
+            Err(error) => {
+                draft.confirm_rollback_presets = false;
+                draft.preset_notice =
+                    Some((translate_core_message(&error.to_string(), language), true));
             }
         }
     }
@@ -1854,6 +2182,48 @@ pub(crate) fn display_path(path: &Path, base: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .into_owned()
+}
+
+fn format_import_notice(language: Language, report: &presets::ImportReport) -> String {
+    let count = report.items.len();
+    let renamed: Vec<String> = report
+        .items
+        .iter()
+        .filter(|item| item.saved_name != item.original_name)
+        .map(|item| format!("{} -> {}", item.original_name, item.saved_name))
+        .collect();
+    let warnings: Vec<String> = report
+        .items
+        .iter()
+        .filter(|item| !item.regex_warning_rules.is_empty())
+        .map(|item| {
+            let nums = item
+                .regex_warning_rules
+                .iter()
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{} ({nums})", item.saved_name)
+        })
+        .collect();
+
+    let mut message = match language {
+        Language::ZhCn => format!("已导入 {count} 个预设"),
+        Language::EnUs => format!("Imported {count} preset(s)"),
+    };
+    if !renamed.is_empty() {
+        message.push_str(&match language {
+            Language::ZhCn => format!("；重名已另存副本: {}", renamed.join("、")),
+            Language::EnUs => format!("; saved duplicates as copies: {}", renamed.join(", ")),
+        });
+    }
+    if !warnings.is_empty() {
+        message.push_str(&match language {
+            Language::ZhCn => format!("；包含无效正则警告: {}", warnings.join("、")),
+            Language::EnUs => format!("; invalid regex warnings: {}", warnings.join(", ")),
+        });
+    }
+    message
 }
 
 pub(crate) fn should_execute_without_confirmation(

@@ -12,6 +12,8 @@
 
 日志位于同目录的 `log` 文件夹。配置缺失时会创建默认文件；JSON 损坏时，原文件会先备份为 `config.json.bak`，然后恢复默认
 
+自动规则预设与收藏保存在同目录的侧车文件 `rule_presets.json` 中（仅在保存自定义预设或收藏后创建），`config.json` 保持 `version = 1` 不变且不受影响。覆盖保存、删除或导入预设前会生成 `rule_presets.json.prev` 供回退使用；若 `rule_presets.json` 损坏，会先备份为 `rule_presets.json.bak` 再恢复默认状态。`config reset` 仅重置 `config.json`，不会删除 `rule_presets.json`
+
 使用 `--debug` 时，调试日志会以追加模式写入同目录的 `debug.log`（UTF-8 / LF）。未传入 `--debug` 时不会创建该文件；`history clear` 只清理 `log` 目录下的重命名历史与撤销数据，不会删除 `debug.log`
 
 ## 全部配置键

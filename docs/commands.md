@@ -7,6 +7,7 @@
 | `help [topic]`                                            | 查看总帮助或某个子命令帮助 |
 | `config [操作]`                                           | 查看、修改或重置配置       |
 | [`rename [paths...] [选项]`](usage.md#rename完整参数参考) | 批量重命名                 |
+| `preset [操作]`                                           | 管理自动规则预设与收藏     |
 | `restore [--all] [--partial] [--yes]`                     | 按日志恢复                 |
 | `history [--all]`                                         | 查看日志                   |
 | `history clear [--yes]`                                   | 清除历史日志与恢复数据     |
@@ -39,6 +40,7 @@ onomedit-gui --debug
 onomedit help
 onomedit help rename
 onomedit help config
+onomedit help preset
 onomedit help restore
 onomedit help history
 onomedit help gui
@@ -107,6 +109,103 @@ onomedit config set respect_gitignore true   # 恢复默认过滤
 ```
 
 `--no-gitignore` 只覆盖本次 CLI 调用，其他 `exclude.*` 排除设置继续生效。GUI 使用配置中的 `respect_gitignore`；更改配置后重启 GUI。仓库外的路径保留，Git 缺失或检查失败时沿用原候选列表
+
+如需单次使用自动规则预设而不修改 `config.json`，可向 `rename` 传入 `--preset PRESET`，详见 [`rename` 完整参数参考](usage.md#--preset-preset)
+
+## `preset`
+
+管理内置常用预设、自定义预设、收藏、导入导出与预设库回退。预设与收藏存储在配置目录的 `rule_presets.json` 中，不修改 `config.json` 格式；规则含义与 7 个内置预设清单见[自动规则预设](auto-rules.md#预设与收藏)。
+
+指定 `<PRESET>` 时可使用完整 ID（如 `builtin.space_to_hyphen_lower`）、内置短名（如 `space_to_hyphen_lower`）或中英文名称（不区分大小写）。
+
+### `preset` / `preset list [--favorites]`
+
+列出全部内置与自定义预设，展示收藏星标、ID、名称、来源、规则数和说明。不带操作直接运行 `onomedit preset` 等同于 `onomedit preset list`
+
+```powershell
+onomedit preset
+onomedit preset list
+onomedit preset --favorites
+onomedit preset list --favorites
+```
+
+### `preset show <PRESET>`
+
+以格式化 JSON 输出指定预设的完整定义
+
+```powershell
+onomedit preset show space_to_hyphen_lower
+onomedit preset show "我的规则"
+```
+
+### `preset apply <PRESET> [--replace]`
+
+将预设中的规则写入 `config.json` 的 `auto_rules`。默认**追加**到现有规则末尾；传入 `--replace` 时用该预设**替换**现有 `auto_rules`
+
+```powershell
+onomedit preset apply space_to_hyphen_lower
+onomedit preset apply space_to_hyphen_lower --replace
+```
+
+如果只想单次试跑而不改动 `config.json`，请改用 [`onomedit rename --preset PRESET`](usage.md#--preset-preset)
+
+### `preset save <NAME> [--description TEXT] [--favorite] [--enabled-only] [--overwrite]`
+
+将当前 `config.json` 中的 `auto_rules` 保存为自定义预设。当前没有可保存的规则时会报错退出
+
+- `--description TEXT`：设置预设说明（默认空）
+- `--favorite`：保存时同时加入收藏
+- `--enabled-only`：仅保存 `enabled = true` 的规则
+- `--overwrite`：已存在同名自定义预设时直接覆盖（保留原 ID 并写入 `rule_presets.json.prev` 备份）；未传入该选项时，重名会自动另存为 `NAME (2)`、`NAME (3)` 等副本
+
+```powershell
+onomedit preset save "我的规则" --description "清理空格与小写" --enabled-only --favorite
+onomedit preset save "我的规则" --overwrite
+```
+
+### `preset favorite <PRESET> [--off]`
+
+收藏指定预设（内置或自定义均可）；传入 `--off` 取消收藏
+
+```powershell
+onomedit preset favorite space_to_hyphen_lower
+onomedit preset favorite space_to_hyphen_lower --off
+```
+
+### `preset delete <PRESET> [--yes]`
+
+删除自定义预设。内置预设为只读，不能删除。默认显示目标名称和 ID 并请求 `[y/N]` 确认，传入 `--yes` 跳过确认；删除前自动将当前预设库备份为 `rule_presets.json.prev`
+
+```powershell
+onomedit preset delete "我的规则"
+onomedit preset delete "我的规则" --yes
+```
+
+### `preset import <FILE>`
+
+从 JSON 文件导入预设（上限 1 MiB，支持 UTF-8 及 BOM），支持预设包（`{"presets": [...]}`）、单个预设对象（`{"rules": [...]}`）和裸 `auto_rules` 数组三种格式。导入采用全量校验、只增不覆策略：重名自动另存为 `名称 (2)` 副本，并先备份原库为 `rule_presets.json.prev`；若规则含无效正则会保留并在 `stderr` 输出提示
+
+```powershell
+onomedit preset import presets.json
+```
+
+### `preset export <FILE> [--preset PRESET]`
+
+以 `{"version": 1, "presets": [...]}` 预设包格式导出到 JSON 文件。默认导出全部自定义预设；传入 `--preset PRESET` 可只导出指定预设（包括内置预设）
+
+```powershell
+onomedit preset export presets.json
+onomedit preset export single.json --preset space_to_hyphen_lower
+```
+
+### `preset rollback [--yes]`
+
+将 `rule_presets.json` 回退到上一次覆盖保存、删除或导入前生成的备份 `rule_presets.json.prev`。默认请求 `[y/N]` 确认，传入 `--yes` 跳过确认；回退时会把当前内容移入 `.prev`，再次执行可切换回回退前的状态
+
+```powershell
+onomedit preset rollback
+onomedit preset rollback --yes
+```
 
 ## `restore [--all] [--partial] [--yes]`
 

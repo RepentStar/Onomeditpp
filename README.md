@@ -93,7 +93,7 @@ onomedit config set-editor code -w  # VS Code，等待临时文件关闭
 | 排序 & 编号    | 按名称 / 时间 / 大小排序，`--reverse` 反转，编号顺序跟着走            | `--sort-by mtime`                 |
 | Git 忽略过滤   | 默认按 Git 忽略规则过滤，Git 缺失或检查失败时保留候选项               | `--no-gitignore` 可关             |
 | 排除项         | 默认跳过隐藏 / 系统 / 符号链接，还能追加文件、目录、只读              | `--exclude h s`                   |
-| 自动规则       | 常用替换 / 正则 / 大小写 / 插入存成规则，不开编辑器直接跑             | `--no-editor`                     |
+| 自动规则与预设 | 常用替换 / 正则 / 大小写 / 插入存成规则或预设，支持收藏与导入导出   | `onomedit preset` / `--no-editor` |
 | 预览试跑       | `--dry-run` 只看计划不动文件，还能显示差异和编辑距离                  | `--dry-run`                       |
 | 冲突安全       | 重名整批中止、被占用自动编号、交换 / 链用临时名两阶段搞定             | 自动处理，不用操心                |
 | 名称清理       | 非法字符、保留名、尾随点空格自动收拾干净                              | 默认开启                          |
@@ -284,7 +284,7 @@ onomedit rename "*.jpg" --no-editor --dry-run
 onomedit rename "*.jpg" --no-editor
 ```
 
-这组规则会把 `My Photo.JPG` 改为 `my-photo.JPG`。规则保存在配置中，可以组合替换、正则、大小写转换、插入和模板；详见 [自动规则](docs/auto-rules.md)
+这组规则会把 `My Photo.JPG` 改为 `my-photo.JPG`。规则保存在配置中，也可以直接使用内置预设、收藏或 `onomedit rename "*.jpg" --preset space_to_hyphen_lower --no-editor --dry-run` 单次套用；详见 [自动规则](docs/auto-rules.md)
 
 ![自动规则：不打开编辑器直接应用规则](demos/auto-rules.gif)
 
@@ -345,8 +345,8 @@ onomedit restore --partial
 | ----------------------------------- | -------------------------------------------------------- |
 | [路径与输入](docs/usage.md)         | 路径类型、glob、递归、目录展开、排序及 `rename` 全部参数 |
 | [模板占位符](docs/templates.md)     | 变量、函数、编号顺序、严格语法和计划确认                 |
-| [自动规则](docs/auto-rules.md)      | 规则字段、执行顺序、JSON 配置和完整示例                  |
-| [命令参考](docs/commands.md)        | `config`、`restore`、`history`、`completion` 等子命令    |
+| [自动规则](docs/auto-rules.md)      | 规则字段、内置预设、收藏、导入导出、JSON 配置和完整示例  |
+| [命令参考](docs/commands.md)        | `config`、`preset`、`restore`、`history`、`completion` 等子命令 |
 | [配置参考](docs/configuration.md)   | 配置文件位置、全部配置键和编辑器探测顺序                 |
 | [GUI 使用说明](docs/gui.md)         | 预览、确认、选择执行项和窗口行为                         |
 | [安全与恢复](docs/safety.md)        | 名称清理、冲突处理、日志、撤销边界和版本迁移             |

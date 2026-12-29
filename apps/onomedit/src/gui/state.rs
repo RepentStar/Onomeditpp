@@ -6,7 +6,10 @@ use onomedit_core::diff::{diff_text, levenshtein};
 use onomedit_core::journal::RestoreSnapshot;
 use onomedit_core::path::{PathItem, PathType};
 use onomedit_core::pipeline::{IdentitySnapshot, RenamePair, RenameResult, TemplatePlan};
+use onomedit_core::presets::{self, PresetStore};
 use onomedit_core::rules::Rule;
+
+pub(crate) const MAX_RULES_UNDO_STEPS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {
@@ -346,16 +349,117 @@ impl QuickEditState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PresetFilter {
+    #[default]
+    All,
+    Favorites,
+    Builtin,
+    User,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SavePresetForm {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) favorite: bool,
+    pub(crate) enabled_only: bool,
+    pub(crate) duplicate_conflict: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RulesDraft {
     pub(crate) config: Config,
+    pub(crate) initial_rules: Vec<Rule>,
+    pub(crate) undo_stack: Vec<Vec<Rule>>,
+    pub(crate) preset_store: PresetStore,
+    pub(crate) presets_path: PathBuf,
+    pub(crate) has_previous_backup: bool,
+    pub(crate) preset_panel_open: bool,
+    pub(crate) preset_filter: PresetFilter,
+    pub(crate) save_preset_modal: Option<SavePresetForm>,
+    pub(crate) confirm_delete_preset: Option<(String, String)>,
+    pub(crate) confirm_rollback_presets: bool,
+    pub(crate) preset_notice: Option<(String, bool)>,
+    pub(crate) preset_external_change: bool,
 }
 
 impl RulesDraft {
+    #[cfg(test)]
     pub(crate) fn new(config: &Config) -> Self {
+        Self::new_with_presets(config, PresetStore::default(), presets::presets_path())
+    }
+
+    pub(crate) fn new_with_presets(
+        config: &Config,
+        preset_store: PresetStore,
+        presets_path: PathBuf,
+    ) -> Self {
         Self {
+            initial_rules: config.auto_rules.clone(),
             config: config.clone(),
+            undo_stack: Vec::new(),
+            preset_store,
+            presets_path,
+            has_previous_backup: false,
+            preset_panel_open: true,
+            preset_filter: PresetFilter::All,
+            save_preset_modal: None,
+            confirm_delete_preset: None,
+            confirm_rollback_presets: false,
+            preset_notice: None,
+            preset_external_change: false,
         }
+    }
+
+    pub(crate) fn push_undo_snapshot(&mut self) {
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|top| top == &self.config.auto_rules)
+        {
+            return;
+        }
+        self.undo_stack.push(self.config.auto_rules.clone());
+        if self.undo_stack.len() > MAX_RULES_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    pub(crate) fn apply_preset(&mut self, rules: &[Rule], replace: bool) {
+        let next = presets::apply_preset_rules(&self.config.auto_rules, rules, replace);
+        if next == self.config.auto_rules {
+            return;
+        }
+        self.push_undo_snapshot();
+        self.config.auto_rules = next;
+    }
+
+    pub(crate) fn undo_last_apply(&mut self) -> bool {
+        if let Some(previous) = self.undo_stack.pop() {
+            self.config.auto_rules = previous;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn restore_initial_rules(&mut self) -> bool {
+        if self.config.auto_rules == self.initial_rules {
+            return false;
+        }
+        self.push_undo_snapshot();
+        self.config.auto_rules = self.initial_rules.clone();
+        true
+    }
+
+    pub(crate) fn clear_all_rules(&mut self) -> bool {
+        if self.config.auto_rules.is_empty() {
+            return false;
+        }
+        self.push_undo_snapshot();
+        self.config.auto_rules.clear();
+        true
     }
 
     pub(crate) fn finish(mut self) -> Result<Config, String> {
@@ -380,7 +484,7 @@ pub(crate) struct HistoryViewState {
 pub(crate) enum View {
     Main,
     QuickEdit(QuickEditState),
-    Rules(RulesDraft),
+    Rules(Box<RulesDraft>),
     History(HistoryViewState),
     Confirm(ConfirmationState),
     Settings(SettingsDraft),
