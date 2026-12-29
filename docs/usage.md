@@ -94,7 +94,11 @@ onomedit rename .\照片 --depth 0             # 修改“照片”目录本身
 onomedit rename
 ```
 
-Windows 优先读取资源管理器的文件列表（CF_HDROP），也能解析以空格或换行分隔的文本路径；带空格的文本路径应放在双引号内。macOS 使用 `pbpaste`。Linux 会尝试 `wl-paste`（Wayland）、`xclip` 或 `xsel`（设置 `WAYLAND_DISPLAY` 时优先使用 `wl-paste`），同时支持从 Linux 文件管理器复制的 `text/uri-list`（`file://...`）以及纯文本路径
+Windows 优先读取资源管理器的文件列表（CF_HDROP）。Linux 支持文件管理器复制的 `text/uri-list`（本地 `file://...`）。这两类文件列表在普通模式和 `--absolute` 模式下都只按字面路径收集。即使选中的文件已被移走，名称里的 `*`、`?` 和 `[]` 也不会匹配其他文件
+
+纯文本剪贴板仍支持 glob，路径用空格或换行分隔，含空格的路径请加双引号。macOS 使用 `pbpaste`
+
+Linux 设置了非空 `WAYLAND_DISPLAY` 时先用 Wayland（`wl-paste`），否则先用 X11（`xclip`，文本还会尝试 `xsel`）。每个显示系统先读 URI 列表，再试文本。工具不可用或格式不支持时继续尝试，当前显示系统的工具都无法提供所需格式时才回退到另一套。成功读取空内容、无可用路径或读取超时都会停止探测，避免误用旧列表。每条命令的 1.5 秒时限包含输出读取和进程退出
 
 ### stdin 管道
 

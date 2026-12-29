@@ -19,18 +19,25 @@ pub fn read_stream_paths(reader: impl BufRead) -> io::Result<Vec<String>> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathSource {
+    Patterns,
+    FileList,
+}
+
 /// `**` is recursive when it occupies a whole path segment. With `recursive`,
 /// insert it before the final glob segment unless already present.
 /// Explicit file and directory paths are left unchanged.
 pub fn collect_paths(raw_paths: &[String], recursive: bool) -> Vec<PathBuf> {
-    collect(raw_paths, recursive, false)
+    collect(raw_paths, recursive, false, PathSource::Patterns)
 }
 
-pub(crate) fn collect_absolute_paths(raw_paths: &[String], recursive: bool) -> Vec<PathBuf> {
-    collect(raw_paths, recursive, true)
-}
-
-fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf> {
+pub(crate) fn collect(
+    raw_paths: &[String],
+    recursive: bool,
+    absolute: bool,
+    source: PathSource,
+) -> Vec<PathBuf> {
     let started = crate::debug_log::is_enabled().then(Instant::now);
     let options = MatchOptions {
         case_sensitive: !cfg!(windows),
@@ -56,7 +63,8 @@ fn collect(raw_paths: &[String], recursive: bool, absolute: bool) -> Vec<PathBuf
             output.push(literal);
             continue;
         }
-        if has_magic(raw) {
+        // A vanished file-manager selection must never broaden into a pattern.
+        if source == PathSource::Patterns && has_magic(raw) {
             glob_count += 1;
             let recursive_glob = recursive
                 || Path::new(raw)
@@ -1390,8 +1398,12 @@ mod tests {
             return;
         }
 
-        let paths =
-            collect_absolute_paths(&[root.join("**").to_string_lossy().into_owned()], false);
+        let paths = collect(
+            &[root.join("**").to_string_lossy().into_owned()],
+            false,
+            true,
+            PathSource::Patterns,
+        );
         assert!(paths.contains(&link));
         assert!(paths.contains(&file));
         assert!(!paths.contains(&real_dir));

@@ -1,8 +1,9 @@
-#[cfg(not(windows))]
-use std::io::Read;
-#[cfg(not(windows))]
+use onomedit_core::collection::PathSource;
+#[cfg(any(unix, test))]
+use std::io::{self, Read};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
-#[cfg(not(windows))]
+#[cfg(any(unix, test))]
 use std::time::{Duration, Instant};
 
 pub fn parse_path_text(text: &str) -> Vec<String> {
@@ -89,46 +90,78 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
-const WL_PASTE_TEXT: (&str, &[&str]) =
-    ("wl-paste", &["wl-paste", "--no-newline", "--type", "text"]);
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
-const XCLIP_TEXT: (&str, &[&str]) = ("xclip", &["xclip", "-o", "-selection", "clipboard"]);
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
-const XSEL_TEXT: (&str, &[&str]) = ("xsel", &["xsel", "-b"]);
-
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
-const WL_PASTE_URI_LIST: (&str, &[&str]) = (
-    "wl-paste",
-    &["wl-paste", "--no-newline", "--type", "text/uri-list"],
-);
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
-const XCLIP_URI_LIST: (&str, &[&str]) = (
-    "xclip",
-    &[
-        "xclip",
-        "-o",
-        "-selection",
-        "clipboard",
-        "-t",
-        "text/uri-list",
-    ],
-);
-
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
-fn linux_text_commands(wayland: bool) -> [(&'static str, &'static [&'static str]); 3] {
+fn linux_commands(wayland: bool) -> [(&'static [&'static str], PathSource); 5] {
+    use PathSource::{FileList, Patterns};
+    let wl_uri: (&[&str], _) = (
+        &["wl-paste", "--no-newline", "--type", "text/uri-list"],
+        FileList,
+    );
+    let wl_text: (&[&str], _) = (&["wl-paste", "--no-newline", "--type", "text"], Patterns);
+    let x_uri: (&[&str], _) = (
+        &[
+            "xclip",
+            "-o",
+            "-selection",
+            "clipboard",
+            "-t",
+            "text/uri-list",
+        ],
+        FileList,
+    );
+    let x_text: (&[&str], _) = (&["xclip", "-o", "-selection", "clipboard"], Patterns);
+    let xsel: (&[&str], _) = (&["xsel", "-b"], Patterns);
     if wayland {
-        [WL_PASTE_TEXT, XCLIP_TEXT, XSEL_TEXT]
+        [wl_uri, wl_text, x_uri, x_text, xsel]
     } else {
-        [XCLIP_TEXT, XSEL_TEXT, WL_PASTE_TEXT]
+        [x_uri, x_text, xsel, wl_uri, wl_text]
     }
 }
 
+#[cfg(any(unix, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeError {
+    Unavailable,
+    Unsupported,
+    Failed,
+}
+
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
-fn linux_uri_list_commands(wayland: bool) -> [(&'static str, &'static [&'static str]); 2] {
-    if wayland {
-        [WL_PASTE_URI_LIST, XCLIP_URI_LIST]
-    } else {
-        [XCLIP_URI_LIST, WL_PASTE_URI_LIST]
+fn read_linux_clipboard(
+    wayland: bool,
+    include_files: bool,
+    mut probe: impl FnMut(&[&str]) -> Result<String, ProbeError>,
+) -> Option<(String, PathSource)> {
+    for (command, source) in linux_commands(wayland) {
+        if !include_files && source == PathSource::FileList {
+            continue;
+        }
+        let result = probe(command);
+        onomedit_core::debug_event!(
+            "platform.clipboard",
+            "probe tool={} format={:?} error={:?}",
+            command[0],
+            source,
+            result.as_ref().err()
+        );
+        match result {
+            // A successful read owns the result, even if it has no usable paths.
+            Ok(text) => return Some((text, source)),
+            Err(ProbeError::Unavailable | ProbeError::Unsupported) => continue,
+            Err(ProbeError::Failed) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn linux_path_input(
+    wayland: bool,
+    probe: impl FnMut(&[&str]) -> Result<String, ProbeError>,
+) -> (Vec<String>, PathSource) {
+    match read_linux_clipboard(wayland, true, probe) {
+        Some((text, PathSource::FileList)) => (parse_uri_list(&text), PathSource::FileList),
+        Some((text, PathSource::Patterns)) => (parse_path_text(&text), PathSource::Patterns),
+        None => (Vec::new(), PathSource::Patterns),
     }
 }
 
@@ -138,6 +171,10 @@ fn has_wayland_display() -> bool {
 }
 
 pub fn get_paths() -> Vec<String> {
+    get_path_input().0
+}
+
+pub fn get_path_input() -> (Vec<String>, PathSource) {
     #[cfg(windows)]
     if let Some(paths) = windows_clipboard::get_hdrop() {
         onomedit_core::debug_event!(
@@ -145,30 +182,22 @@ pub fn get_paths() -> Vec<String> {
             "get_paths source=windows_cf_hdrop count={}",
             paths.len()
         );
-        return paths;
+        return (paths, PathSource::FileList);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    for (source, command) in linux_uri_list_commands(has_wayland_display()) {
-        if let Some(uri_text) = run(command) {
-            let paths = parse_uri_list(&uri_text);
-            if !paths.is_empty() {
-                onomedit_core::debug_event!(
-                    "platform.clipboard",
-                    "get_paths source=linux_uri_list tool={} count={}",
-                    source,
-                    paths.len()
-                );
-                return paths;
-            }
-        }
+    {
+        linux_path_input(has_wayland_display(), run)
     }
-    let paths = get_text().map_or_else(Vec::new, |text| parse_path_text(&text));
-    onomedit_core::debug_event!(
-        "platform.clipboard",
-        "get_paths source=text_fallback count={}",
-        paths.len()
-    );
-    paths
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let paths = get_text().map_or_else(Vec::new, |text| parse_path_text(&text));
+        onomedit_core::debug_event!(
+            "platform.clipboard",
+            "get_paths source=text_fallback count={}",
+            paths.len()
+        );
+        (paths, PathSource::Patterns)
+    }
 }
 
 pub fn get_text() -> Option<String> {
@@ -185,7 +214,7 @@ pub fn get_text() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let text = run(&["pbpaste"]);
+        let text = run(&["pbpaste"]).ok();
         onomedit_core::debug_event!(
             "platform.clipboard",
             "get_text source=pbpaste available={} len={}",
@@ -196,87 +225,98 @@ pub fn get_text() -> Option<String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let mut source = "none";
-        let mut text = None;
-        for (name, command) in linux_text_commands(has_wayland_display()) {
-            if let Some(output) = run(command) {
-                source = name;
-                text = Some(output);
-                break;
-            }
-        }
-        onomedit_core::debug_event!(
-            "platform.clipboard",
-            "get_text source={} available={} len={}",
-            source,
-            text.is_some(),
-            text.as_ref().map_or(0, String::len)
-        );
-        return text;
+        return read_linux_clipboard(has_wayland_display(), false, run).map(|(text, _)| text);
     }
     #[allow(unreachable_code)]
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 const CLIPBOARD_COMMAND_TIMEOUT: Duration = Duration::from_millis(1500);
 
-#[cfg(not(windows))]
-const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-#[cfg(not(windows))]
-fn run(command: &[&str]) -> Option<String> {
+#[cfg(unix)]
+fn run(command: &[&str]) -> Result<String, ProbeError> {
     run_with_timeout(command, CLIPBOARD_COMMAND_TIMEOUT)
 }
 
-#[cfg(not(windows))]
-fn run_with_timeout(command: &[&str], timeout: Duration) -> Option<String> {
+#[cfg(unix)]
+fn run_with_timeout(command: &[&str], timeout: Duration) -> Result<String, ProbeError> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::{net::UnixStream, process::CommandExt};
+
+    let deadline = Instant::now() + timeout;
+    // A socket pair lets us make only the read end nonblocking using std.
+    let (reader, writer) = UnixStream::pair().map_err(|_| ProbeError::Failed)?;
+    reader
+        .set_nonblocking(true)
+        .map_err(|_| ProbeError::Failed)?;
     let mut child = Command::new(command[0])
         .args(&command[1..])
+        .process_group(0)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
+        .map_err(|_| ProbeError::Unavailable)?;
+
+    let result = read_command_output(reader, deadline, || {
+        child
+            .try_wait()
+            .map(|status| status.map(|exit| exit.success()))
     });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    onomedit_core::debug_warn!(
-                        "platform.clipboard",
-                        "command_timeout cmd={:?} timeout_ms={}",
-                        command[0],
-                        timeout.as_millis()
-                    );
-                    break None;
+    if result.is_err() {
+        unsafe extern "C" {
+            fn killpg(group: i32, signal: i32) -> i32;
+        }
+        // SAFETY: process_group(0) created a private group. We only reap the
+        // leader after EOF, so its PID cannot be reused on this error path.
+        unsafe { killpg(child.id() as i32, 9) };
+        let _ = child.kill();
+        let _ = child.wait();
+        onomedit_core::debug_warn!(
+            "platform.clipboard",
+            "command_failed cmd={:?} error={:?}",
+            command[0],
+            result.as_ref().err()
+        );
+    }
+    match result {
+        Ok((true, bytes)) => String::from_utf8(bytes).map_err(|_| ProbeError::Failed),
+        Ok((false, _)) => Err(ProbeError::Unsupported),
+        Err(_) => Err(ProbeError::Failed),
+    }
+}
+
+#[cfg(any(unix, test))]
+fn read_command_output(
+    mut reader: impl Read,
+    deadline: Instant,
+    mut try_wait: impl FnMut() -> io::Result<Option<bool>>,
+) -> io::Result<(bool, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 16384];
+    let mut eof = false;
+    while Instant::now() < deadline {
+        if !eof {
+            match reader.read(&mut buffer) {
+                Ok(0) => eof = true,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buffer[..n]);
+                    continue;
                 }
-                std::thread::sleep(
-                    CLIPBOARD_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-                );
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
             }
         }
-    };
-    let exit = status?;
-    if !exit.success() {
-        return None;
+        if eof && let Some(success) = try_wait()? {
+            return Ok((success, bytes));
+        }
+        std::thread::sleep(
+            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    let bytes = reader.join().ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Err(io::ErrorKind::TimedOut.into())
 }
 
 #[cfg(windows)]
@@ -451,43 +491,113 @@ mod tests {
 
     #[test]
     fn linux_clipboard_commands_prioritize_wayland_or_x11() {
-        let wayland_text = linux_text_commands(true);
-        assert_eq!(
-            wayland_text.map(|(name, _)| name),
-            ["wl-paste", "xclip", "xsel"]
-        );
-        assert_eq!(
-            wayland_text[0].1,
-            &["wl-paste", "--no-newline", "--type", "text"]
-        );
+        use PathSource::{FileList, Patterns};
+        let expected: [(&[&str], _); 5] = [
+            (
+                &["wl-paste", "--no-newline", "--type", "text/uri-list"],
+                FileList,
+            ),
+            (&["wl-paste", "--no-newline", "--type", "text"], Patterns),
+            (
+                &[
+                    "xclip",
+                    "-o",
+                    "-selection",
+                    "clipboard",
+                    "-t",
+                    "text/uri-list",
+                ],
+                FileList,
+            ),
+            (&["xclip", "-o", "-selection", "clipboard"], Patterns),
+            (&["xsel", "-b"], Patterns),
+        ];
+        for wayland in [true, false] {
+            let mut order = expected;
+            if !wayland {
+                order.rotate_left(2);
+            }
+            assert_eq!(linux_commands(wayland), order);
+            let mut calls = 0;
+            let result = linux_path_input(wayland, |command| {
+                assert_eq!(command, order[calls].0);
+                calls += 1;
+                if calls < 5 {
+                    Err(ProbeError::Unavailable)
+                } else {
+                    Ok("*.txt".into())
+                }
+            });
+            assert_eq!(calls, 5);
+            assert_eq!(result, (vec!["*.txt".into()], Patterns));
+        }
+    }
 
-        let x11_text = linux_text_commands(false);
-        assert_eq!(
-            x11_text.map(|(name, _)| name),
-            ["xclip", "xsel", "wl-paste"]
-        );
-        assert_eq!(x11_text[0].1, &["xclip", "-o", "-selection", "clipboard"]);
-        assert_eq!(x11_text[1].1, &["xsel", "-b"]);
+    #[test]
+    fn preferred_display_text_precedes_stale_file_list() {
+        for wayland in [true, false] {
+            let input = linux_path_input(wayland, |command| {
+                if (command[0] == "wl-paste") != wayland {
+                    Ok("file:///tmp/old.txt".into())
+                } else if command.contains(&"text/uri-list") {
+                    Err(ProbeError::Unsupported)
+                } else {
+                    Ok("/tmp/current*.txt".into())
+                }
+            });
+            assert_eq!(
+                input,
+                (vec!["/tmp/current*.txt".into()], PathSource::Patterns)
+            );
+        }
+    }
 
-        let wayland_uri = linux_uri_list_commands(true);
-        assert_eq!(wayland_uri.map(|(name, _)| name), ["wl-paste", "xclip"]);
-        assert_eq!(
-            wayland_uri[0].1,
-            &["wl-paste", "--no-newline", "--type", "text/uri-list"]
-        );
+    #[test]
+    fn linux_clipboard_stops_on_empty_invalid_or_failed_read() {
+        for result in [
+            Ok(""),
+            Ok("file://remote/tmp/old"),
+            Ok("file:///bad%ZZ"),
+            Err(ProbeError::Failed),
+        ] {
+            let mut calls = 0;
+            let input = linux_path_input(true, |_| {
+                calls += 1;
+                result
+                    .as_ref()
+                    .map(|s| s.to_string())
+                    .map_err(|_| ProbeError::Failed)
+            });
+            assert!(input.0.is_empty());
+            assert_eq!(calls, 1);
+        }
+        let input = linux_path_input(true, |command| {
+            assert_eq!(command[0], "wl-paste");
+            if command.contains(&"text/uri-list") {
+                Err(ProbeError::Unsupported)
+            } else {
+                Ok("   ".into())
+            }
+        });
+        assert!(input.0.is_empty());
+    }
 
-        let x11_uri = linux_uri_list_commands(false);
-        assert_eq!(x11_uri.map(|(name, _)| name), ["xclip", "wl-paste"]);
+    #[test]
+    fn uri_metacharacters_preserve_file_list_source_after_display_fallback() {
+        let input = linux_path_input(true, |command| match command[0] {
+            "wl-paste" => Err(ProbeError::Unavailable),
+            _ => Ok("file:///tmp/%2A.txt\nfile:///tmp/%3F.txt\nfile:///tmp/%5Bab%5D.txt".into()),
+        });
         assert_eq!(
-            x11_uri[0].1,
-            &[
-                "xclip",
-                "-o",
-                "-selection",
-                "clipboard",
-                "-t",
-                "text/uri-list"
-            ]
+            input,
+            (
+                vec![
+                    "/tmp/*.txt".into(),
+                    "/tmp/?.txt".into(),
+                    "/tmp/[ab].txt".into()
+                ],
+                PathSource::FileList
+            )
         );
     }
 
@@ -517,18 +627,70 @@ mod tests {
         assert_eq!(exhausted, 5);
     }
 
+    #[test]
+    fn command_deadline_requires_both_eof_and_exit() {
+        struct OpenPipe;
+        impl Read for OpenPipe {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        let deadline = || Instant::now() + Duration::from_millis(20);
+        for result in [
+            read_command_output(OpenPipe, deadline(), || Ok(Some(true))),
+            read_command_output(io::empty(), deadline(), || Ok(None)),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+        let data = vec![b'x'; 1024 * 1024];
+        let result = read_command_output(
+            data.as_slice(),
+            Instant::now() + Duration::from_secs(2),
+            || Ok(Some(true)),
+        );
+        assert_eq!(result.unwrap(), (true, data));
+    }
+
     #[cfg(unix)]
     #[test]
     fn run_with_timeout_aborts_hung_clipboard_command() {
-        let started = Instant::now();
+        for command in [
+            &["sleep", "5"][..],
+            &["sh", "-c", "printf partial; sleep 5 &"],
+            &["sh", "-c", "exec 1>&-; sleep 5"],
+        ] {
+            let started = Instant::now();
+            assert_eq!(
+                run_with_timeout(command, Duration::from_millis(50)),
+                Err(ProbeError::Failed)
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "timed-out command took too long: {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_command_drains_large_output_and_distinguishes_probe_errors() {
+        let run = |cmd: &[&str]| run_with_timeout(cmd, Duration::from_secs(3));
+        assert_eq!(run(&["printf", "hello"]).unwrap(), "hello");
         assert_eq!(
-            run_with_timeout(&["sleep", "5"], Duration::from_millis(50)),
-            None
+            run(&["dd", "if=/dev/zero", "bs=65536", "count=16"])
+                .unwrap()
+                .len(),
+            1024 * 1024
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "timed-out command took too long: {:?}",
-            started.elapsed()
+        assert_eq!(
+            run(&["/nonexistent/clipboard-helper"]),
+            Err(ProbeError::Unavailable)
+        );
+        assert_eq!(run(&["sh", "-c", "exit 1"]), Err(ProbeError::Unsupported));
+        assert_eq!(
+            run(&["sh", "-c", "printf '\\377'"]),
+            Err(ProbeError::Failed)
         );
     }
 }

@@ -2285,10 +2285,9 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
         settings.respect_gitignore
     );
 
-    let mut paths = args.paths;
-    let from_pipe = paths.is_empty() && !io::stdin().is_terminal();
-    if from_pipe {
-        paths = match collection::read_stream_paths(io::stdin().lock()) {
+    let from_pipe = args.paths.is_empty() && !io::stdin().is_terminal();
+    let (paths, source) = if from_pipe {
+        let paths = match collection::read_stream_paths(io::stdin().lock()) {
             Ok(paths) => paths,
             Err(error) => {
                 onomedit_core::debug_warn!(
@@ -2315,12 +2314,15 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
             );
             return 1;
         }
-    } else if paths.is_empty() {
-        paths = clipboard::get_paths();
+        (paths, collection::PathSource::Patterns)
+    } else if args.paths.is_empty() {
+        let (paths, source) = clipboard::get_path_input();
         onomedit_core::debug_event!("cli.rename", "input_source=clipboard paths={}", paths.len());
+        (paths, source)
     } else {
-        onomedit_core::debug_event!("cli.rename", "input_source=args paths={}", paths.len());
-    }
+        onomedit_core::debug_event!("cli.rename", "input_source=args paths={}", args.paths.len());
+        (args.paths, collection::PathSource::Patterns)
+    };
     let clipboard_text = clipboard::get_text();
     let pipeline = RenamePipeline::new(settings.clone())
         .with_clipboard_text(clipboard_text)
@@ -2328,7 +2330,7 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
         .with_absolute(args.absolute);
     let outcome = (|| {
         let session = pipeline
-            .prepare(&paths)
+            .prepare_with_source(&paths, source)
             .map_err(|error| localized_pipeline_error(&error, current()))?;
         if settings.open_editor {
             if settings.editor.trim().is_empty() {

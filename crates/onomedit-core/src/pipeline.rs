@@ -157,6 +157,14 @@ impl RenamePipeline {
     }
 
     pub fn prepare(&self, raw_paths: &[String]) -> Result<PlanSession, PipelineError> {
+        self.prepare_with_source(raw_paths, collection::PathSource::Patterns)
+    }
+
+    pub fn prepare_with_source(
+        &self,
+        raw_paths: &[String],
+        source: collection::PathSource,
+    ) -> Result<PlanSession, PipelineError> {
         let started = crate::debug_log::is_enabled().then(Instant::now);
         let cwd = if self.absolute {
             if self.config.path_type != PathType::Full {
@@ -182,11 +190,7 @@ impl RenamePipeline {
         } else {
             None
         };
-        let paths = if self.absolute {
-            collection::collect_absolute_paths(raw_paths, self.recursive)
-        } else {
-            collection::collect_paths(raw_paths, self.recursive)
-        };
+        let paths = collection::collect(raw_paths, self.recursive, self.absolute, source);
         if paths.is_empty() {
             crate::debug_warn!(
                 "core.pipeline",
@@ -2386,6 +2390,42 @@ mod tests {
 
     fn pair(old: &Path, new: &Path) -> RenamePair {
         RenamePair::new(old, new)
+    }
+
+    #[test]
+    fn vanished_file_list_entries_never_expand_as_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("a.txt");
+        fs::write(&other, "unrelated").unwrap();
+        for absolute in [false, true] {
+            let pipeline = RenamePipeline::new(Config {
+                path_type: PathType::Full,
+                respect_gitignore: false,
+                ..Config::default()
+            })
+            .with_absolute(absolute)
+            .with_recursive(true);
+            for name in ["*.txt", "?.txt", "[ab].txt"] {
+                let path = dir.path().join(name);
+                let raw = [path.to_string_lossy().into_owned()];
+                if cfg!(unix) || name.starts_with('[') {
+                    fs::write(&path, "selected").unwrap();
+                    let session = pipeline
+                        .prepare_with_source(&raw, collection::PathSource::FileList)
+                        .unwrap();
+                    assert_eq!(session.items.len(), 1);
+                    assert_eq!(session.items[0].full(), path);
+                    fs::remove_file(&path).unwrap();
+                }
+                assert!(matches!(
+                    pipeline.prepare_with_source(&raw, collection::PathSource::FileList),
+                    Err(PipelineError::NoFiles)
+                ));
+                let session = pipeline.prepare(&raw).unwrap();
+                assert_eq!(session.items.len(), 1);
+                assert_eq!(session.items[0].full(), other);
+            }
+        }
     }
 
     #[test]
