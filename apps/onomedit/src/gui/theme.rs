@@ -178,6 +178,13 @@ pub(crate) fn apply_theme(context: &egui::Context, mode: ThemeMode) -> Palette {
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
     visuals.widgets.open.corner_radius = radius;
 
+    let (egui_theme, system_theme) = match mode {
+        ThemeMode::Dark => (egui::Theme::Dark, egui::SystemTheme::Dark),
+        ThemeMode::Light => (egui::Theme::Light, egui::SystemTheme::Light),
+    };
+    context.set_theme(egui_theme);
+    context.send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme));
+
     let mut style = (*context.style()).clone();
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(8.0, 7.0);
@@ -324,64 +331,26 @@ fn system_font_candidates() -> Vec<PathBuf> {
     }
 }
 
-fn system_mono_font_candidates() -> Vec<PathBuf> {
-    if cfg!(windows) {
-        vec![
-            PathBuf::from(r"C:\Windows\Fonts\CascadiaMono.ttf"),
-            PathBuf::from(r"C:\Windows\Fonts\consola.ttf"),
-        ]
-    } else if cfg!(target_os = "macos") {
-        vec![
-            PathBuf::from("/System/Library/Fonts/SFNSMono.ttf"),
-            PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
-        ]
-    } else {
-        vec![
-            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
-            PathBuf::from("/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf"),
-        ]
-    }
-}
-
 pub(crate) fn install_system_font(context: &egui::Context) {
+    let Some(bytes) = system_font_candidates()
+        .into_iter()
+        .find_map(|path| fs::read(path).ok())
+    else {
+        return;
+    };
     let mut fonts = egui::FontDefinitions::default();
-    let mut updated = false;
-
-    if let Some(bytes) = system_font_candidates()
-        .into_iter()
-        .find_map(|path| fs::read(path).ok())
-    {
-        fonts.font_data.insert(
-            "onomedit_cjk".to_owned(),
-            egui::FontData::from_owned(bytes).into(),
-        );
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .insert(0, "onomedit_cjk".to_owned());
-        }
-        updated = true;
-    }
-
-    if let Some(bytes) = system_mono_font_candidates()
-        .into_iter()
-        .find_map(|path| fs::read(path).ok())
-    {
-        fonts.font_data.insert(
-            "onomedit_mono".to_owned(),
-            egui::FontData::from_owned(bytes).into(),
-        );
+    fonts.font_data.insert(
+        "onomedit_cjk".to_owned(),
+        egui::FontData::from_owned(bytes).into(),
+    );
+    // Keep CJK + Latin/digits on the same primary typeface across both families so mixed
+    // Chinese and ASCII filenames share an identical baseline without superscript drift.
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
         fonts
             .families
-            .entry(FontFamily::Monospace)
+            .entry(family)
             .or_default()
-            .insert(0, "onomedit_mono".to_owned());
-        updated = true;
+            .insert(0, "onomedit_cjk".to_owned());
     }
-
-    if updated {
-        context.set_fonts(fonts);
-    }
+    context.set_fonts(fonts);
 }

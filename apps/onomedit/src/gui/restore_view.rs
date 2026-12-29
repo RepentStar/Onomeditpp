@@ -173,19 +173,15 @@ impl OnomeditApp {
                             .min_col_width(36.0)
                             .show(ui, |ui| {
                                 ui.strong("#");
-                                ui.add_sized(
-                                    [280.0, 20.0],
-                                    egui::Label::new(
-                                        RichText::new(language.text("原路径")).strong(),
-                                    ),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.set_min_width(280.0);
+                                    ui.strong(language.text("原路径"));
+                                });
                                 ui.label("");
-                                ui.add_sized(
-                                    [280.0, 20.0],
-                                    egui::Label::new(
-                                        RichText::new(language.text("新路径")).strong(),
-                                    ),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.set_min_width(280.0);
+                                    ui.strong(language.text("新路径"));
+                                });
                                 ui.end_row();
 
                                 for (idx, (old, new)) in &filtered {
@@ -296,17 +292,15 @@ impl OnomeditApp {
                         .min_col_width(36.0)
                         .show(ui, |ui| {
                             ui.strong("#");
-                            ui.add_sized(
-                                [280.0, 20.0],
-                                egui::Label::new(RichText::new(language.text("当前位置")).strong()),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.set_min_width(280.0);
+                                ui.strong(language.text("当前位置"));
+                            });
                             ui.label("");
-                            ui.add_sized(
-                                [280.0, 20.0],
-                                egui::Label::new(
-                                    RichText::new(language.text("恢复至原路径")).strong(),
-                                ),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.set_min_width(280.0);
+                                ui.strong(language.text("恢复至原路径"));
+                            });
                             ui.end_row();
 
                             for (idx, (old, new)) in entries.iter().enumerate() {

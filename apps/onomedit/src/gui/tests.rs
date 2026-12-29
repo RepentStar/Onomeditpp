@@ -2460,3 +2460,27 @@ fn open_quick_edit_flushes_pending_refresh_before_capturing_paths() {
     assert_eq!(state.paths, vec![a]);
     assert_eq!(state.originals, vec!["alpha"]);
 }
+
+#[test]
+fn apply_theme_syncs_native_viewport_title_bar_theme() {
+    for (mode, expected) in [
+        (ThemeMode::Light, egui::SystemTheme::Light),
+        (ThemeMode::Dark, egui::SystemTheme::Dark),
+    ] {
+        let context = egui::Context::default();
+        let output = context.run(Default::default(), |ctx| {
+            super::theme::apply_theme(ctx, mode);
+        });
+        let commands = &output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .commands;
+        assert!(
+            commands.iter().any(
+                |cmd| matches!(cmd, egui::ViewportCommand::SetTheme(theme) if *theme == expected)
+            ),
+            "expected SetTheme({expected:?}) in viewport commands: {commands:?}"
+        );
+    }
+}
