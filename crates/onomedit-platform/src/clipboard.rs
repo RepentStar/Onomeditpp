@@ -239,13 +239,52 @@ fn run(command: &[&str]) -> Result<String, ProbeError> {
     run_with_timeout(command, CLIPBOARD_COMMAND_TIMEOUT)
 }
 
+#[cfg(target_os = "macos")]
+fn wait_for_pipe(reader: &io::PipeReader, remaining: Duration) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // Darwin <sys/poll.h> uses unsigned int for nfds_t.
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+    }
+    const POLLIN: i16 = 0x0001;
+    let mut fd = PollFd {
+        fd: reader.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    let millis = remaining
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(i32::MAX as u128);
+    // SAFETY: fd is one writable pollfd and the borrowed pipe stays open during poll.
+    match unsafe { poll(&mut fd, 1, millis as i32) } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => Err(io::ErrorKind::TimedOut.into()),
+        // A hangup can still have buffered data. Let read distinguish data from EOF.
+        _ => Ok(()),
+    }
+}
+
 #[cfg(unix)]
 fn run_with_timeout(command: &[&str], timeout: Duration) -> Result<String, ProbeError> {
     use std::os::fd::OwnedFd;
-    use std::os::unix::{net::UnixStream, process::CommandExt};
+    use std::os::unix::process::CommandExt;
 
     let deadline = Instant::now() + timeout;
-    let (mut reader, writer) = UnixStream::pair().map_err(|_| ProbeError::Failed)?;
+    // Use a pipe on macOS so draining the last bytes never needs to change
+    // socket options after the writer has closed.
+    #[cfg(target_os = "macos")]
+    let (mut reader, writer) = io::pipe().map_err(|_| ProbeError::Failed)?;
+    #[cfg(not(target_os = "macos"))]
+    let (mut reader, writer) =
+        std::os::unix::net::UnixStream::pair().map_err(|_| ProbeError::Failed)?;
     let mut child = Command::new(command[0])
         .args(&command[1..])
         .process_group(0)
@@ -257,7 +296,9 @@ fn run_with_timeout(command: &[&str], timeout: Duration) -> Result<String, Probe
 
     let result = read_command_output(
         |buffer, remaining| {
-            // Wake on data. Sleeping between small socket refills can exhaust the deadline.
+            #[cfg(target_os = "macos")]
+            wait_for_pipe(&reader, remaining)?;
+            #[cfg(not(target_os = "macos"))]
             reader.set_read_timeout(Some(remaining))?;
             reader.read(buffer)
         },
@@ -268,7 +309,7 @@ fn run_with_timeout(command: &[&str], timeout: Duration) -> Result<String, Probe
                 .map(|status| status.map(|exit| exit.success()))
         },
     );
-    if result.is_err() {
+    if let Err(error) = &result {
         unsafe extern "C" {
             fn killpg(group: i32, signal: i32) -> i32;
         }
@@ -281,11 +322,17 @@ fn run_with_timeout(command: &[&str], timeout: Duration) -> Result<String, Probe
             "platform.clipboard",
             "command_failed cmd={:?} error={:?}",
             command[0],
-            result.as_ref().err()
+            error
         );
+        #[cfg(test)]
+        eprintln!("{}: {error:?}", command[0]);
     }
     match result {
-        Ok((true, bytes)) => String::from_utf8(bytes).map_err(|_| ProbeError::Failed),
+        Ok((true, bytes)) => String::from_utf8(bytes).map_err(|_error| {
+            #[cfg(test)]
+            eprintln!("{}: {:?}", command[0], _error.utf8_error());
+            ProbeError::Failed
+        }),
         Ok((false, _)) => Err(ProbeError::Unsupported),
         Err(_) => Err(ProbeError::Failed),
     }
@@ -690,12 +737,9 @@ mod tests {
     fn clipboard_command_drains_large_output_and_distinguishes_probe_errors() {
         let run = |cmd: &[&str]| run_with_timeout(cmd, Duration::from_secs(3));
         assert_eq!(run(&["printf", "hello"]).unwrap(), "hello");
-        assert_eq!(
-            run(&["dd", "if=/dev/zero", "bs=65536", "count=16"])
-                .unwrap()
-                .len(),
-            1024 * 1024
-        );
+        let output = run(&["dd", "if=/dev/zero", "bs=65536", "count=16"]).unwrap();
+        assert_eq!(output.len(), 1024 * 1024);
+        assert!(output.bytes().all(|byte| byte == 0));
         assert_eq!(
             run(&["/nonexistent/clipboard-helper"]),
             Err(ProbeError::Unavailable)
