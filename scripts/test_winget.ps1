@@ -92,7 +92,8 @@ try {
             'version' { $required += 'DefaultLocale: zh-CN' }
             'installer' {
                 $required += 'InstallerType: portable', 'Commands:', '- onomedit', '- Architecture: x64',
-                    "  InstallerUrl: $download/onomedit.exe", "  InstallerSha256: $digest"
+                    "  InstallerUrl: $download/onomedit.exe", "  InstallerSha256: $digest",
+                    'Dependencies:', '  PackageDependencies:', '  - PackageIdentifier: Microsoft.VCRedist.2015+.x64'
             }
             'defaultLocale' { $required += 'PackageLocale: zh-CN', 'PackageName: onomedit', 'Publisher: RepentStar' }
             'locale' { $required += 'PackageLocale: en-US' }

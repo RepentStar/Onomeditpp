@@ -27,7 +27,7 @@ The demo uses the `onomedit` command from the full build
 | [onomedit-cli.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli.exe) | Terminal and scripts, no GUI dependencies | `.\onomedit-cli.exe version` |
 | [onomedit-gui.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-gui.exe) | GUI only | Double-click to launch without a console |
 
-Download one file and keep its name. You can run it without installing Python or changing `PATH`
+Download one file and keep its name. You can run it without installing Python or changing `PATH`. If Windows reports a missing `VCRUNTIME140.dll`, install Microsoft's [Visual C++ v14 x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe). The GUI also requires a graphics driver with OpenGL 2.0 or later.
 
 ## Quick start
 

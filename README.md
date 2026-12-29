@@ -27,7 +27,7 @@
 | [onomedit-cli.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli.exe) | 命令行和脚本，无 GUI 依赖 | `.\onomedit-cli.exe version` |
 | [onomedit-gui.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-gui.exe) | 只用图形界面 | 双击启动，无控制台 |
 
-三个文件任选一个。下载后可直接运行，无需改名、配置 `PATH` 或安装 Python
+三个文件任选一个，无需改名、配置 `PATH` 或安装 Python。若提示缺少 `VCRUNTIME140.dll`，请安装微软官方的 [Visual C++ v14 x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe)。图形界面还需要支持 OpenGL 2.0 或更高版本的显卡驱动
 
 ## 快速上手
 

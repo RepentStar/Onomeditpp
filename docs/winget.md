@@ -9,6 +9,7 @@
 | 包标识与发布者 | `RepentStar.Onomedit`，`RepentStar` |
 | 包名、Moniker 和命令 | `onomedit` |
 | 分发文件 | x64 完整版 `onomedit.exe`，`InstallerType: portable` |
+| 运行库 | 正式清单依赖 `Microsoft.VCRedist.2015+.x64`，安装运行库时可能需要管理员权限 |
 | 语言 | 默认 `zh-CN`，附加 `en-US` |
 | 版本 | 例如清单 `0.4.0` 对应标签 `vR0.4.0` 和命令输出 `onomedit R0.4.0` |
 
@@ -41,6 +42,8 @@ winget validate --manifest $baseline
 ```
 
 两个生成命令均须成功返回目录，且各自的 `winget validate` 退出码为 0。清单校验只检查格式与字段，安装行为还需以下验收。
+
+首次安装要覆盖缺少 VC++ 运行库的环境，确认 WinGet 能解析并安装依赖。历史基线清单保持原样，升级用例若缺少 `VCRUNTIME140.dll`，先在该用例的虚拟机中安装微软官方 x64 运行库。GUI 验收需要支持 OpenGL 2.0 或更高版本的环境。
 
 ## 隔离安装与升级
 

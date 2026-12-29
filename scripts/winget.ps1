@@ -93,7 +93,7 @@ ManifestVersion: $schema
     New-Item -Path $staging -ItemType Directory | Out-Null
     try {
         Write-Manifest version '' 'DefaultLocale: zh-CN'
-        Write-Manifest installer '.installer' @"
+        $installer = @"
 InstallerType: portable
 Commands:
 - onomedit
@@ -102,6 +102,16 @@ Installers:
   InstallerUrl: $url/onomedit.exe
   InstallerSha256: $hash
 "@
+        # Keep the historical upgrade fixture unchanged.
+        if (!$Baseline) {
+            $installer += @"
+
+Dependencies:
+  PackageDependencies:
+  - PackageIdentifier: Microsoft.VCRedist.2015+.x64
+"@
+        }
+        Write-Manifest installer '.installer' $installer
         Write-Manifest defaultLocale '.locale.zh-CN' @"
 PackageLocale: zh-CN
 Publisher: RepentStar
