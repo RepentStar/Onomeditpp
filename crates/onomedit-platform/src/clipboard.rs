@@ -245,11 +245,7 @@ fn run_with_timeout(command: &[&str], timeout: Duration) -> Result<String, Probe
     use std::os::unix::{net::UnixStream, process::CommandExt};
 
     let deadline = Instant::now() + timeout;
-    // A socket pair lets us make only the read end nonblocking using std.
-    let (reader, writer) = UnixStream::pair().map_err(|_| ProbeError::Failed)?;
-    reader
-        .set_nonblocking(true)
-        .map_err(|_| ProbeError::Failed)?;
+    let (mut reader, writer) = UnixStream::pair().map_err(|_| ProbeError::Failed)?;
     let mut child = Command::new(command[0])
         .args(&command[1..])
         .process_group(0)
@@ -259,11 +255,19 @@ fn run_with_timeout(command: &[&str], timeout: Duration) -> Result<String, Probe
         .spawn()
         .map_err(|_| ProbeError::Unavailable)?;
 
-    let result = read_command_output(reader, deadline, || {
-        child
-            .try_wait()
-            .map(|status| status.map(|exit| exit.success()))
-    });
+    let result = read_command_output(
+        |buffer, remaining| {
+            // Wake on data. Sleeping between small socket refills can exhaust the deadline.
+            reader.set_read_timeout(Some(remaining))?;
+            reader.read(buffer)
+        },
+        deadline,
+        || {
+            child
+                .try_wait()
+                .map(|status| status.map(|exit| exit.success()))
+        },
+    );
     if result.is_err() {
         unsafe extern "C" {
             fn killpg(group: i32, signal: i32) -> i32;
@@ -289,27 +293,27 @@ fn run_with_timeout(command: &[&str], timeout: Duration) -> Result<String, Probe
 
 #[cfg(any(unix, test))]
 fn read_command_output(
-    mut reader: impl Read,
+    mut read: impl FnMut(&mut [u8], Duration) -> io::Result<usize>,
     deadline: Instant,
     mut try_wait: impl FnMut() -> io::Result<Option<bool>>,
 ) -> io::Result<(bool, Vec<u8>)> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 16384];
-    let mut eof = false;
-    while Instant::now() < deadline {
-        if !eof {
-            match reader.read(&mut buffer) {
-                Ok(0) => eof = true,
-                Ok(n) => {
-                    bytes.extend_from_slice(&buffer[..n]);
-                    continue;
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error),
-            }
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        if eof && let Some(success) = try_wait()? {
+        match read(&mut buffer, remaining) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    while Instant::now() < deadline {
+        if let Some(success) = try_wait()? {
             return Ok((success, bytes));
         }
         std::thread::sleep(
@@ -629,22 +633,31 @@ mod tests {
 
     #[test]
     fn command_deadline_requires_both_eof_and_exit() {
-        struct OpenPipe;
-        impl Read for OpenPipe {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::ErrorKind::WouldBlock.into())
-            }
-        }
         let deadline = || Instant::now() + Duration::from_millis(20);
         for result in [
-            read_command_output(OpenPipe, deadline(), || Ok(Some(true))),
-            read_command_output(io::empty(), deadline(), || Ok(None)),
+            read_command_output(
+                |_, remaining| {
+                    std::thread::sleep(remaining);
+                    Err(io::ErrorKind::WouldBlock.into())
+                },
+                deadline(),
+                || Ok(Some(true)),
+            ),
+            read_command_output(|_, _| Ok(0), deadline(), || Ok(None)),
         ] {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         }
         let data = vec![b'x'; 1024 * 1024];
+        let mut input = data.as_slice();
+        let mut ready = false;
         let result = read_command_output(
-            data.as_slice(),
+            |buffer, _| {
+                ready = !ready;
+                if !ready {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                input.read(&mut buffer[..2048])
+            },
             Instant::now() + Duration::from_secs(2),
             || Ok(Some(true)),
         );

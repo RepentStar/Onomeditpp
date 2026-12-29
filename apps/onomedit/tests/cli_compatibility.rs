@@ -2370,10 +2370,12 @@ fn en_us_restore_and_history_errors_and_warnings_contain_no_cjk() {
         fs::write(&old, "payload").unwrap();
         onomedit_core::pipeline::Renamer::run_checked(
             &[onomedit_core::pipeline::RenamePair::new(&old, &new)],
-            Some(logger),
+            Some(logger.clone()),
         )
         .unwrap();
-        fs::remove_file(&new).unwrap();
+        // Keep the original alive so the filesystem cannot reuse its inode.
+        let saved = root.path().join("saved.txt");
+        fs::rename(&new, &saved).unwrap();
         fs::write(&new, "replacement").unwrap();
         let output = run(&["restore", "--yes"], root.path(), None);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2383,6 +2385,10 @@ fn en_us_restore_and_history_errors_and_warnings_contain_no_cjk() {
             "{stderr}"
         );
         assert!(!has_cjk(&stderr), "CJK leaked into en-US failure: {stderr}");
+        assert!(!old.exists());
+        assert_eq!(fs::read(&new).unwrap(), b"replacement");
+        assert_eq!(fs::read(saved).unwrap(), b"payload");
+        assert_eq!(logger.snapshot(false).unwrap().entries(), &[(old, new)]);
     }
 
     // 4. Unparseable log line on history.
