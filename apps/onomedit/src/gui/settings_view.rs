@@ -49,10 +49,15 @@ impl OnomeditApp {
 
         ui.add_space(8.0);
 
-        egui::ScrollArea::vertical()
+        let compact = ui.available_width() < 560.0;
+        let col_width = if compact { 120.0 } else { 210.0 };
+        let col_gap = if compact { 10.0 } else { 20.0 };
+        let input_width = if compact { 135.0 } else { 240.0 };
+
+        egui::ScrollArea::both()
             .id_salt("settings_scroll")
             .auto_shrink([false, false])
-            .max_height(ui.available_height().max(120.0))
+            .max_height(ui.available_height().max(80.0))
             .show(ui, |ui| {
                 // Card 1: General & Editor
                 settings_section(
@@ -62,8 +67,8 @@ impl OnomeditApp {
                     |ui| {
                         egui::Grid::new("settings_general_grid")
                             .num_columns(2)
-                            .spacing([20.0, 6.0])
-                            .min_col_width(210.0)
+                            .spacing([col_gap, 6.0])
+                            .min_col_width(col_width)
                             .show(ui, |ui| {
                                 ui.label(language.text("语言"));
                                 let selected_language = Language::from_code(&draft.config.language);
@@ -85,10 +90,10 @@ impl OnomeditApp {
                                 ui.end_row();
 
                                 ui.label(language.text("主编辑器命令"));
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut draft.config.editor)
-                                            .desired_width(240.0),
+                                            .desired_width(input_width),
                                     );
                                     if ui.button(language.text("浏览…")).clicked()
                                         && let Some(path) = rfd::FileDialog::new().pick_file()
@@ -107,7 +112,7 @@ impl OnomeditApp {
                                 ui.label(language.text("备用编辑器命令"));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut draft.config.editor_alt)
-                                        .desired_width(240.0),
+                                        .desired_width(input_width),
                                 );
                                 ui.end_row();
 
@@ -138,8 +143,8 @@ impl OnomeditApp {
                 settings_section(ui, palette, language.text("规则与模板"), |ui| {
                     egui::Grid::new("settings_rules_grid")
                         .num_columns(2)
-                        .spacing([20.0, 6.0])
-                        .min_col_width(210.0)
+                        .spacing([col_gap, 6.0])
+                        .min_col_width(col_width)
                         .show(ui, |ui| {
                             setting_check(
                                 ui,
@@ -161,8 +166,8 @@ impl OnomeditApp {
                 settings_section(ui, palette, language.text("文件收集与排序"), |ui| {
                     egui::Grid::new("settings_collection_grid")
                         .num_columns(2)
-                        .spacing([20.0, 6.0])
-                        .min_col_width(210.0)
+                        .spacing([col_gap, 6.0])
+                        .min_col_width(col_width)
                         .show(ui, |ui| {
                             ui.label(language.text("路径类型"));
                             egui::ComboBox::from_id_salt("settings_path_type")
@@ -224,8 +229,8 @@ impl OnomeditApp {
                 settings_section(ui, palette, language.text("排除项"), |ui| {
                     egui::Grid::new("settings_exclude_grid")
                         .num_columns(2)
-                        .spacing([20.0, 6.0])
-                        .min_col_width(210.0)
+                        .spacing([col_gap, 6.0])
+                        .min_col_width(col_width)
                         .show(ui, |ui| {
                             setting_check(
                                 ui,
@@ -270,8 +275,8 @@ impl OnomeditApp {
                     |ui| {
                         egui::Grid::new("settings_misc_grid")
                             .num_columns(2)
-                            .spacing([20.0, 6.0])
-                            .min_col_width(210.0)
+                            .spacing([col_gap, 6.0])
+                            .min_col_width(col_width)
                             .show(ui, |ui| {
                                 setting_check(
                                     ui,

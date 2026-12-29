@@ -1,6 +1,7 @@
 mod confirm_view;
 mod icons;
 mod main_view;
+mod mini_view;
 mod quick_edit_view;
 mod restore_view;
 mod rules_view;
@@ -63,8 +64,8 @@ pub fn run() -> eframe::Result<()> {
         .expect("the embedded Onomedit window icon must be a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1020.0, 690.0])
-            .with_min_inner_size([760.0, 520.0])
+            .with_inner_size(mini_view::FULL_DEFAULT_SIZE)
+            .with_min_inner_size([340.0, 340.0])
             .with_icon(icon),
         ..eframe::NativeOptions::default()
     };
@@ -104,6 +105,7 @@ pub(crate) struct OnomeditApp {
     pub(crate) view: View,
     pub(crate) theme_mode: ThemeMode,
     pub(crate) applied_theme: Option<ThemeMode>,
+    pub(crate) pending_titlebar_refresh: Option<ThemeMode>,
     pub(crate) logo_texture: Option<egui::TextureHandle>,
     pub(crate) sender: Sender<WorkerEvent>,
     pub(crate) receiver: Receiver<WorkerEvent>,
@@ -116,7 +118,6 @@ impl OnomeditApp {
     fn new(creation: &eframe::CreationContext<'_>, config: Config) -> Self {
         theme::install_system_font(&creation.egui_ctx);
         let theme_mode = ThemeMode::from_context(&creation.egui_ctx);
-        theme::apply_theme(&creation.egui_ctx, theme_mode);
         let logo_texture = theme::load_logo_texture(&creation.egui_ctx);
         let language = Language::from_code(&config.language);
         onomedit_core::debug_event!(
@@ -145,7 +146,8 @@ impl OnomeditApp {
             pending_add_status: None,
             view: View::Main,
             theme_mode,
-            applied_theme: Some(theme_mode),
+            applied_theme: None,
+            pending_titlebar_refresh: None,
             logo_texture,
             sender,
             receiver,
@@ -1269,122 +1271,252 @@ impl OnomeditApp {
         }
     }
 
-    fn show_top_bar(&mut self, context: &egui::Context, palette: &Palette) {
+    fn show_top_bar(&mut self, context: &egui::Context, palette: &Palette, is_mini: bool) {
         let language = self.language();
+        let bar_margin = if is_mini {
+            Margin::symmetric(10, 6)
+        } else {
+            Margin::symmetric(16, 8)
+        };
         egui::TopBottomPanel::top("top_nav_bar")
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg_panel)
                     .stroke(Stroke::new(1.0_f32, palette.border))
-                    .inner_margin(Margin::symmetric(16, 8)),
+                    .inner_margin(bar_margin),
             )
             .show(context, |ui| {
                 ui.add_enabled_ui(!self.busy, |ui| {
                     ui.horizontal(|ui| {
-                        // Brand badge
+                        let logo_size = if is_mini { 20.0 } else { 24.0 };
                         if let Some(texture) = &self.logo_texture {
                             ui.add(
-                                egui::Image::new((texture.id(), Vec2::splat(24.0)))
-                                    .corner_radius(CornerRadius::same(6)),
+                                egui::Image::new((texture.id(), Vec2::splat(logo_size)))
+                                    .corner_radius(CornerRadius::same(5)),
                             );
                         }
                         ui.label(
                             RichText::new("Onomedit")
-                                .size(16.5)
+                                .size(if is_mini { 14.5 } else { 16.5 })
                                 .strong()
                                 .color(palette.text_primary),
                         );
-                        ui.label(
-                            RichText::new(format!("vR{}", env!("CARGO_PKG_VERSION")))
-                                .small()
-                                .color(palette.text_muted),
-                        );
 
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.add_space(6.0);
+                        if is_mini {
+                            theme::badge(
+                                ui,
+                                language.text("迷你"),
+                                palette.accent,
+                                palette.accent_soft,
+                            );
 
-                        // Primary workspace navigation tabs (clicking an already-active tab is a no-op
-                        // so unsaved drafts or active filters are not silently discarded)
-                        let is_main = matches!(self.view, View::Main);
-                        let is_quick_edit = matches!(self.view, View::QuickEdit(_));
-                        let is_rules = matches!(self.view, View::Rules(_));
-                        let is_history = matches!(
-                            self.view,
-                            View::History(_) | View::RestoreConfirm(_) | View::ClearHistoryConfirm
-                        );
-                        let is_settings = matches!(self.view, View::Settings(_));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    // Expand to full window size
+                                    if top_icon_button(
+                                        ui,
+                                        palette,
+                                        Icon::ExpandWindow,
+                                        26.0,
+                                        language.text("恢复标准窗口大小"),
+                                    )
+                                    .clicked()
+                                    {
+                                        context.send_viewport_cmd(
+                                            egui::ViewportCommand::InnerSize(Vec2::from(
+                                                mini_view::FULL_DEFAULT_SIZE,
+                                            )),
+                                        );
+                                    }
 
-                        if nav_tab(ui, palette, language.text("文件"), is_main || is_quick_edit)
-                            .clicked()
-                            && !is_main
-                            && !is_quick_edit
-                        {
-                            self.view = View::Main;
-                        }
-                        if nav_tab(ui, palette, language.text("自动规则"), is_rules).clicked()
-                            && !is_rules
-                        {
-                            self.open_rules(&config::config_path());
-                        }
-                        if nav_tab(ui, palette, language.text("历史"), is_history).clicked()
-                            && !is_history
-                        {
-                            self.open_history();
-                        }
-                        if nav_tab(ui, palette, language.text("设置"), is_settings).clicked()
-                            && !is_settings
-                        {
-                            self.open_settings(&config::config_path());
-                        }
+                                    // Theme toggle
+                                    let theme_icon = match self.theme_mode {
+                                        ThemeMode::Dark => Icon::Sun,
+                                        ThemeMode::Light => Icon::Moon,
+                                    };
+                                    if top_icon_button(
+                                        ui,
+                                        palette,
+                                        theme_icon,
+                                        26.0,
+                                        language.text("切换深色 / 浅色主题"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.theme_mode = self.theme_mode.toggled();
+                                        context.request_repaint();
+                                    }
 
-                        // Right-aligned quick utility actions
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // Theme toggle button
-                            let (btn_rect, btn_resp) =
-                                ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
-                            let hovered = btn_resp.hovered();
-                            ui.painter().rect_filled(
-                                btn_rect,
-                                CornerRadius::same(7),
-                                if hovered {
-                                    palette.bg_hover
-                                } else {
-                                    palette.bg_elevated
+                                    if !matches!(self.view, View::Main) {
+                                        if ui.button(language.text("返回")).clicked() {
+                                            self.view = View::Main;
+                                        }
+                                    } else {
+                                        ui.menu_button(language.text("更多"), |ui| {
+                                            if ui.button(language.text("自动规则")).clicked() {
+                                                self.open_rules(&config::config_path());
+                                                ui.close();
+                                            }
+                                            if ui.button(language.text("历史")).clicked() {
+                                                self.open_history();
+                                                ui.close();
+                                            }
+                                            if ui.button(language.text("恢复上次")).clicked() {
+                                                self.restore_last();
+                                                ui.close();
+                                            }
+                                            if ui.button(language.text("设置")).clicked() {
+                                                self.open_settings(&config::config_path());
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui
+                                                .button(language.text("恢复标准窗口大小"))
+                                                .clicked()
+                                            {
+                                                context.send_viewport_cmd(
+                                                    egui::ViewportCommand::InnerSize(Vec2::from(
+                                                        mini_view::FULL_DEFAULT_SIZE,
+                                                    )),
+                                                );
+                                                ui.close();
+                                            }
+                                        });
+                                    }
                                 },
                             );
-                            ui.painter().rect_stroke(
-                                btn_rect,
-                                CornerRadius::same(7),
-                                Stroke::new(1.0_f32, palette.border),
-                                egui::StrokeKind::Inside,
+                        } else {
+                            ui.label(
+                                RichText::new(format!("vR{}", env!("CARGO_PKG_VERSION")))
+                                    .small()
+                                    .color(palette.text_muted),
                             );
-                            let icon = match self.theme_mode {
-                                ThemeMode::Dark => Icon::Sun,
-                                ThemeMode::Light => Icon::Moon,
-                            };
-                            paint_icon(
-                                ui.painter(),
-                                btn_rect.shrink(6.0),
-                                icon,
-                                palette.accent,
-                                1.6,
+
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            // Primary workspace navigation tabs (clicking an already-active tab is a no-op
+                            // so unsaved drafts or active filters are not silently discarded)
+                            let is_main = matches!(self.view, View::Main);
+                            let is_quick_edit = matches!(self.view, View::QuickEdit(_));
+                            let is_rules = matches!(self.view, View::Rules(_));
+                            let is_history = matches!(
+                                self.view,
+                                View::History(_)
+                                    | View::RestoreConfirm(_)
+                                    | View::ClearHistoryConfirm
                             );
-                            if btn_resp
-                                .on_hover_text(language.text("切换深色 / 浅色主题"))
+                            let is_settings = matches!(self.view, View::Settings(_));
+
+                            if nav_tab(ui, palette, language.text("文件"), is_main || is_quick_edit)
                                 .clicked()
+                                && !is_main
+                                && !is_quick_edit
                             {
-                                self.theme_mode = self.theme_mode.toggled();
+                                self.view = View::Main;
+                            }
+                            if nav_tab(ui, palette, language.text("自动规则"), is_rules).clicked()
+                                && !is_rules
+                            {
+                                self.open_rules(&config::config_path());
+                            }
+                            if nav_tab(ui, palette, language.text("历史"), is_history).clicked()
+                                && !is_history
+                            {
+                                self.open_history();
+                            }
+                            if nav_tab(ui, palette, language.text("设置"), is_settings).clicked()
+                                && !is_settings
+                            {
+                                self.open_settings(&config::config_path());
                             }
 
-                            if ui.button(language.text("恢复上次")).clicked() {
-                                self.restore_last();
-                            }
-                        });
+                            // Right-aligned quick utility actions
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    // Theme toggle button
+                                    let icon = match self.theme_mode {
+                                        ThemeMode::Dark => Icon::Sun,
+                                        ThemeMode::Light => Icon::Moon,
+                                    };
+                                    if top_icon_button(
+                                        ui,
+                                        palette,
+                                        icon,
+                                        28.0,
+                                        language.text("切换深色 / 浅色主题"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.theme_mode = self.theme_mode.toggled();
+                                        context.request_repaint();
+                                    }
+
+                                    // Snap into compact mini window
+                                    if top_icon_button(
+                                        ui,
+                                        palette,
+                                        Icon::MiniWindow,
+                                        28.0,
+                                        language.text("切换迷你窗口"),
+                                    )
+                                    .clicked()
+                                    {
+                                        context.send_viewport_cmd(
+                                            egui::ViewportCommand::InnerSize(Vec2::from(
+                                                mini_view::MINI_DEFAULT_SIZE,
+                                            )),
+                                        );
+                                    }
+
+                                    if ui.button(language.text("恢复上次")).clicked() {
+                                        self.restore_last();
+                                    }
+                                },
+                            );
+                        }
                     });
                 });
             });
     }
+}
+
+fn top_icon_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    icon: Icon,
+    size: f32,
+    tooltip: &str,
+) -> egui::Response {
+    let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    let hovered = btn_resp.hovered();
+    ui.painter().rect_filled(
+        btn_rect,
+        CornerRadius::same(7),
+        if hovered {
+            palette.bg_hover
+        } else {
+            palette.bg_elevated
+        },
+    );
+    ui.painter().rect_stroke(
+        btn_rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, palette.border),
+        egui::StrokeKind::Inside,
+    );
+    paint_icon(
+        ui.painter(),
+        btn_rect.shrink(5.5),
+        icon,
+        palette.accent,
+        1.6,
+    );
+    btn_resp.on_hover_text(tooltip)
 }
 
 fn nav_tab(ui: &mut egui::Ui, palette: &Palette, label: &str, active: bool) -> egui::Response {
@@ -1411,11 +1543,21 @@ fn nav_tab(ui: &mut egui::Ui, palette: &Palette, label: &str, active: bool) -> e
 
 impl eframe::App for OnomeditApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(mode) = self.pending_titlebar_refresh.take()
+            && !theme::refresh_windows_titlebar(mode)
+        {
+            self.pending_titlebar_refresh = Some(mode);
+        }
         if self.applied_theme != Some(self.theme_mode) {
             theme::apply_theme(context, self.theme_mode);
             self.applied_theme = Some(self.theme_mode);
+            // Refresh the native Win10 title bar on the next frame, right after egui-winit
+            // finishes applying `ViewportCommand::SetTheme` to the window handle.
+            self.pending_titlebar_refresh = Some(self.theme_mode);
+            context.request_repaint();
         }
         let palette = self.palette();
+        let is_mini = mini_view::is_mini_viewport(context.screen_rect().size());
 
         self.receive_events_with_context(Some(context));
         self.handle_close_request(context);
@@ -1433,16 +1575,20 @@ impl eframe::App for OnomeditApp {
             context.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
         }
 
-        self.show_top_bar(context, &palette);
+        self.show_top_bar(context, &palette, is_mini);
 
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg_panel)
                     .stroke(Stroke::new(1.0_f32, palette.border))
-                    .inner_margin(Margin::symmetric(16, 6)),
+                    .inner_margin(if is_mini {
+                        Margin::symmetric(10, 5)
+                    } else {
+                        Margin::symmetric(16, 6)
+                    }),
             )
-            .exact_height(34.0)
+            .exact_height(if is_mini { 28.0 } else { 34.0 })
             .show(context, |ui| {
                 ui.horizontal_centered(|ui| {
                     if self.busy || self.refresh_pending {
@@ -1462,7 +1608,11 @@ impl eframe::App for OnomeditApp {
                     } else {
                         palette.text_secondary
                     };
-                    ui.label(RichText::new(&self.status).color(color).small());
+                    ui.add(
+                        egui::Label::new(RichText::new(&self.status).color(color).small())
+                            .truncate(),
+                    )
+                    .on_hover_text(&self.status);
                 });
             });
 
@@ -1470,10 +1620,15 @@ impl eframe::App for OnomeditApp {
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg_canvas)
-                    .inner_margin(Margin::symmetric(16, 12)),
+                    .inner_margin(if is_mini {
+                        Margin::symmetric(8, 8)
+                    } else {
+                        Margin::symmetric(16, 12)
+                    }),
             )
             .show(context, |ui| {
                 ui.add_enabled_ui(!self.busy, |ui| match self.view {
+                    View::Main if is_mini => self.show_main_mini(context, ui, &palette),
                     View::Main => self.show_main(context, ui, &palette),
                     View::QuickEdit(_) => self.show_quick_edit(context, ui, &palette),
                     View::Rules(_) => self.show_rules(context, ui, &palette),
@@ -1494,15 +1649,19 @@ impl eframe::App for OnomeditApp {
             let mut open = true;
             let mut dismiss = false;
             let language = self.language();
+            let screen = context.screen_rect().size();
+            let modal_width = (screen.x - 32.0).clamp(260.0, 520.0);
+            let scroll_max_height = (screen.y - 130.0).clamp(90.0, 320.0);
             egui::Window::new(language.text("操作详情"))
                 .collapsible(false)
                 .resizable(true)
-                .default_width(520.0)
+                .default_width(modal_width)
+                .max_width((screen.x - 16.0).max(260.0))
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .open(&mut open)
                 .show(context, |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(320.0)
+                        .max_height(scroll_max_height)
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(message)

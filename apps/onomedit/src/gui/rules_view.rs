@@ -45,15 +45,23 @@ impl OnomeditApp {
     ) {
         let language = self.language();
         let using_synthetic_samples = self.shown_paths.is_empty();
+        let preview_limit = if ui.available_height() < 340.0 {
+            1
+        } else if ui.available_height() < 460.0 {
+            2
+        } else {
+            4
+        };
         let preview_sources: Vec<(PathBuf, bool)> = if using_synthetic_samples {
             SYNTHETIC_SAMPLES
                 .into_iter()
+                .take(preview_limit)
                 .map(|sample| (PathBuf::from(sample), false))
                 .collect()
         } else {
             self.shown_paths
                 .iter()
-                .take(4)
+                .take(preview_limit)
                 .map(|path| (path.clone(), path.is_dir()))
                 .collect()
         };
@@ -199,7 +207,7 @@ impl OnomeditApp {
             });
 
         // Middle scrollable list of rule cards filling remaining space cleanly
-        let list_height = ui.available_height().max(140.0);
+        let list_height = ui.available_height().max(60.0);
 
         let mut list_op: Option<RuleListOp> = None;
         let total_rules = draft.config.auto_rules.len();

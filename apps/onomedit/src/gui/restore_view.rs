@@ -139,7 +139,7 @@ impl OnomeditApp {
 
         // Body card
         theme::card_frame(palette).show(ui, |ui| {
-            let body_height = ui.available_height().max(120.0);
+            let body_height = ui.available_height().max(60.0);
             if entries.is_empty() {
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), body_height),
@@ -172,14 +172,19 @@ impl OnomeditApp {
                             .spacing([14.0, 7.0])
                             .min_col_width(36.0)
                             .show(ui, |ui| {
+                                let col_w = if ui.available_width() < 560.0 {
+                                    120.0
+                                } else {
+                                    280.0
+                                };
                                 ui.strong("#");
                                 ui.horizontal(|ui| {
-                                    ui.set_min_width(280.0);
+                                    ui.set_min_width(col_w);
                                     ui.strong(language.text("原路径"));
                                 });
                                 ui.label("");
                                 ui.horizontal(|ui| {
-                                    ui.set_min_width(280.0);
+                                    ui.set_min_width(col_w);
                                     ui.strong(language.text("新路径"));
                                 });
                                 ui.end_row();
@@ -280,7 +285,7 @@ impl OnomeditApp {
 
         // Body card
         theme::card_frame(palette).show(ui, |ui| {
-            let body_height = ui.available_height().max(120.0);
+            let body_height = ui.available_height().max(60.0);
             egui::ScrollArea::both()
                 .id_salt("restore_confirm_scroll")
                 .auto_shrink([false, false])
@@ -291,14 +296,19 @@ impl OnomeditApp {
                         .spacing([14.0, 7.0])
                         .min_col_width(36.0)
                         .show(ui, |ui| {
+                            let col_w = if ui.available_width() < 560.0 {
+                                120.0
+                            } else {
+                                280.0
+                            };
                             ui.strong("#");
                             ui.horizontal(|ui| {
-                                ui.set_min_width(280.0);
+                                ui.set_min_width(col_w);
                                 ui.strong(language.text("当前位置"));
                             });
                             ui.label("");
                             ui.horizontal(|ui| {
-                                ui.set_min_width(280.0);
+                                ui.set_min_width(col_w);
                                 ui.strong(language.text("恢复至原路径"));
                             });
                             ui.end_row();

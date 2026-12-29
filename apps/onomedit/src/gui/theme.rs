@@ -215,6 +215,158 @@ pub(crate) fn apply_theme(context: &egui::Context, mode: ThemeMode) -> Palette {
     palette
 }
 
+#[cfg(windows)]
+pub(crate) fn refresh_windows_titlebar(mode: ThemeMode) -> bool {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_NCACTIVATE,
+    };
+    use windows_sys::core::BOOL;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            dwattribute: u32,
+            pvattribute: *const c_void,
+            cbattribute: u32,
+        ) -> i32;
+    }
+
+    fn is_onomedit_main_window(hwnd: HWND, pid: u32) -> bool {
+        // SAFETY: `hwnd` is a candidate window handle checked for visibility before use.
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return false;
+        }
+        let mut win_pid: u32 = 0;
+        // SAFETY: `win_pid` is a valid out-pointer for `GetWindowThreadProcessId`.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+        }
+        if win_pid != pid {
+            return false;
+        }
+        let mut title_buf = [0u16; 64];
+        // SAFETY: `title_buf` is a writable UTF-16 buffer with its exact length passed.
+        let len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        if len <= 0 {
+            return false;
+        }
+        let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+        title.starts_with("Onomedit")
+    }
+
+    struct FindWindowState {
+        pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is a valid pointer to `FindWindowState` passed from `find_app_window`.
+        let state = unsafe { &mut *(lparam as *mut FindWindowState) };
+        if !is_onomedit_main_window(hwnd, state.pid) {
+            return 1;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `rect` is a valid out-pointer for `GetWindowRect`.
+        if unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+            && rect.right.saturating_sub(rect.left) > 100
+            && rect.bottom.saturating_sub(rect.top) > 20
+        {
+            state.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    fn find_app_window() -> HWND {
+        let current_pid = std::process::id();
+        // SAFETY: Win32 foreground window query with null check before dereferencing.
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            // SAFETY: `fg` is a non-null HWND returned by `GetForegroundWindow`.
+            let root = unsafe { GetAncestor(fg, GA_ROOT) };
+            let candidate = if root.is_null() { fg } else { root };
+            if is_onomedit_main_window(candidate, current_pid) {
+                return candidate;
+            }
+        }
+        let mut state = FindWindowState {
+            pid: current_pid,
+            found: std::ptr::null_mut(),
+        };
+        // SAFETY: `enum_callback` only mutates `state` for the synchronous duration of `EnumWindows`.
+        unsafe {
+            EnumWindows(
+                Some(enum_callback),
+                (&mut state as *mut FindWindowState) as LPARAM,
+            );
+        }
+        state.found
+    }
+
+    let hwnd = find_app_window();
+    if hwnd.is_null() {
+        return false;
+    }
+    // If the window is currently minimized, defer repaint until it is restored.
+    // SAFETY: `hwnd` is a verified non-null window handle owned by this process.
+    if unsafe { IsIconic(hwnd) } != 0 {
+        return false;
+    }
+    let dark_value: i32 = i32::from(mode == ThemeMode::Dark);
+    let size = std::mem::size_of::<i32>() as u32;
+    // SAFETY: `hwnd` is a valid visible non-minimized top-level window owned by this process;
+    // `dark_value` is a valid 4-byte BOOL integer for `DwmSetWindowAttribute`. Calling
+    // `DefWindowProcW(WM_NCACTIVATE)` directly repaints the Windows 10 non-client title bar
+    // synchronously without touching winit's WndProc/focus state or moving keyboard focus.
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_value as *const i32).cast::<c_void>(),
+            size,
+        );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&dark_value as *const i32).cast::<c_void>(),
+                size,
+            );
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let is_active = GetForegroundWindow() == hwnd;
+        DefWindowProcW(hwnd, WM_NCACTIVATE, usize::from(!is_active), 0);
+        DefWindowProcW(hwnd, WM_NCACTIVATE, usize::from(is_active), 0);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub(crate) fn refresh_windows_titlebar(_mode: ThemeMode) -> bool {
+    true
+}
+
 pub(crate) fn card_frame(palette: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.bg_card)

@@ -50,6 +50,7 @@ fn test_app() -> OnomeditApp {
         view: View::Main,
         theme_mode: ThemeMode::Dark,
         applied_theme: None,
+        pending_titlebar_refresh: None,
         logo_texture: None,
         sender,
         receiver,
@@ -2482,5 +2483,81 @@ fn apply_theme_syncs_native_viewport_title_bar_theme() {
             ),
             "expected SetTheme({expected:?}) in viewport commands: {commands:?}"
         );
+    }
+}
+
+#[test]
+fn mini_viewport_threshold_and_mini_views_render_cleanly() {
+    use super::mini_view::{MINI_HEIGHT_THRESHOLD, MINI_WIDTH_THRESHOLD, is_mini_viewport};
+
+    assert!(is_mini_viewport(egui::vec2(
+        MINI_WIDTH_THRESHOLD - 1.0,
+        600.0
+    )));
+    assert!(is_mini_viewport(egui::vec2(
+        900.0,
+        MINI_HEIGHT_THRESHOLD - 1.0
+    )));
+    assert!(!is_mini_viewport(egui::vec2(
+        MINI_WIDTH_THRESHOLD,
+        MINI_HEIGHT_THRESHOLD
+    )));
+
+    let root = tempfile::tempdir().unwrap();
+    let file_a = root.path().join("土木253 康桂铭.png");
+    fs::write(&file_a, "data").unwrap();
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let context = egui::Context::default();
+        let mut app = test_app();
+        app.busy = false;
+        app.theme_mode = mode;
+        let palette = app.palette();
+        let mini_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 420.0),
+            )),
+            ..Default::default()
+        };
+
+        // Empty mini mode renders compact top bar + dropzone + short action buttons
+        let output = context.run(mini_input.clone(), |ctx| {
+            app.show_top_bar(ctx, &palette, true);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_main_mini(ctx, ui, &palette);
+            });
+        });
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"迷你"), "{texts:?}");
+        assert!(texts.contains(&"拖入文件或文件夹"), "{texts:?}");
+        assert!(texts.contains(&"开始"), "{texts:?}");
+
+        // Populated mini mode + compact quick edit + compact settings render without panicking
+        app.add_paths([file_a.clone()]);
+        let _ = context.run(mini_input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_main_mini(ctx, ui, &palette);
+            });
+        });
+        app.open_quick_edit();
+        let _ = context.run(mini_input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_quick_edit(ctx, ui, &palette);
+            });
+        });
+        app.view = View::Settings(SettingsDraft::new(&app.config));
+        let _ = context.run(mini_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_settings(ctx, ui, &palette);
+            });
+        });
     }
 }

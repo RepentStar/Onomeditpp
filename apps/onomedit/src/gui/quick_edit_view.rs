@@ -27,6 +27,8 @@ impl OnomeditApp {
         let mut plan_request: Option<bool> = None;
         let mut go_back = false;
 
+        let compact_view = ui.available_width() < 560.0 || ui.available_height() < 460.0;
+
         // Top header card
         theme::card_frame(palette).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -49,8 +51,35 @@ impl OnomeditApp {
                 };
                 theme::badge(ui, &line_badge, badge_fg, badge_bg);
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                if !compact_view {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_enabled_ui(line_count_matches, |ui| {
+                            if theme::primary_button(ui, palette, language.text("生成确认计划"))
+                                .clicked()
+                            {
+                                plan_request = Some(false);
+                            }
+                        });
+                        ui.add_enabled_ui(line_count_matches, |ui| {
+                            if ui.button(language.text("预览计划")).clicked() {
+                                plan_request = Some(true);
+                            }
+                        });
+                        if ui.button(language.text("重置内容")).clicked() {
+                            state.reset();
+                        }
+                        if ui.button(language.text("返回")).clicked() {
+                            go_back = true;
+                        }
+                    });
+                }
+            });
+
+            if compact_view {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                     ui.add_enabled_ui(line_count_matches, |ui| {
                         if theme::primary_button(ui, palette, language.text("生成确认计划"))
                             .clicked()
@@ -70,23 +99,24 @@ impl OnomeditApp {
                         go_back = true;
                     }
                 });
-            });
+            }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
-        // Compact Tools Card
-        theme::card_frame(palette).show(ui, |ui| {
+        // Compact Tools Card (collapsible in mini/compact mode so editor retains generous height)
+        let show_tools_body = |ui: &mut egui::Ui, state: &mut super::state::QuickEditState| {
+            let field_w = if compact_view { 120.0 } else { 180.0 };
             // Row 1: Find & Replace
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add_sized(
-                    [180.0, 24.0],
+                    [field_w, 24.0],
                     egui::TextEdit::singleline(&mut state.find_text)
                         .hint_text(language.text("查找…")),
                 );
                 ui.add_sized(
-                    [180.0, 24.0],
+                    [field_w, 24.0],
                     egui::TextEdit::singleline(&mut state.replace_text)
                         .hint_text(language.text("替换为…")),
                 );
@@ -110,12 +140,12 @@ impl OnomeditApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add_sized(
-                    [180.0, 24.0],
+                    [field_w, 24.0],
                     egui::TextEdit::singleline(&mut state.prefix_text)
                         .hint_text(language.text("前缀…")),
                 );
                 ui.add_sized(
-                    [180.0, 24.0],
+                    [field_w, 24.0],
                     egui::TextEdit::singleline(&mut state.suffix_text)
                         .hint_text(language.text("后缀…")),
                 );
@@ -169,9 +199,27 @@ impl OnomeditApp {
                     state.apply_template_to_all("${parent}-${stem}");
                 }
             });
+        };
+
+        theme::card_frame(palette).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if compact_view {
+                egui::CollapsingHeader::new(
+                    RichText::new(language.text("批量工具（查找替换 / 前后缀 / 模板）"))
+                        .color(palette.text_secondary)
+                        .small()
+                        .strong(),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    show_tools_body(ui, state);
+                });
+            } else {
+                show_tools_body(ui, state);
+            }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         // Split Editor Card filling remaining height
         theme::card_frame(palette).show(ui, |ui| {
@@ -195,8 +243,9 @@ impl OnomeditApp {
                 ui.add_space(6.0);
             }
 
-            let scroll_height = ui.available_height().max(160.0);
-            let rows = state.originals.len().max(10);
+            let scroll_height = ui.available_height().max(60.0);
+            let compact = ui.available_width() < 540.0;
+            let rows = state.originals.len().max(if compact { 6 } else { 10 });
             let originals_job = build_originals_job(&state.originals, palette);
 
             egui::ScrollArea::vertical()
@@ -204,36 +253,69 @@ impl OnomeditApp {
                 .auto_shrink([false, false])
                 .max_height(scroll_height)
                 .show(ui, |ui| {
-                    ui.columns(2, |cols| {
-                        cols[0].label(
+                    if compact {
+                        egui::CollapsingHeader::new(
                             RichText::new(language.text("原值（只读参考）"))
                                 .color(palette.text_secondary)
                                 .strong(),
-                        );
-                        cols[0].add_space(4.0);
-                        egui::Frame::new()
-                            .fill(palette.bg_panel)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(&mut cols[0], |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(originals_job);
-                            });
-
-                        cols[1].label(
+                        )
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .fill(palette.bg_panel)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(originals_job);
+                                });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
                             RichText::new(language.text("新值（每行对应一项）"))
                                 .color(palette.text_secondary)
                                 .strong(),
                         );
-                        cols[1].add_space(4.0);
-                        cols[1].add(
+                        ui.add_space(4.0);
+                        ui.add(
                             egui::TextEdit::multiline(&mut state.buffer)
                                 .code_editor()
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(rows),
                         );
-                    });
+                    } else {
+                        ui.columns(2, |cols| {
+                            cols[0].label(
+                                RichText::new(language.text("原值（只读参考）"))
+                                    .color(palette.text_secondary)
+                                    .strong(),
+                            );
+                            cols[0].add_space(4.0);
+                            egui::Frame::new()
+                                .fill(palette.bg_panel)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(&mut cols[0], |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(originals_job);
+                                });
+
+                            cols[1].label(
+                                RichText::new(language.text("新值（每行对应一项）"))
+                                    .color(palette.text_secondary)
+                                    .strong(),
+                            );
+                            cols[1].add_space(4.0);
+                            cols[1].add(
+                                egui::TextEdit::multiline(&mut state.buffer)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(rows),
+                            );
+                        });
+                    }
                 });
         });
 

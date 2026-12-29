@@ -254,6 +254,23 @@ impl Language {
             }
             "新路径" => "New path",
             "不可撤销" => "Cannot be undone",
+            "迷你" => "Mini",
+            "切换迷你窗口" => "Switch to mini window",
+            "恢复标准窗口大小" => "Restore full window size",
+            "+ 文件" => "+ Files",
+            "+ 文件夹" => "+ Folder",
+            "剪贴板" => "Clipboard",
+            "展开" => "Expand",
+            "开始" => "Start",
+            "应用规则" => "Apply rules",
+            "预览" => "Preview",
+            "拖入文件或文件夹" => "Drop files or folders here",
+            "拖大窗口可切换标准完整视图" => "Resize larger for full view",
+            "筛选…" => "Filter…",
+            "更多" => "More",
+            "批量工具（查找替换 / 前后缀 / 模板）" => {
+                "Batch tools (find/replace, prefix/suffix, templates)"
+            }
             _ => source,
         }
     }

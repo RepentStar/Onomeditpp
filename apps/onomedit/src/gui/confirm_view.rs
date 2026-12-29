@@ -132,18 +132,31 @@ impl OnomeditApp {
                     theme::badge(ui, &conflict_badge, palette.warning, palette.warning_soft);
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !confirmation.search.is_empty() && ui.small_button("×").clicked() {
-                        confirmation.search.clear();
-                    }
+                if ui.available_width() >= 360.0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !confirmation.search.is_empty() && ui.small_button("×").clicked() {
+                            confirmation.search.clear();
+                        }
+                        ui.add_sized(
+                            [170.0, 22.0],
+                            egui::TextEdit::singleline(&mut confirmation.search)
+                                .hint_text(language.text("筛选计划…")),
+                        );
+                        draw_inline_icon(ui, Icon::Search, 14.0, palette.text_muted);
+                        ui.checkbox(&mut confirmation.changed_only, language.text("仅显示变更"));
+                    });
+                } else {
+                    ui.checkbox(&mut confirmation.changed_only, language.text("仅显示变更"));
+                    draw_inline_icon(ui, Icon::Search, 14.0, palette.text_muted);
                     ui.add_sized(
-                        [170.0, 22.0],
+                        [120.0, 22.0],
                         egui::TextEdit::singleline(&mut confirmation.search)
                             .hint_text(language.text("筛选计划…")),
                     );
-                    draw_inline_icon(ui, Icon::Search, 14.0, palette.text_muted);
-                    ui.checkbox(&mut confirmation.changed_only, language.text("仅显示变更"));
-                });
+                    if !confirmation.search.is_empty() && ui.small_button("×").clicked() {
+                        confirmation.search.clear();
+                    }
+                }
             });
         });
 
@@ -155,7 +168,7 @@ impl OnomeditApp {
         let show_distance = confirmation.config.preview.distance;
 
         theme::card_frame(palette).show(ui, |ui| {
-            let table_height = ui.available_height().max(120.0);
+            let table_height = ui.available_height().max(60.0);
             egui::ScrollArea::both()
                 .id_salt("confirmation_scroll")
                 .auto_shrink([false, false])

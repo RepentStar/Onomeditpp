@@ -9,6 +9,8 @@ pub(crate) enum Icon {
     Search,
     ArrowRight,
     UploadDrop,
+    MiniWindow,
+    ExpandWindow,
 }
 
 pub(crate) fn paint_icon(
@@ -152,6 +154,33 @@ pub(crate) fn paint_icon(
                 pos2(c.x + r * 0.85, c.y + r * 0.30),
             ];
             painter.add(egui::Shape::line(tray, stroke));
+        }
+        Icon::MiniWindow => {
+            let outer = Rect::from_center_size(c, Vec2::splat(s * 0.78));
+            painter.rect_stroke(
+                outer,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let inner = Rect::from_min_max(
+                pos2(c.x - s * 0.02, c.y - s * 0.02),
+                pos2(outer.max.x - s * 0.08, outer.max.y - s * 0.08),
+            );
+            painter.rect_filled(inner, CornerRadius::same(1), color);
+        }
+        Icon::ExpandWindow => {
+            let d = s * 0.34;
+            // Top-right outward arrow
+            let tr = pos2(c.x + d, c.y - d);
+            painter.line_segment([pos2(c.x + s * 0.04, c.y - s * 0.04), tr], stroke);
+            painter.line_segment([pos2(tr.x - s * 0.24, tr.y), tr], stroke);
+            painter.line_segment([pos2(tr.x, tr.y + s * 0.24), tr], stroke);
+            // Bottom-left outward arrow
+            let bl = pos2(c.x - d, c.y + d);
+            painter.line_segment([pos2(c.x - s * 0.04, c.y + s * 0.04), bl], stroke);
+            painter.line_segment([pos2(bl.x + s * 0.24, bl.y), bl], stroke);
+            painter.line_segment([pos2(bl.x, bl.y - s * 0.24), bl], stroke);
         }
     }
 }
