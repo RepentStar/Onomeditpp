@@ -3,7 +3,6 @@ use std::str::FromStr;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use onomedit_core::path::PathType;
-use onomedit_platform::clipboard;
 
 use crate::i18n::Language;
 
@@ -81,11 +80,9 @@ impl OnomeditApp {
                         .on_hover_text(language.text("从剪贴板"))
                         .clicked()
                     {
-                        let paths: Vec<PathBuf> =
-                            clipboard::get_paths().into_iter().map(Into::into).collect();
-                        self.add_clipboard_paths(context, paths);
+                        self.start_clipboard_read(context);
                     }
-                    if !self.raw_paths.is_empty()
+                    if (!self.raw_paths.is_empty() || self.clipboard_pending())
                         && theme::soft_danger_button(ui, palette, language.text("清空")).clicked()
                     {
                         self.clear_paths();

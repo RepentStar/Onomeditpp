@@ -41,6 +41,14 @@ fn main() {
     let extra = &arguments[2..arguments.len() - 1];
 
     match mode.as_str() {
+        "-g" | "-f" => {
+            // A GUI launcher without the foreground flag would exit immediately.
+            if (mode == "-f" && extra == ["-g"]) || (mode == "-g" && extra == ["-f"]) {
+                fs::write(path, "saved").unwrap();
+                thread::sleep(Duration::from_millis(250));
+                fs::write(path, "exited").unwrap();
+            }
+        }
         "save" => append_saved(path),
         "save-fail" => {
             fs::write(path, "changed\n").unwrap();

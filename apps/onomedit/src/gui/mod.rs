@@ -102,6 +102,7 @@ pub(crate) struct OnomeditApp {
     pub(crate) busy: bool,
     pub(crate) refresh_generation: u64,
     pub(crate) refresh_pending: bool,
+    clipboard_generation: Option<u64>,
     pub(crate) pending_add_status: Option<PendingAddStatus>,
     pub(crate) view: View,
     pub(crate) theme_mode: ThemeMode,
@@ -154,6 +155,7 @@ impl OnomeditApp {
             busy: false,
             refresh_generation: 0,
             refresh_pending: false,
+            clipboard_generation: None,
             pending_add_status: None,
             view: View::Main,
             theme_mode,
@@ -325,7 +327,36 @@ impl OnomeditApp {
         self.status = self.language().text("已清空").to_owned();
     }
 
-    pub(crate) fn add_clipboard_paths(&mut self, context: &egui::Context, paths: Vec<PathBuf>) {
+    fn clipboard_pending(&self) -> bool {
+        self.clipboard_generation == Some(self.refresh_generation)
+    }
+
+    fn start_clipboard_read(&mut self, context: &egui::Context) {
+        self.start_clipboard_read_with(context, clipboard::get_paths);
+    }
+
+    fn start_clipboard_read_with(
+        &mut self,
+        context: &egui::Context,
+        read: impl FnOnce() -> Vec<String> + Send + std::panic::UnwindSafe + 'static,
+    ) {
+        if self.busy || self.clipboard_pending() {
+            return;
+        }
+        let generation = self.refresh_generation;
+        self.clipboard_generation = Some(generation);
+        self.spawn_busy_worker(context, move |_, _| {
+            // Keep read failures scoped to this generation, including worker panics.
+            let paths = std::panic::catch_unwind(read)
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            Ok(WorkerEvent::ClipboardRead { generation, paths })
+        });
+    }
+
+    fn add_clipboard_paths(&mut self, context: &egui::Context, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             onomedit_core::debug_event!("gui.action", "add_clipboard status=empty");
             self.pending_add_status = None;
@@ -451,7 +482,7 @@ impl OnomeditApp {
     }
 
     pub(crate) fn open_quick_edit(&mut self) {
-        if self.busy {
+        if self.busy || self.clipboard_pending() {
             return;
         }
         self.pending_add_status = None;
@@ -598,7 +629,7 @@ impl OnomeditApp {
     }
 
     pub(crate) fn start_plan(&mut self, context: &egui::Context, no_editor: bool, dry_run: bool) {
-        if self.busy {
+        if self.busy || self.clipboard_pending() {
             return;
         }
         self.pending_add_status = None;
@@ -1451,6 +1482,18 @@ impl OnomeditApp {
                 WorkerEvent::Status(status) => {
                     self.status = translate_core_message(&status, language);
                 }
+                WorkerEvent::ClipboardRead { generation, paths } => {
+                    if self.clipboard_generation != Some(generation) {
+                        continue;
+                    }
+                    self.clipboard_generation = None;
+                    if generation == self.refresh_generation
+                        && !self.busy
+                        && matches!(self.view, View::Main)
+                    {
+                        self.add_clipboard_paths(&context.cloned().unwrap_or_default(), paths);
+                    }
+                }
                 WorkerEvent::PathsRefreshed {
                     generation,
                     paths,
@@ -1915,7 +1958,7 @@ impl eframe::App for OnomeditApp {
         self.receive_events_with_context(Some(context));
         self.handle_close_request(context);
         self.handle_dropped_files(context);
-        if self.busy || self.refresh_pending {
+        if self.busy || self.refresh_pending || self.clipboard_pending() {
             context.request_repaint_after(Duration::from_millis(100));
         }
         if self
@@ -1944,7 +1987,7 @@ impl eframe::App for OnomeditApp {
             .exact_height(if is_mini { 28.0 } else { 34.0 })
             .show(context, |ui| {
                 ui.horizontal_centered(|ui| {
-                    if self.busy || self.refresh_pending {
+                    if self.busy || self.refresh_pending || self.clipboard_pending() {
                         ui.spinner();
                     } else {
                         let dot_color = if is_error_status(&self.status) {
@@ -2264,6 +2307,9 @@ pub(crate) fn is_terminal_only_editor(command: &str) -> bool {
     let Ok(parts) = editor::split_command(command) else {
         return false;
     };
+    if editor::is_graphical_vim(&parts) {
+        return false;
+    }
     let Some(executable) = parts.first() else {
         return false;
     };

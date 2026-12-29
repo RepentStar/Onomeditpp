@@ -195,7 +195,16 @@ pub fn launch_and_wait(
     timeout: Duration,
     mut on_status: impl FnMut(&str),
 ) -> Result<(), EditorError> {
-    let args = split_command(editor_command)?;
+    let mut args = split_command(editor_command)?;
+    if is_graphical_vim(&args)
+        && !args[1..]
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| matches!(arg.as_str(), "-f" | "--nofork" | "-gf" | "-fg"))
+    {
+        // GUI Vim otherwise forks and its launcher exits before editing ends.
+        args.insert(1, "-f".into());
+    }
     let executable = match resolve_command(&args[0]) {
         Some(executable) => executable,
         None => {
@@ -356,6 +365,19 @@ fn uses_save_polling(executable: &Path) -> bool {
         .to_string_lossy()
         .to_ascii_lowercase();
     SAVE_POLL_EDITORS.contains(&name.as_str())
+}
+
+pub fn is_graphical_vim(args: &[String]) -> bool {
+    let Some((executable, flags)) = args.split_first() else {
+        return false;
+    };
+    Path::new(executable)
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("vim"))
+        && flags
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| matches!(arg.as_str(), "-g" | "-gf" | "-fg"))
 }
 
 fn is_foreground_process_editor(executable: &Path) -> bool {

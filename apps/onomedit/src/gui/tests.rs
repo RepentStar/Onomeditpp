@@ -52,6 +52,7 @@ fn test_app() -> OnomeditApp {
         busy: true,
         refresh_generation: 0,
         refresh_pending: false,
+        clipboard_generation: None,
         pending_add_status: None,
         view: View::Main,
         theme_mode: ThemeMode::Dark,
@@ -2026,6 +2027,70 @@ fn drag_and_drop_and_clipboard_entries_use_filtered_added_count() {
 }
 
 #[test]
+fn clipboard_worker_coalesces_clicks_and_uses_existing_refresh() {
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.busy = false;
+    app.config.sort_by = "name".into();
+    app.config.respect_gitignore = false;
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+    let paths = [&b, &a, &a].map(|p| p.to_string_lossy().into_owned());
+    let ui_thread = std::thread::current().id();
+    app.start_clipboard_read_with(&context, move || {
+        assert_ne!(std::thread::current().id(), ui_thread);
+        paths.into()
+    });
+    app.start_clipboard_read_with(&context, Vec::new);
+    assert_eq!(app.worker_handles.len(), 1);
+    assert!(app.clipboard_pending());
+    assert!(app.raw_paths.is_empty());
+    app.join_all_workers();
+    app.receive_events_with_context(Some(&context));
+    assert!(!app.clipboard_pending());
+    wait_for_refresh(&mut app);
+    assert_eq!(app.shown_paths, [a, b]);
+    assert_eq!(app.status, "已添加 2 项，共 2 项");
+}
+
+#[test]
+fn clipboard_worker_ignores_superseded_results_and_recovers_from_failure() {
+    let mut app = test_app();
+    app.busy = false;
+    let context = egui::Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().to_string_lossy().into_owned();
+    app.start_clipboard_read_with(&context, move || vec![old]);
+    app.clear_paths();
+    app.join_all_workers();
+    app.receive_events();
+    assert!(!app.clipboard_pending());
+    assert!(app.raw_paths.is_empty());
+    assert_eq!(app.status, "已清空");
+
+    app.start_clipboard_read_with(&context, Vec::new);
+    app.refresh_paths();
+    app.join_all_workers();
+    app.receive_events();
+    assert_eq!(app.status, "已清空");
+    for fail in [true, false] {
+        app.status.clear();
+        app.start_clipboard_read_with(&context, move || {
+            assert!(!fail, "simulated clipboard failure");
+            Vec::new()
+        });
+        app.join_all_workers();
+        app.receive_events();
+        assert_eq!(app.status, "剪贴板为空或不可读");
+        assert!(!app.clipboard_pending());
+        assert!(!app.busy);
+    }
+}
+
+#[test]
 fn adding_ignored_file_during_in_flight_non_add_refresh_reports_zero_added() {
     let root = tempfile::tempdir().unwrap();
     init_git_repo(root.path());
@@ -3218,15 +3283,14 @@ fn fontconfig_parsing_helpers_handle_valid_empty_and_whitespace_outputs() {
 
     assert_eq!(
         parse_fc_match_path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-        Some(std::path::PathBuf::from(
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+        Some((
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".into(),
+            0
         ))
     );
     assert_eq!(
         parse_fc_match_path("  /home/user/.local/share/fonts/My CJK Font.otf \r\n"),
-        Some(std::path::PathBuf::from(
-            "/home/user/.local/share/fonts/My CJK Font.otf"
-        ))
+        Some(("/home/user/.local/share/fonts/My CJK Font.otf".into(), 0))
     );
     assert_eq!(parse_fc_match_path(""), None);
     assert_eq!(parse_fc_match_path("   \n\t  "), None);
@@ -3242,9 +3306,7 @@ fn fontconfig_parsing_helpers_handle_valid_empty_and_whitespace_outputs() {
     assert_eq!(parse_fc_match_path("/usr/share/fonts/misc/song.bdf"), None);
     assert_eq!(
         parse_fc_match_path("/usr/share/fonts/truetype/MyFont.TTF"),
-        Some(std::path::PathBuf::from(
-            "/usr/share/fonts/truetype/MyFont.TTF"
-        ))
+        Some(("/usr/share/fonts/truetype/MyFont.TTF".into(), 0))
     );
 
     let user_candidates = linux_user_font_candidates(Path::new("/home/demo"));
@@ -3257,11 +3319,43 @@ fn fontconfig_parsing_helpers_handle_valid_empty_and_whitespace_outputs() {
 }
 
 #[test]
+fn fontconfig_preserves_collection_face_and_rejects_unavailable_indices() {
+    use super::theme::fontconfig_data;
+    let path = "/fonts/My CJK Font.ttc";
+    assert_eq!(
+        parse_fc_match_path(&format!("{path}\t2\r\n")),
+        Some((path.into(), 2))
+    );
+    assert_eq!(
+        parse_fc_match_path("font.otf\t\n"),
+        Some(("font.otf".into(), 0))
+    );
+    for invalid in ["-1", "NaN", "65536", "4294967296", "2.5"] {
+        assert_eq!(parse_fc_match_path(&format!("{path}\t{invalid}")), None);
+    }
+    let mut sfnt = vec![0; 12];
+    sfnt[..4].copy_from_slice(b"OTTO");
+    assert_eq!(fontconfig_data(sfnt.clone(), 0).unwrap().index, 0);
+    assert!(fontconfig_data(sfnt.clone(), 1).is_none());
+    let mut ttc = b"ttcf\0\x01\0\0".to_vec();
+    for word in [3u32, 24, 36, 48] {
+        ttc.extend(word.to_be_bytes());
+    }
+    assert!(fontconfig_data(ttc.clone(), 2).is_none());
+    ttc.extend(sfnt.repeat(3));
+    assert_eq!(fontconfig_data(ttc.clone(), 2).unwrap().index, 2);
+    assert!(fontconfig_data(ttc, 3).is_none());
+}
+
+#[test]
 fn terminal_only_editor_detection_and_gui_guard() {
     for terminal_cmd in [
         "nano",
         "vi",
         "/usr/bin/vim",
+        "vim -f",
+        "vim -- -g",
+        "nvim -g -f",
         "nvim",
         "micro",
         "pico",
@@ -3291,6 +3385,9 @@ fn terminal_only_editor_detection_and_gui_guard() {
     }
 
     for gui_or_invalid_cmd in [
+        "vim -g -f",
+        "/usr/bin/vim -g",
+        "vim -fg",
         "emacs",
         "/usr/bin/emacs -q",
         "code -w",
@@ -3349,6 +3446,17 @@ fn terminal_editor_blocked_message_is_localized_without_cjk_in_english() {
 
 #[test]
 fn select_gui_editor_from_candidates_prefers_gui_over_terminal_editors() {
+    for command in ["vim -g -f", "vim -g", "/usr/bin/vim -gf"] {
+        assert_eq!(
+            select_gui_editor_from_candidates(
+                Some(command),
+                Some("kate"),
+                |_| true,
+                || "nano".into()
+            ),
+            command
+        );
+    }
     // VISUAL GUI editor wins over EDITOR
     assert_eq!(
         select_gui_editor_from_candidates(

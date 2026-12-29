@@ -19,6 +19,10 @@ pub(crate) enum Operation {
 
 pub(crate) enum WorkerEvent {
     Status(String),
+    ClipboardRead {
+        generation: u64,
+        paths: Vec<PathBuf>,
+    },
     PathsRefreshed {
         generation: u64,
         paths: Vec<PathBuf>,

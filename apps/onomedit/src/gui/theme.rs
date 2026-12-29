@@ -464,13 +464,43 @@ pub(crate) fn is_supported_font_path(path: &Path) -> bool {
 }
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
-pub(crate) fn parse_fc_match_path(output: &str) -> Option<PathBuf> {
-    output
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| is_supported_font_path(path))
+pub(crate) fn parse_fc_match_path(output: &str) -> Option<(PathBuf, u32)> {
+    let line = output.lines().find(|line| !line.trim().is_empty())?;
+    let (file, index) = line.rsplit_once('\t').unwrap_or((line, ""));
+    let path = PathBuf::from(file.trim());
+    let index = match index.trim() {
+        "" => 0,
+        value => value.parse::<u16>().ok()?.into(),
+    };
+    is_supported_font_path(&path).then_some((path, index))
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn fontconfig_data(bytes: Vec<u8>, index: u32) -> Option<egui::FontData> {
+    // egui panics when asked to load a missing face. Check the TTC directory
+    // and the selected SFNT header before handing it the font.
+    let read_u32 = |offset: usize| {
+        Some(u32::from_be_bytes(
+            bytes.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    let offset = if bytes.starts_with(b"ttcf") {
+        if index >= read_u32(8)? {
+            return None;
+        }
+        read_u32(12 + usize::from(u16::try_from(index).ok()?) * 4)? as usize
+    } else if index == 0 {
+        0
+    } else {
+        return None;
+    };
+    let header = bytes.get(offset..)?.get(..12)?;
+    if !matches!(&header[..4], b"\0\x01\0\0" | b"OTTO" | b"true") {
+        return None;
+    }
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = index;
+    Some(data)
 }
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
@@ -488,7 +518,7 @@ pub(crate) fn linux_user_font_candidates(home: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn discover_fontconfig_cjk_font() -> Option<PathBuf> {
+fn discover_fontconfig_cjk_font() -> Option<(PathBuf, egui::FontData)> {
     use std::process::Stdio;
 
     let list_output = match std::process::Command::new("fc-list")
@@ -524,7 +554,7 @@ fn discover_fontconfig_cjk_font() -> Option<PathBuf> {
         ":lang=zh:outline=true",
     ] {
         let Ok(match_output) = std::process::Command::new("fc-match")
-            .args(["-f", "%{file}", pattern])
+            .args(["-f", "%{file}\t%{index}\n", pattern])
             .stdin(Stdio::null())
             .output()
         else {
@@ -533,17 +563,20 @@ fn discover_fontconfig_cjk_font() -> Option<PathBuf> {
         if !match_output.status.success() {
             continue;
         }
-        let match_stdout = String::from_utf8_lossy(&match_output.stdout);
-        if let Some(path) = parse_fc_match_path(&match_stdout)
+        if let Ok(match_stdout) = std::str::from_utf8(&match_output.stdout)
+            && let Some((path, index)) = parse_fc_match_path(match_stdout)
             && path.is_file()
+            && let Ok(bytes) = fs::read(&path)
+            && let Some(data) = fontconfig_data(bytes, index)
         {
             onomedit_core::debug_event!(
                 "gui.theme",
-                "fontconfig matched pattern={:?} path={}",
+                "fontconfig matched pattern={:?} path={} index={}",
                 pattern,
-                path.display()
+                path.display(),
+                index
             );
-            return Some(path);
+            return Some((path, data));
         }
     }
     onomedit_core::debug_event!("gui.theme", "fontconfig fc_match not_found");
@@ -606,21 +639,19 @@ fn system_font_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-fn load_system_font() -> Option<(&'static str, PathBuf, Vec<u8>)> {
+fn load_system_font() -> Option<(&'static str, PathBuf, egui::FontData)> {
     #[cfg(all(unix, not(target_os = "macos")))]
-    if let Some(path) = discover_fontconfig_cjk_font()
-        && let Ok(bytes) = fs::read(&path)
-    {
-        return Some(("fontconfig", path, bytes));
+    if let Some((path, data)) = discover_fontconfig_cjk_font() {
+        return Some(("fontconfig", path, data));
     }
     system_font_candidates().into_iter().find_map(|path| {
         let bytes = fs::read(&path).ok()?;
-        Some(("fallback", path, bytes))
+        Some(("fallback", path, egui::FontData::from_owned(bytes)))
     })
 }
 
 pub(crate) fn install_system_font(context: &egui::Context) {
-    let Some((source, path, bytes)) = load_system_font() else {
+    let Some((source, path, data)) = load_system_font() else {
         onomedit_core::debug_event!("gui.theme", "system_font status=not_found");
         return;
     };
@@ -629,13 +660,12 @@ pub(crate) fn install_system_font(context: &egui::Context) {
         "system_font status=loaded source={} path={} bytes={}",
         source,
         path.display(),
-        bytes.len()
+        data.font.len()
     );
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "onomedit_cjk".to_owned(),
-        egui::FontData::from_owned(bytes).into(),
-    );
+    fonts
+        .font_data
+        .insert("onomedit_cjk".to_owned(), data.into());
     // Keep CJK + Latin/digits on the same primary typeface across both families so mixed
     // Chinese and ASCII filenames share an identical baseline without superscript drift.
     for family in [FontFamily::Proportional, FontFamily::Monospace] {

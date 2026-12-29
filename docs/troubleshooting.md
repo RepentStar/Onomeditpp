@@ -44,9 +44,9 @@ cargo run -p onomedit --bin onomedit -- gui
 - **WSL2 下操作 `/mnt/c` 等 Windows 挂载目录失败**：WSL2 的 `/mnt/c`（9p/drvfs）不支持 Linux 的 `renameat2(RENAME_NOREPLACE)` 无覆盖重命名，程序会安全中止以避免覆盖风险。处理 WSL 内文件请在原生 Linux 文件系统（如 `~/`）中操作；处理 Windows 盘文件请直接使用 Windows 版 `onomedit.exe`
 - **Linux 源码运行 GUI 的环境要求**：
   - 需要支持 OpenGL 2.0 及以上的图形驱动（如 Mesa）以及 X11 或 Wayland 运行库
-  - 中文字体优先通过 `fontconfig`（`fc-list` / `fc-match`）匹配，缺失时再回退到用户和系统常见字体路径；若界面中文显示为方块，请安装 Noto Sans CJK 或文泉驿等中文字体
+  - 中文字体优先通过 `fontconfig`（`fc-list` / `fc-match`）匹配，TTC 字体集合使用匹配到的字面索引（face index）。缺少索引时默认使用第 0 项，索引无效或越界时继续尝试其他候选和常见字体路径。若界面中文显示为方块，请安装 Noto Sans CJK 或文泉驿等中文字体
   - 原生文件选择框依赖 D-Bus 会话（`DBUS_SESSION_BUS_ADDRESS`）和 `xdg-desktop-portal`；环境缺失时仍可通过拖拽或“从剪贴板”添加路径
-  - 无终端启动的 GUI 模式不能直接运行 `nano`、`vi`、`vim`、`nvim` 等终端编辑器；请在设置中配置图形编辑器（如 `code -w`、`kate`、`gedit`，可用“自动探测”），或直接使用“内置编辑”
+  - 无终端启动的 GUI 模式不能直接运行 `nano`、`vi`、普通 `vim`、`nvim` 等终端编辑器。支持图形界面的 Vim 可用 `vim -g -f`。也可在设置中配置其他图形编辑器（如 `code -w`、`kate`、`gedit`，可用“自动探测”），或直接使用“内置编辑”
 
 ## 收集调试日志（`--debug`）
 

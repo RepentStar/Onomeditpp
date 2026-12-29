@@ -55,3 +55,4 @@
 
 - **CLI 与默认配置初始化**：优先读取 `EDITOR` 环境变量。未设置时，Windows 依次尝试记事本、`code -w`；macOS 依次尝试 TextEdit、`subl -w`、`code -w`、`vim`；Linux 直接搜索 `PATH` 中的 `nano`、`vi`、`kate`（不依赖外部 `which` 命令）
 - **GUI 设置中的“自动探测”**：Windows 和 macOS 沿用上述探测顺序；Linux 会优先检查 `VISUAL` 和非终端的 `EDITOR`，再按顺序探测常见图形编辑器（`code -w`、`codium -w`、`subl -w`、`kate`、`gnome-text-editor`、`gedit`、`mousepad`、`xed`、`pluma`、`geany`），均未命中时再回退到默认探测逻辑
+- 支持 GUI 的 Vim 可配置为 `vim -g -f`。Linux GUI 会识别显式的 `-g` 图形模式。仅配置 `vim -g` 时，启动命令会自动补上 `-f`，配置文件保持不变。即使开启多标签模式，仍会等待 Vim 进程退出

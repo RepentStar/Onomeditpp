@@ -4,7 +4,6 @@ use std::str::FromStr;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2, text::LayoutJob};
 use onomedit_core::collection;
 use onomedit_core::path::{PathItem, PathType};
-use onomedit_platform::clipboard;
 
 use crate::i18n::Language;
 
@@ -55,15 +54,17 @@ impl OnomeditApp {
                     }
                 }
                 if ui.button(language.text("从剪贴板")).clicked() {
-                    let paths: Vec<PathBuf> =
-                        clipboard::get_paths().into_iter().map(Into::into).collect();
-                    self.add_clipboard_paths(context, paths);
+                    self.start_clipboard_read(context);
                 }
-                ui.add_enabled_ui(!self.raw_paths.is_empty(), |ui| {
-                    if theme::soft_danger_button(ui, palette, language.text("清空")).clicked() {
-                        self.clear_paths();
-                    }
-                });
+                ui.add_enabled_ui(
+                    !self.raw_paths.is_empty() || self.clipboard_pending(),
+                    |ui| {
+                        if theme::soft_danger_button(ui, palette, language.text("清空")).clicked()
+                        {
+                            self.clear_paths();
+                        }
+                    },
+                );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Quick gitignore indicator pill
@@ -609,9 +610,7 @@ impl OnomeditApp {
                             }
                         }
                         if ui.button(language.text("从剪贴板")).clicked() {
-                            let paths: Vec<PathBuf> =
-                                clipboard::get_paths().into_iter().map(Into::into).collect();
-                            self.add_clipboard_paths(context, paths);
+                            self.start_clipboard_read(context);
                         }
                     });
                 });
