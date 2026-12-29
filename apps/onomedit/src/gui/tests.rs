@@ -1,0 +1,2462 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use onomedit_core::config::{self, Config};
+use onomedit_core::journal::RenameLogger;
+use onomedit_core::path::PathType;
+use onomedit_core::pipeline::{
+    IdentitySnapshot, RenamePair, RenamePipeline, RenameResult, Renamer, restore_snapshot,
+};
+use onomedit_core::rules::Rule;
+use onomedit_platform::editor;
+
+use crate::i18n::{ALL_LANGUAGES, Language};
+
+use super::state::{
+    AddBaseline, ConfirmationState, Operation, PendingAddStatus, QuickEditState, RulesDraft,
+    SettingsDraft, View, WorkerEvent,
+};
+use super::theme::ThemeMode;
+use super::{
+    OnomeditApp, format_result, initial_status, is_error_status,
+    should_execute_without_confirmation,
+};
+
+#[cfg(windows)]
+use super::restore_failure;
+
+fn test_app() -> OnomeditApp {
+    let (sender, receiver) = mpsc::channel();
+    OnomeditApp {
+        config: Config {
+            exit_after: true,
+            ..Config::default()
+        },
+        raw_paths: Vec::new(),
+        shown_paths: Vec::new(),
+        path_type: PathType::Stem,
+        expand_subdirs: false,
+        depth: 0,
+        list_search: String::new(),
+        status: String::new(),
+        busy: true,
+        refresh_generation: 0,
+        refresh_pending: false,
+        pending_add_status: None,
+        view: View::Main,
+        theme_mode: ThemeMode::Dark,
+        applied_theme: None,
+        logo_texture: None,
+        sender,
+        receiver,
+        worker_handles: Vec::new(),
+        close_at: None,
+        alert: None,
+    }
+}
+
+#[test]
+fn refresh_paths_filters_directories_with_selected_descendants() {
+    let root = tempfile::tempdir().unwrap();
+    let album = root.path().join("album");
+    fs::create_dir_all(album.join("trip/raw")).unwrap();
+    for relative in ["cover.jpg", "trip/day1.jpg", "trip/raw/image.tif"] {
+        fs::write(album.join(relative), relative).unwrap();
+    }
+    let mut app = test_app();
+    app.raw_paths = vec![album.clone()];
+    app.expand_subdirs = true;
+    app.depth = 2;
+
+    app.refresh_paths();
+
+    assert_eq!(
+        app.shown_paths.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([
+            album.join("cover.jpg"),
+            album.join("trip").join("day1.jpg"),
+            album.join("trip").join("raw"),
+        ])
+    );
+}
+
+#[test]
+fn refresh_paths_filters_ignored_descendants_when_enabled() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        root.path().join(".gitignore"),
+        "album/ignored.jpg\nalbum/ignored_dir/\nalbum/ignored_empty_dir/\n",
+    )
+    .unwrap();
+    let album = root.path().join("album");
+    fs::create_dir_all(album.join("ignored_dir")).unwrap();
+    fs::create_dir_all(album.join("ignored_empty_dir")).unwrap();
+    fs::write(album.join("visible.jpg"), "visible").unwrap();
+    fs::write(album.join("ignored.jpg"), "ignored").unwrap();
+    fs::write(
+        album.join("ignored_dir/image.jpg"),
+        "ignored directory child",
+    )
+    .unwrap();
+    let mut app = test_app();
+    app.raw_paths = vec![album.clone()];
+    app.expand_subdirs = true;
+    app.depth = 2;
+
+    app.refresh_paths();
+
+    assert_eq!(app.shown_paths, vec![album.join("visible.jpg")]);
+}
+
+#[test]
+fn refresh_paths_keeps_ignored_descendants_when_gitignore_is_disabled() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        root.path().join(".gitignore"),
+        "album/ignored.jpg\nalbum/ignored_dir/\nalbum/ignored_empty_dir/\n",
+    )
+    .unwrap();
+    let album = root.path().join("album");
+    fs::create_dir_all(album.join("ignored_dir")).unwrap();
+    fs::create_dir_all(album.join("ignored_empty_dir")).unwrap();
+    fs::write(album.join("visible.jpg"), "visible").unwrap();
+    fs::write(album.join("ignored.jpg"), "ignored").unwrap();
+    fs::write(
+        album.join("ignored_dir/image.jpg"),
+        "ignored directory child",
+    )
+    .unwrap();
+    let mut app = test_app();
+    app.config.respect_gitignore = false;
+    app.raw_paths = vec![album.clone()];
+    app.expand_subdirs = true;
+    app.depth = 2;
+
+    app.refresh_paths();
+
+    assert_eq!(
+        app.shown_paths.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([
+            album.join("visible.jpg"),
+            album.join("ignored.jpg"),
+            album.join("ignored_empty_dir"),
+            album.join("ignored_dir/image.jpg"),
+        ])
+    );
+}
+
+#[test]
+fn refresh_paths_filters_an_ignored_selected_folder_without_expansion() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(root.path().join(".gitignore"), "ignored_folder/\n").unwrap();
+    let ignored_folder = root.path().join("ignored_folder");
+    fs::create_dir_all(&ignored_folder).unwrap();
+    fs::write(ignored_folder.join("image.jpg"), "ignored").unwrap();
+    for expand_subdirs in [false, true] {
+        let mut app = test_app();
+        app.raw_paths = vec![ignored_folder.clone()];
+        app.expand_subdirs = expand_subdirs;
+        app.depth = 0;
+
+        app.refresh_paths();
+
+        assert!(app.shown_paths.is_empty());
+    }
+}
+
+#[test]
+fn cancelling_clear_history_confirmation_leaves_logger_state_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let logger = RenameLogger::new(root.path().join("logs"));
+    fs::create_dir_all(&logger.log_dir).unwrap();
+    fs::write(&logger.history_path, "history").unwrap();
+    let mut app = test_app();
+    app.busy = false;
+    app.request_clear_history();
+    assert!(matches!(app.view, View::ClearHistoryConfirm));
+    app.cancel_clear_history();
+
+    assert!(matches!(app.view, View::Main));
+    assert_eq!(fs::read(&logger.history_path).unwrap(), b"history");
+}
+
+#[test]
+fn confirming_clear_history_uses_logger_and_reports_success_or_path_error() {
+    let root = tempfile::tempdir().unwrap();
+    let logger = RenameLogger::new(root.path().join("logs"));
+    fs::create_dir_all(&logger.log_dir).unwrap();
+    fs::write(&logger.history_path, "history").unwrap();
+    let mut app = test_app();
+    app.confirm_clear_history(&logger);
+    assert!(app.status.contains("历史记录已清空"));
+    assert!(!logger.history_path.exists());
+
+    let blocked_logger = RenameLogger::new(root.path().join("blocked"));
+    fs::create_dir_all(&blocked_logger.log_dir).unwrap();
+    fs::create_dir(&blocked_logger.history_path).unwrap();
+    let blocked_path = blocked_logger.history_path.clone();
+    app.confirm_clear_history(&blocked_logger);
+    assert!(app.status.contains(blocked_path.to_str().unwrap()));
+    assert!(
+        app.alert
+            .as_ref()
+            .unwrap()
+            .contains(blocked_path.to_str().unwrap())
+    );
+}
+
+fn render_clear_history_confirmation(
+    context: &egui::Context,
+    app: &mut OnomeditApp,
+    logger: &RenameLogger,
+    input: egui::RawInput,
+) -> (egui::Rect, egui::Rect) {
+    let palette = app.palette();
+    let mut rects = None;
+    let _ = context.run(input, |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            rects = Some(app.show_clear_history_confirmation(ui, logger, &palette));
+        });
+    });
+    rects.unwrap()
+}
+
+fn click_egui_button(
+    context: &egui::Context,
+    app: &mut OnomeditApp,
+    logger: &RenameLogger,
+    rect: egui::Rect,
+) {
+    let position = rect.center();
+    let _ = render_clear_history_confirmation(
+        context,
+        app,
+        logger,
+        egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    let _ = render_clear_history_confirmation(
+        context,
+        app,
+        logger,
+        egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn rendered_clear_history_confirm_button_clears_logger_and_returns_to_main() {
+    let root = tempfile::tempdir().unwrap();
+    let logger = RenameLogger::new(root.path().join("logs"));
+    fs::create_dir_all(&logger.log_dir).unwrap();
+    fs::write(&logger.history_path, "history").unwrap();
+    let mut app = test_app();
+    app.view = View::ClearHistoryConfirm;
+    let context = egui::Context::default();
+    let (confirm_rect, _) =
+        render_clear_history_confirmation(&context, &mut app, &logger, Default::default());
+
+    click_egui_button(&context, &mut app, &logger, confirm_rect);
+
+    assert!(!logger.history_path.exists());
+    assert!(matches!(app.view, View::Main));
+    assert_eq!(app.status, "历史记录已清空");
+}
+
+#[test]
+fn rendered_clear_history_cancel_button_preserves_logger_and_returns_to_main() {
+    let root = tempfile::tempdir().unwrap();
+    let logger = RenameLogger::new(root.path().join("logs"));
+    fs::create_dir_all(&logger.log_dir).unwrap();
+    fs::write(&logger.history_path, "history").unwrap();
+    let mut app = test_app();
+    app.view = View::ClearHistoryConfirm;
+    let context = egui::Context::default();
+    let (_, cancel_rect) =
+        render_clear_history_confirmation(&context, &mut app, &logger, Default::default());
+
+    click_egui_button(&context, &mut app, &logger, cancel_rect);
+
+    assert_eq!(fs::read(&logger.history_path).unwrap(), b"history");
+    assert!(matches!(app.view, View::Main));
+    assert_eq!(app.status, "已取消清空历史");
+}
+
+#[test]
+fn completed_rename_refreshes_paths_for_repeat_and_restore() {
+    for selected_count in [1, 2] {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        let old = [
+            root.path().join("报告.txt"),
+            root.path().join("照片 01.jpg"),
+        ];
+        for path in &old {
+            fs::write(path, "payload").unwrap();
+        }
+        let mut app = test_app();
+        app.config.exit_after = false;
+        app.add_paths(old.clone());
+        let pairs: Vec<_> = old[..selected_count]
+            .iter()
+            .map(|path| {
+                RenamePair::new(
+                    path,
+                    path.with_file_name(format!(
+                        "已整理-{}",
+                        path.file_name().unwrap().to_str().unwrap()
+                    )),
+                )
+            })
+            .collect();
+        let result = Renamer::run_checked(&pairs, Some(logger.clone())).unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        let mut expected = old.to_vec();
+        for (index, pair) in pairs.iter().enumerate() {
+            expected[index] = pair.requested_new.clone();
+        }
+        app.sender
+            .send(WorkerEvent::Completed {
+                result,
+                operation: Operation::Rename,
+            })
+            .unwrap();
+        app.receive_events();
+        assert_eq!(app.raw_paths, expected);
+        assert_eq!(app.shown_paths.len(), 2);
+        assert!(
+            app.shown_paths
+                .iter()
+                .all(|path| expected.contains(path) && path.exists())
+        );
+        assert!(!app.busy && app.close_at.is_none());
+
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            expand_subdirs: false,
+            ..Config::default()
+        });
+        let inputs: Vec<_> = app
+            .shown_paths
+            .iter()
+            .map(|path| path.to_str().unwrap().into())
+            .collect();
+        assert_eq!(pipeline.prepare(&inputs).unwrap().items.len(), 2);
+
+        let result = onomedit_core::pipeline::restore(&logger, false, None).unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        app.sender
+            .send(WorkerEvent::Completed {
+                result,
+                operation: Operation::Restore,
+            })
+            .unwrap();
+        app.receive_events();
+        assert_eq!(app.raw_paths, old);
+        assert!(app.shown_paths.iter().all(|path| path.exists()));
+    }
+}
+
+#[test]
+fn completed_rename_uses_actual_numbered_targets_and_preserves_other_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("old.txt");
+    let occupied = root.path().join("occupied.txt");
+    let unchanged = root.path().join("unchanged.txt");
+    let missing = root.path().join("missing.txt");
+    for path in [&old, &occupied, &unchanged, &missing] {
+        fs::write(path, "payload").unwrap();
+    }
+    let mut app = test_app();
+    app.config.exit_after = false;
+    app.add_paths([old.clone(), unchanged.clone(), missing.clone()]);
+    fs::remove_file(&missing).unwrap();
+    let result = Renamer::run_checked(
+        &[
+            RenamePair::new(&old, &occupied),
+            RenamePair::new(&unchanged, &unchanged),
+            RenamePair::new(&missing, root.path().join("failed.txt")),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.success.len(), 1);
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(result.skipped.len(), 1);
+    app.sender
+        .send(WorkerEvent::Completed {
+            result,
+            operation: Operation::Rename,
+        })
+        .unwrap();
+    app.receive_events();
+    assert_eq!(
+        app.raw_paths,
+        [root.path().join("occupied (1).txt"), unchanged, missing]
+    );
+    assert!(app.alert.is_some());
+}
+
+#[test]
+fn completed_swap_updates_inputs_simultaneously() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a.txt");
+    let b = root.path().join("b.txt");
+    fs::write(&a, "A").unwrap();
+    fs::write(&b, "B").unwrap();
+    let mut app = test_app();
+    app.add_paths([a.clone(), b.clone()]);
+    let result =
+        Renamer::run_checked(&[RenamePair::new(&a, &b), RenamePair::new(&b, &a)], None).unwrap();
+    assert!(result.failed.is_empty(), "{result:?}");
+    app.sender
+        .send(WorkerEvent::Completed {
+            result,
+            operation: Operation::Rename,
+        })
+        .unwrap();
+    app.receive_events();
+    assert_eq!(app.raw_paths, [b, a]);
+}
+
+#[cfg(windows)]
+#[test]
+fn restore_persistence_failure_keeps_window_and_all_move_details() {
+    for (count, failed) in [(1, false), (3, false), (2, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("log"));
+        let _lock = restore_failure::prepare(root.path(), &logger, count, failed);
+        let before = fs::read(&logger.undo_path).unwrap();
+        let result = onomedit_core::pipeline::restore(&logger, false, None).unwrap();
+        assert_eq!(result.success.len(), count);
+        assert_eq!(result.failed.len(), usize::from(failed));
+        assert_eq!(result.state_errors.len(), count);
+        assert!(result.log_errors.is_empty());
+        assert_eq!(fs::read(&logger.undo_path).unwrap(), before);
+        let mut app = test_app();
+        app.sender
+            .send(WorkerEvent::Completed {
+                result,
+                operation: Operation::Restore,
+            })
+            .unwrap();
+        app.receive_events();
+        assert!(app.status.contains("部分完成"), "{}", app.status);
+        assert!(app.close_at.is_none() && !app.busy);
+        let details = app.alert.unwrap();
+        assert!(
+            details.contains("核对") && details.contains("撤销状态"),
+            "{details}"
+        );
+        for index in 0..count {
+            let old = root.path().join(format!("old-{index}"));
+            let new = root.path().join(format!("new-{index}"));
+            assert_eq!(
+                fs::read(&old).unwrap(),
+                format!("payload-{index}").as_bytes()
+            );
+            assert!(!new.exists());
+            assert!(
+                details.contains(old.to_str().unwrap()) && details.contains(new.to_str().unwrap()),
+                "{details}"
+            );
+        }
+        if failed {
+            assert!(details.contains("身份已变化"), "{details}");
+        }
+    }
+}
+
+#[test]
+fn aborted_worker_operations_retain_error_details_and_keep_window_open() {
+    for error in [
+        "身份校验失败，恢复已中止，文件移动数 0: JSON",
+        "Editor wait timed out; operation cancelled",
+    ] {
+        let mut app = test_app();
+        app.close_at = Some(Instant::now());
+        app.sender.send(WorkerEvent::Failed(error.into())).unwrap();
+        app.receive_events();
+        assert!(!app.busy && app.close_at.is_none());
+        assert_eq!(app.alert.as_deref(), Some(error));
+        assert!(app.status.contains(error));
+    }
+}
+
+#[test]
+fn editor_timeout_preserves_gui_sources_and_cleans_the_edit_file() {
+    let root = tempfile::tempdir().unwrap();
+    let editor = root
+        .path()
+        .join(format!("fake-editor{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        std::process::Command::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&editor)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../crates/onomedit-platform/tests/support/fake_editor.rs"
+            ))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let old = root.path().join("old.txt");
+    let edit_dir = root.path().join("edits");
+    fs::create_dir(&edit_dir).unwrap();
+    fs::write(&old, "payload").unwrap();
+    for multi_tab in [false, true] {
+        let pipeline = RenamePipeline::new(Config {
+            temp_dir: edit_dir.to_str().unwrap().into(),
+            expand_subdirs: false,
+            ..Config::default()
+        });
+        let error = (|| -> Result<(), String> {
+            let session = pipeline.prepare(&[old.to_str().unwrap().into()]).unwrap();
+            editor::launch_and_wait(
+                &format!("\"{}\" sleep 1", editor.display()),
+                session.edit_path(),
+                session.signature().unwrap(),
+                multi_tab,
+                Duration::from_millis(50),
+                |_| {},
+            )
+            .map_err(|error| error.to_string())?;
+            let _ = pipeline.complete(session, false, None).unwrap();
+            Ok(())
+        })()
+        .unwrap_err();
+        let mut app = test_app();
+        app.sender.send(WorkerEvent::Failed(error)).unwrap();
+        app.receive_events();
+        assert!(app.status.contains("中止") && app.status.contains("timed out"));
+        assert!(app.alert.as_ref().unwrap().contains("timed out"));
+        assert!(app.close_at.is_none() && !app.busy);
+        assert_eq!(fs::read(&old).unwrap(), b"payload");
+        assert_eq!(fs::read_dir(&edit_dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn restore_identity_failure_is_visible_before_confirmation_and_allows_repair() {
+    for read_failure in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("log"));
+        let old = root.path().join("old");
+        let new = root.path().join("new");
+        fs::write(&old, "payload").unwrap();
+        Renamer::run_checked(&[RenamePair::new(&old, &new)], Some(logger.clone())).unwrap();
+        let valid = fs::read(&logger.identity_path).unwrap();
+        let state = fs::read(&logger.undo_path).unwrap();
+        if read_failure {
+            fs::remove_file(&logger.identity_path).unwrap();
+            fs::create_dir(&logger.identity_path).unwrap();
+        } else {
+            fs::write(&logger.identity_path, "{truncated").unwrap();
+        }
+        let mut app = test_app();
+        app.restore_last_from(&logger);
+        assert!(matches!(app.view, View::Main));
+        assert!(
+            app.status.contains("中止") && app.status.contains("移动数 0"),
+            "{}",
+            app.status
+        );
+        assert!(app.alert.as_ref().unwrap().contains("身份校验失败"));
+        assert!(app.close_at.is_none());
+        assert!(!old.exists());
+        assert_eq!(fs::read(&new).unwrap(), b"payload");
+        assert_eq!(fs::read(&logger.undo_path).unwrap(), state);
+        if read_failure {
+            fs::remove_dir(&logger.identity_path).unwrap();
+        }
+        fs::write(&logger.identity_path, valid).unwrap();
+        app.restore_last_from(&logger);
+        let View::RestoreConfirm(snapshot) = &app.view else {
+            panic!("repair should allow confirmation")
+        };
+        let result = restore_snapshot(&logger, snapshot, None).unwrap();
+        assert_eq!(result.success, [(new, old.clone())]);
+        app.sender
+            .send(WorkerEvent::Completed {
+                result,
+                operation: Operation::Restore,
+            })
+            .unwrap();
+        app.receive_events();
+        assert!(app.status.starts_with("恢复完成"));
+        assert_eq!(fs::read(&old).unwrap(), b"payload");
+    }
+}
+
+fn pair(old: &str, new: &str) -> RenamePair {
+    RenamePair::new(old, new)
+}
+
+#[test]
+fn confirmation_keeps_stable_ids_and_explicit_checks() {
+    let mut state = ConfirmationState::new(
+        vec![
+            pair("C:/work/a.txt", "C:/work/b.txt"),
+            pair("C:/work/c.txt", "C:/work/d.txt"),
+        ],
+        Path::new("C:/work"),
+        Config::default(),
+        false,
+        IdentitySnapshot::default(),
+        None,
+    );
+    assert_eq!(state.rows[0].id, 0);
+    assert_eq!(state.rows[0].old_display, "a.txt");
+    assert!(state.rows.iter().all(|row| row.checked));
+    state.rows[0].checked = false;
+    assert_eq!(
+        state.selected_pairs(),
+        vec![pair("C:/work/c.txt", "C:/work/d.txt")]
+    );
+    assert_eq!(state.selected_indexes(), [1]);
+}
+
+#[test]
+fn template_plan_cannot_use_skip_confirmation_to_execute_directly() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.txt");
+    fs::write(&source, "payload").unwrap();
+    let mut app = test_app();
+    app.config.skip_confirmation = true;
+    app.config.auto_rules = vec![Rule {
+        scope: PathType::Stem,
+        find: "source".into(),
+        replace: "renamed-${upper(stem)}".into(),
+        ..Default::default()
+    }];
+    app.raw_paths = vec![source.clone()];
+    app.shown_paths = vec![source.clone()];
+    app.busy = false;
+
+    app.start_plan(&egui::Context::default(), true, false);
+    wait_for_worker(&mut app);
+
+    let View::Confirm(state) = &app.view else {
+        panic!("template plan must require confirmation: {}", app.status)
+    };
+    assert!(state.template_plan.is_some());
+    assert!(!state.dry_run);
+    assert!(
+        app.close_at.is_none(),
+        "exit_after cannot bypass confirmation"
+    );
+    assert_eq!(fs::read(&source).unwrap(), b"payload");
+    assert!(!root.path().join("renamed-SOURCE.txt").exists());
+}
+
+fn wait_for_worker(app: &mut OnomeditApp) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.busy && Instant::now() < deadline {
+        app.receive_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.busy, "worker timed out: {}", app.status);
+    assert!(app.alert.is_none(), "worker failed: {:?}", app.alert);
+}
+
+fn template_confirmation_fixture() -> (tempfile::TempDir, OnomeditApp) {
+    let root = tempfile::tempdir().unwrap();
+    let mut sources = Vec::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        let source = root.path().join(name);
+        fs::write(&source, name).unwrap();
+        sources.push(source.to_string_lossy().into_owned());
+    }
+    let config = Config {
+        open_editor: false,
+        expand_subdirs: false,
+        ..Config::default()
+    };
+    let pipeline = RenamePipeline::new(config.clone());
+    let session = pipeline.prepare(&sources).unwrap();
+    fs::write(
+        session.edit_path(),
+        "${seq(width=2)}-${stem}\n${seq(width=2)}-${stem}\n${seq(width=2)}-${stem}\n",
+    )
+    .unwrap();
+    let onomedit_core::pipeline::PlanOutcome::Template(plan) =
+        pipeline.finish_plan_outcome(&session).unwrap()
+    else {
+        panic!("expected template plan")
+    };
+    let mut app = test_app();
+    app.busy = false;
+    app.view = View::Confirm(ConfirmationState::new(
+        plan.pairs.clone(),
+        root.path(),
+        config,
+        false,
+        plan.source_identities.for_pairs(&plan.pairs),
+        Some(plan),
+    ));
+    (root, app)
+}
+
+fn render_confirmation(
+    context: &egui::Context,
+    app: &mut OnomeditApp,
+    input: egui::RawInput,
+) -> egui::FullOutput {
+    let palette = app.palette();
+    context.run(input, |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            app.show_confirmation(context, ui, &palette);
+        });
+    })
+}
+
+#[test]
+fn cancelling_template_confirmation_does_not_mutate_files() {
+    let (root, mut app) = template_confirmation_fixture();
+    let context = egui::Context::default();
+    let output = render_confirmation(&context, &mut app, Default::default());
+    let position = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.job.text == "取消" => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .expect("cancel button must be rendered");
+    for pressed in [true, false] {
+        render_confirmation(
+            &context,
+            &mut app,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+    }
+    assert!(matches!(app.view, View::Main));
+    assert!(!app.busy);
+    assert!(app.close_at.is_none());
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        assert_eq!(fs::read_to_string(root.path().join(name)).unwrap(), name);
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn selected_template_indexes_keep_frozen_sequence_after_deselection() {
+    let (root, mut app) = template_confirmation_fixture();
+    let View::Confirm(state) = &mut app.view else {
+        panic!("expected confirmation")
+    };
+    state.rows[0].checked = false;
+    state.rows[1].checked = false;
+    assert_eq!(state.selected_indexes(), [2]);
+    let result = RenamePipeline::new(Config::default())
+        .execute_template_plan(
+            state.template_plan.as_ref().unwrap(),
+            &state.selected_indexes(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        result.success,
+        [(root.path().join("c.txt"), root.path().join("03-c.txt"))]
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("03-c.txt")).unwrap(),
+        "c.txt"
+    );
+    assert!(root.path().join("a.txt").exists());
+    assert!(root.path().join("b.txt").exists());
+    assert!(!root.path().join("01-c.txt").exists());
+}
+
+#[test]
+fn template_confirmation_retains_frozen_plan_and_edited_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.txt");
+    fs::write(&source, "payload").unwrap();
+    let pipeline = RenamePipeline::new(Config {
+        open_editor: false,
+        path_type: PathType::Name,
+        expand_subdirs: false,
+        ..Config::default()
+    });
+    let session = pipeline
+        .prepare(&[source.to_string_lossy().into_owned()])
+        .unwrap();
+    fs::write(session.edit_path(), "${upper(stem)}.txt\n").unwrap();
+    let onomedit_core::pipeline::PlanOutcome::Template(plan) =
+        pipeline.finish_plan_outcome(&session).unwrap()
+    else {
+        panic!("expected template plan")
+    };
+    let state = ConfirmationState::new(
+        plan.pairs.clone(),
+        root.path(),
+        Config::default(),
+        false,
+        plan.source_identities.for_pairs(&plan.pairs),
+        Some(plan),
+    );
+    assert!(state.template_plan.is_some());
+    assert_eq!(
+        state.rows[0].template_display.as_deref(),
+        Some("${upper(stem)}.txt")
+    );
+    assert_eq!(state.selected_indexes(), [0]);
+}
+
+#[test]
+fn rendered_template_confirmation_shows_requested_actual_and_status() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("a.txt");
+    let source2 = root.path().join("b.txt");
+    let requested = root.path().join("requested.txt");
+    let actual = root.path().join("requested (1).txt");
+    fs::write(&source, "payload").unwrap();
+    fs::write(&source2, "payload2").unwrap();
+    fs::write(&requested, "occupied").unwrap();
+    let pipeline = RenamePipeline::new(Config {
+        open_editor: false,
+        path_type: PathType::Stem,
+        expand_subdirs: false,
+        ..Config::default()
+    });
+    let session = pipeline
+        .prepare(&[
+            source.to_string_lossy().into_owned(),
+            source2.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+    fs::write(
+        session.edit_path(),
+        "${\"requested\"}\n${\"same_target\"}\n",
+    )
+    .unwrap();
+    let onomedit_core::pipeline::PlanOutcome::Template(plan) =
+        pipeline.finish_plan_outcome(&session).unwrap()
+    else {
+        panic!("expected template plan")
+    };
+    let conflict = plan
+        .rows
+        .iter()
+        .find(|row| row.requested_target == requested)
+        .unwrap();
+    assert_eq!(conflict.actual_target, actual);
+    let identical = plan
+        .rows
+        .iter()
+        .find(|row| row.requested_target.file_name().unwrap() == "same_target.txt")
+        .unwrap();
+    assert_eq!(identical.requested_target, identical.actual_target);
+
+    let state = ConfirmationState::new(
+        plan.pairs.clone(),
+        root.path(),
+        Config::default(),
+        false,
+        plan.source_identities.for_pairs(&plan.pairs),
+        Some(plan),
+    );
+    let mut app = test_app();
+    app.view = View::Confirm(state);
+    let context = egui::Context::default();
+    let output = render_confirmation(&context, &mut app, Default::default());
+    let rendered: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        "a.txt",
+        "${\"requested\"}",
+        "requested.txt",
+        "requested (1).txt",
+        "numbered conflict target",
+    ] {
+        assert!(
+            rendered.contains(&expected),
+            "missing {expected:?}: {rendered:?}"
+        );
+    }
+    assert_eq!(
+        rendered
+            .iter()
+            .filter(|text| **text == "same_target.txt")
+            .count(),
+        1,
+        "identical requested and actual target is displayed once: {rendered:?}"
+    );
+}
+
+#[test]
+fn dry_run_is_read_only_even_though_rows_are_visible() {
+    let state = ConfirmationState::new(
+        vec![pair("a.txt", "b.txt")],
+        Path::new(""),
+        Config::default(),
+        true,
+        IdentitySnapshot::default(),
+        None,
+    );
+    assert!(state.dry_run);
+    assert_eq!(state.selected_pairs().len(), 1);
+}
+
+#[test]
+fn executing_a_dry_run_confirmation_does_not_mutate_files() {
+    let (root, mut app) = template_confirmation_fixture();
+    let View::Confirm(state) = &mut app.view else {
+        panic!("expected confirmation")
+    };
+    state.dry_run = true;
+    let context = egui::Context::default();
+    let output = render_confirmation(&context, &mut app, Default::default());
+    let rendered: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(rendered.contains(&"关闭预览"));
+    assert!(!rendered.contains(&"执行重命名"));
+    assert!(!rendered.contains(&"全选"));
+
+    app.execute_confirmation(&context);
+
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        assert_eq!(fs::read_to_string(root.path().join(name)).unwrap(), name);
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    assert!(!app.busy);
+    assert!(app.status.contains("不会执行"));
+}
+
+#[test]
+fn settings_validates_numeric_fields_without_mutating_source() {
+    let source = Config::default();
+    let mut draft = SettingsDraft::new(&source);
+    draft.editor_timeout = "invalid".to_owned();
+    assert_eq!(draft.finish().unwrap_err(), "等待超时必须是数字");
+    assert_eq!(source.editor_timeout, Config::default().editor_timeout);
+}
+
+#[test]
+fn settings_render_does_not_offer_legacy_envvar_toggle() {
+    for language in ALL_LANGUAGES {
+        let mut app = test_app();
+        app.config.language = language.code().into();
+        app.view = View::Settings(SettingsDraft::new(&app.config));
+        let palette = app.palette();
+        let context = egui::Context::default();
+        let output = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                app.show_settings(context, ui, &palette);
+            });
+        });
+        let rendered: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert!(rendered.contains(&language.text("应用规则（模板与自动规则）")));
+        assert!(rendered.contains(&language.text("自动替换规则")));
+        assert!(!rendered.contains(&"环境变量替换"));
+        assert!(!rendered.contains(&"Expand variables"));
+    }
+}
+
+#[test]
+fn saving_settings_preserves_legacy_envvar_values() {
+    for value in ["false", "true"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.json");
+        fs::write(&path, format!(r#"{{"enable_envvars":{value}}}"#)).unwrap();
+        let source = config::try_load_from(&path).unwrap();
+        let draft = SettingsDraft::new(&source);
+        config::commit_candidate_at(draft.finish().unwrap(), &path).unwrap();
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            disk["enable_envvars"],
+            serde_json::from_str::<serde_json::Value>(value).unwrap()
+        );
+    }
+}
+
+#[test]
+fn settings_rejects_out_of_range_numbers_without_mutating_source() {
+    let source = Config::default();
+    for raw in ["0", "-1", "NaN", "inf", "1e300"] {
+        let mut draft = SettingsDraft::new(&source);
+        draft.editor_timeout = raw.into();
+        assert!(draft.finish().is_err(), "timeout={raw}");
+    }
+    let mut draft = SettingsDraft::new(&source);
+    draft.subdirs_depth = "-1".into();
+    assert!(draft.finish().is_err());
+    assert_eq!(source.subdirs_depth, 0);
+    assert_eq!(source.editor_timeout, 120.0);
+}
+
+#[test]
+fn settings_form_replaces_known_legacy_values_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    fs::write(
+        &path,
+        r#"{"editor":123,"exclude":{"hidden":"legacy","files":true,"future":42}}"#,
+    )
+    .unwrap();
+    let source = config::try_load_from(&path).unwrap();
+    let mut draft = SettingsDraft::new(&source);
+    draft.config.editor = "corrected-editor".into();
+    draft.config.exclude.files = false;
+    let saved = config::commit_candidate_at(draft.finish().unwrap(), &path).unwrap();
+    let disk: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(disk["editor"], saved.editor);
+    assert_eq!(disk["exclude"]["files"], false);
+    assert_eq!(disk["exclude"]["hidden"], saved.exclude.hidden);
+    assert_eq!(disk["exclude"]["future"], 42);
+}
+
+#[test]
+fn reopening_settings_after_conflict_loads_latest_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    config::save_to(
+        &Config {
+            editor: "configured".into(),
+            ..Config::default()
+        },
+        &path,
+    )
+    .unwrap();
+    let stale = config::try_load_from(&path).unwrap();
+    config::update_at(&path, "sort_by", "size").unwrap();
+    let mut app = test_app();
+    app.config = stale;
+    app.busy = false;
+    app.expand_subdirs = true;
+    app.open_settings(&path);
+    let View::Settings(mut draft) = app.view else {
+        panic!()
+    };
+    assert_eq!(draft.config.sort_by, "size");
+    draft.config.preview.diff = true;
+    config::commit_candidate_at(draft.finish().unwrap(), &path).unwrap();
+    let loaded = config::try_load_from(&path).unwrap();
+    assert_eq!(loaded.sort_by, "size");
+    assert!(loaded.preview.diff);
+}
+
+#[test]
+fn result_status_reports_all_categories() {
+    let result = RenameResult {
+        success: vec![("a".into(), "b".into())],
+        failed: vec![("c".into(), "d".into(), "no".into())],
+        skipped: vec!["e".into()],
+        ..RenameResult::default()
+    };
+    assert_eq!(
+        format_result(Language::ZhCn, Operation::Rename, &result),
+        "重命名完成: 成功 1 / 失败 1 / 无变化 1"
+    );
+    let mut incomplete = result;
+    incomplete.log_errors.push("moved to target.txt".into());
+    assert!(format_result(Language::ZhCn, Operation::Rename, &incomplete).contains("日志不完整"));
+}
+
+#[test]
+fn confirmation_preserves_plan_identity_after_edit_file_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.txt");
+    let replacement = root.path().join("replacement.txt");
+    let target = root.path().join("target.txt");
+    fs::write(&source, "original").unwrap();
+    fs::write(&replacement, "replacement").unwrap();
+    let pipeline = RenamePipeline::new(Config {
+        open_editor: false,
+        expand_subdirs: false,
+        ..Config::default()
+    });
+    let session = pipeline
+        .prepare(&[source.to_str().unwrap().to_owned()])
+        .unwrap();
+    let edit = session.edit_path().to_owned();
+    let state = ConfirmationState::new(
+        vec![RenamePair::new(&source, &target)],
+        root.path(),
+        Config::default(),
+        false,
+        session.identity_snapshot(),
+        None,
+    );
+    drop(session);
+    assert!(!edit.exists());
+    fs::remove_file(&source).unwrap();
+    fs::rename(&replacement, &source).unwrap();
+    let result = Renamer::run_checked_with_snapshot(
+        &state.selected_pairs(),
+        None,
+        state.selected_identities(),
+    )
+    .unwrap();
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(fs::read(source).unwrap(), b"replacement");
+    assert!(!target.exists());
+}
+
+#[test]
+fn window_close_is_cancelled_while_busy_and_allowed_when_idle() {
+    for (language, expected_status) in [
+        (Language::ZhCn, "后台操作进行中，请等待完成后再关闭窗口"),
+        (
+            Language::EnUs,
+            "Background operation in progress; please wait before closing",
+        ),
+    ] {
+        let mut app = test_app();
+        app.config.language = language.code().into();
+        app.busy = true;
+        let context = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+
+        let output = context.run(input, |context| {
+            app.handle_close_request(context);
+        });
+        let commands = &output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .commands;
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)),
+            "close request must be cancelled while busy: {commands:?}"
+        );
+        assert_eq!(app.status, expected_status);
+    }
+
+    let mut idle_app = test_app();
+    idle_app.busy = false;
+    let context = egui::Context::default();
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let output = context.run(input, |context| {
+        idle_app.handle_close_request(context);
+    });
+    let commands = &output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .expect("root viewport output")
+        .commands;
+    assert!(
+        !commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)),
+        "idle app should not cancel close requests"
+    );
+}
+
+#[test]
+fn worker_panic_recovery_clears_busy_and_reports_error() {
+    for (language, expected_prefix) in [
+        (
+            Language::ZhCn,
+            "操作已中止: 后台任务异常中止: simulated panic",
+        ),
+        (
+            Language::EnUs,
+            "Operation aborted: Background task panicked: simulated panic",
+        ),
+    ] {
+        let mut app = test_app();
+        app.config.language = language.code().into();
+        app.busy = true;
+        let context = egui::Context::default();
+        app.spawn_busy_worker(
+            &context,
+            |_sender, _repaint| -> Result<WorkerEvent, String> {
+                panic!("simulated panic");
+            },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.busy && Instant::now() < deadline {
+            app.receive_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.busy, "busy flag must be cleared after worker panic");
+        assert_eq!(app.status, expected_prefix);
+        assert!(app.alert.as_ref().unwrap().contains("simulated panic"));
+        assert!(is_error_status(&app.status));
+        app.join_all_workers();
+        assert!(app.worker_handles.is_empty());
+    }
+}
+
+#[test]
+fn settings_reset_populates_detected_default_editor() {
+    let detected = config::detect_default_editor();
+    let draft = SettingsDraft::reset_defaults(Some(b"{}".to_vec()));
+    assert_eq!(draft.config.editor, detected);
+    assert_eq!(draft.config.loaded_bytes.as_deref(), Some(b"{}".as_slice()));
+    #[cfg(windows)]
+    assert!(
+        !draft.config.editor.is_empty(),
+        "reset defaults on Windows should populate a detected editor"
+    );
+
+    let mut app = test_app();
+    app.busy = false;
+    app.config.editor = "custom-editor".into();
+    app.view = View::Settings(SettingsDraft::new(&app.config));
+    let palette = app.palette();
+    let context = egui::Context::default();
+    let output = context.run(Default::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            app.show_settings(context, ui, &palette);
+        });
+    });
+    let position = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.job.text == "重置默认" => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .expect("reset defaults button must be rendered");
+    for pressed in [true, false] {
+        let _ = context.run(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    app.show_settings(context, ui, &palette);
+                });
+            },
+        );
+    }
+    let View::Settings(reset_draft) = &app.view else {
+        panic!("expected settings view after reset");
+    };
+    assert_eq!(reset_draft.config.editor, detected);
+}
+
+#[test]
+fn start_with_editor_forces_open_editor_even_when_config_disables_it() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("photo.txt");
+    fs::write(&source, "payload").unwrap();
+    let mut app = test_app();
+    app.busy = false;
+    app.config.open_editor = false;
+    app.config.skip_confirmation = true;
+    app.config.editor = String::new();
+    app.config.auto_rules = vec![Rule {
+        scope: PathType::Stem,
+        find: "photo".into(),
+        replace: "renamed".into(),
+        ..Default::default()
+    }];
+    app.raw_paths = vec![source.clone()];
+    app.shown_paths = vec![source.clone()];
+
+    app.start_plan(&egui::Context::default(), false, false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.busy && Instant::now() < deadline {
+        app.receive_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(!app.busy);
+    assert!(
+        app.status
+            .contains("未配置编辑器，请先在设置中填写编辑器命令"),
+        "start (open editor) must attempt to open the editor instead of running rules directly: {}",
+        app.status
+    );
+    assert!(source.exists(), "source file must not be renamed");
+    assert!(!root.path().join("renamed.txt").exists());
+    app.join_all_workers();
+}
+
+#[test]
+fn english_gui_localizes_editor_status_and_core_errors_and_marks_aborted_status_red() {
+    let mut app = test_app();
+    app.config.language = "en-US".into();
+    app.busy = true;
+
+    app.sender
+        .send(WorkerEvent::Status(
+            "编辑器已启动（多标签模式），等待文件保存…".into(),
+        ))
+        .unwrap();
+    app.receive_events();
+    assert_eq!(
+        app.status,
+        "Editor started in multi-tab mode; waiting for the file to be saved…"
+    );
+    assert!(!is_error_status(&app.status));
+
+    app.sender
+        .send(WorkerEvent::Failed(
+            "身份校验失败，恢复已中止，文件移动数 0: 身份侧车格式损坏: bad json".into(),
+        ))
+        .unwrap();
+    app.receive_events();
+    assert_eq!(
+        app.status,
+        "Operation aborted: Identity validation failed; restore aborted; files moved: 0: Identity sidecar is corrupted: bad json"
+    );
+    assert_eq!(
+        app.alert.as_deref(),
+        Some(
+            "Identity validation failed; restore aborted; files moved: 0: Identity sidecar is corrupted: bad json"
+        )
+    );
+    assert!(is_error_status(&app.status));
+    assert!(is_error_status("操作已中止: 任意错误"));
+    assert!(is_error_status("Operation aborted: any error"));
+}
+
+#[test]
+fn async_refresh_generation_discards_stale_results_and_applies_latest() {
+    let root = tempfile::tempdir().unwrap();
+    let album = root.path().join("album");
+    fs::create_dir_all(album.join("nested")).unwrap();
+    let file_top = album.join("top.jpg");
+    let file_nested = album.join("nested").join("deep.jpg");
+    fs::write(&file_top, "top").unwrap();
+    fs::write(&file_nested, "deep").unwrap();
+
+    let mut app = test_app();
+    app.busy = false;
+    app.raw_paths = vec![album.clone()];
+    app.expand_subdirs = true;
+    app.depth = 1;
+    let context = egui::Context::default();
+
+    app.start_refresh_paths(&context);
+    let stale_generation = app.refresh_generation;
+    assert!(app.refresh_pending);
+
+    app.depth = 2;
+    app.start_refresh_paths(&context);
+    let latest_generation = app.refresh_generation;
+    assert!(latest_generation > stale_generation);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.refresh_pending && Instant::now() < deadline {
+        app.receive_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.refresh_pending);
+    assert_eq!(
+        app.shown_paths.iter().cloned().collect::<HashSet<_>>(),
+        HashSet::from([file_top.clone(), file_nested.clone()])
+    );
+
+    app.sender
+        .send(WorkerEvent::PathsRefreshed {
+            generation: stale_generation,
+            paths: vec![album.join("stale.jpg")],
+            baseline_shown: None,
+        })
+        .unwrap();
+    app.receive_events();
+    assert_eq!(
+        app.shown_paths.iter().cloned().collect::<HashSet<_>>(),
+        HashSet::from([file_top, file_nested])
+    );
+    app.join_all_workers();
+}
+
+#[test]
+fn apply_rules_disabled_intercepts_direct_apply_in_both_languages() {
+    for (language, expected) in [
+        (
+            "zh-CN",
+            "当前已关闭“应用规则（模板与自动规则）”，无法直接应用规则；请在设置中开启后再试",
+        ),
+        (
+            "en-US",
+            "Apply rules (templates and automatic rules) is disabled; enable it in Settings before applying rules directly",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("photo.txt");
+        fs::write(&source, "payload").unwrap();
+        let mut app = test_app();
+        app.busy = false;
+        app.config.language = language.into();
+        app.config.apply_rules = false;
+        app.config.enable_auto_rules = true;
+        app.config.auto_rules = vec![Rule {
+            scope: PathType::Stem,
+            find: "photo".into(),
+            replace: "renamed".into(),
+            ..Default::default()
+        }];
+        app.raw_paths = vec![source.clone()];
+        app.shown_paths = vec![source.clone()];
+
+        app.start_plan(&egui::Context::default(), true, false);
+
+        assert!(!app.busy, "direct apply must be intercepted before worker");
+        assert!(
+            app.worker_handles.is_empty(),
+            "no worker thread may be spawned"
+        );
+        assert_eq!(app.status, expected);
+        assert_eq!(app.alert.as_deref(), Some(expected));
+        assert_eq!(fs::read(&source).unwrap(), b"payload");
+        assert!(!root.path().join("renamed.txt").exists());
+    }
+}
+
+#[test]
+fn apply_rules_disabled_allows_normal_start_and_preview_as_ordinary() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("photo.txt");
+    fs::write(&source, "payload").unwrap();
+
+    let mut preview_app = test_app();
+    preview_app.busy = false;
+    preview_app.config.apply_rules = false;
+    preview_app.config.open_editor = false;
+    preview_app.config.auto_rules = vec![Rule {
+        scope: PathType::Stem,
+        find: "photo".into(),
+        replace: "${upper(stem)}".into(),
+        ..Default::default()
+    }];
+    preview_app.raw_paths = vec![source.clone()];
+    preview_app.shown_paths = vec![source.clone()];
+    preview_app.start_plan(&egui::Context::default(), false, true);
+    wait_for_worker(&mut preview_app);
+    let View::Confirm(state) = &preview_app.view else {
+        panic!("expected preview confirmation: {}", preview_app.status);
+    };
+    assert!(state.dry_run);
+    assert!(state.template_plan.is_none());
+    assert_eq!(state.rows[0].pair.requested_new, source);
+    preview_app.join_all_workers();
+
+    let editor = root
+        .path()
+        .join(format!("fake-editor{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        std::process::Command::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&editor)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../crates/onomedit-platform/tests/support/fake_editor.rs"
+            ))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut start_app = test_app();
+    start_app.busy = false;
+    start_app.config.apply_rules = false;
+    start_app.config.skip_confirmation = false;
+    start_app.config.exit_after = false;
+    start_app.config.editor = format!("\"{}\" set 1 \"${{seq(width=2)}}-$$\"", editor.display());
+    start_app.raw_paths = vec![source.clone()];
+    start_app.shown_paths = vec![source.clone()];
+    start_app.start_plan(&egui::Context::default(), false, false);
+    wait_for_worker(&mut start_app);
+    let View::Confirm(state) = &start_app.view else {
+        panic!("expected confirmation view: {}", start_app.status);
+    };
+    assert!(!state.dry_run);
+    assert!(state.template_plan.is_none());
+    assert!(should_execute_without_confirmation(
+        true,
+        state.dry_run,
+        state.template_plan.is_some()
+    ));
+    let expected_target = root.path().join("${seq(width=2)}-$$.txt");
+    assert_eq!(state.rows[0].pair.requested_new, expected_target);
+    let result = Renamer::run_checked_with_snapshot(
+        &state.selected_pairs(),
+        Some(RenameLogger::new(root.path().join("logs"))),
+        state.selected_identities(),
+    )
+    .unwrap();
+    assert_eq!(result.success, [(source.clone(), expected_target.clone())]);
+    assert!(expected_target.exists());
+    assert!(!source.exists());
+    assert_eq!(fs::read(&expected_target).unwrap(), b"payload");
+    start_app.join_all_workers();
+}
+
+#[test]
+fn settings_disables_auto_rules_toggle_when_apply_rules_is_off_and_preserves_value() {
+    let find_checkbox_pos_for_label = |output: &egui::FullOutput, label: &str| {
+        let label_rect = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("label {label:?} not found"));
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Rect(rect_shape)
+                    if rect_shape.rect.min.x > label_rect.max.x
+                        && (rect_shape.rect.center().y - label_rect.center().y).abs() < 12.0
+                        && rect_shape.rect.width() <= 30.0
+                        && rect_shape.rect.height() <= 30.0 =>
+                {
+                    Some(rect_shape.rect.center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("checkbox for {label:?} not found"))
+    };
+
+    for stored_auto_rules in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let initial = Config {
+            apply_rules: false,
+            enable_auto_rules: stored_auto_rules,
+            ..Config::default()
+        };
+        config::save_to(&initial, &config_path).unwrap();
+        let loaded = config::try_load_from(&config_path).unwrap();
+
+        let mut app = test_app();
+        app.busy = false;
+        app.config = loaded;
+        app.view = View::Settings(SettingsDraft::new(&app.config));
+        let palette = app.palette();
+        let context = egui::Context::default();
+        let output = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                app.show_settings(context, ui, &palette);
+            });
+        });
+        let auto_rules_pos = find_checkbox_pos_for_label(&output, "自动替换规则");
+
+        for pressed in [true, false] {
+            let _ = context.run(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(auto_rules_pos),
+                        egui::Event::PointerButton {
+                            pos: auto_rules_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        app.show_settings(context, ui, &palette);
+                    });
+                },
+            );
+        }
+        let View::Settings(draft) = &app.view else {
+            panic!("expected settings view");
+        };
+        assert!(!draft.config.apply_rules);
+        assert_eq!(draft.config.enable_auto_rules, stored_auto_rules);
+
+        let saved =
+            config::commit_candidate_at(draft.clone().finish().unwrap(), &config_path).unwrap();
+        assert!(!saved.apply_rules);
+        assert_eq!(saved.enable_auto_rules, stored_auto_rules);
+        let disk = config::try_load_from(&config_path).unwrap();
+        assert!(!disk.apply_rules);
+        assert_eq!(disk.enable_auto_rules, stored_auto_rules);
+
+        let apply_rules_pos = find_checkbox_pos_for_label(&output, "应用规则（模板与自动规则）");
+        for pressed in [true, false] {
+            let _ = context.run(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(apply_rules_pos),
+                        egui::Event::PointerButton {
+                            pos: apply_rules_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        app.show_settings(context, ui, &palette);
+                    });
+                },
+            );
+        }
+        let View::Settings(draft) = &app.view else {
+            panic!("expected settings view");
+        };
+        assert!(draft.config.apply_rules);
+        assert_eq!(draft.config.enable_auto_rules, stored_auto_rules);
+
+        let output_enabled = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                app.show_settings(context, ui, &palette);
+            });
+        });
+        let auto_rules_pos = find_checkbox_pos_for_label(&output_enabled, "自动替换规则");
+        for pressed in [true, false] {
+            let _ = context.run(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(auto_rules_pos),
+                        egui::Event::PointerButton {
+                            pos: auto_rules_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        app.show_settings(context, ui, &palette);
+                    });
+                },
+            );
+        }
+        let View::Settings(draft) = &app.view else {
+            panic!("expected settings view");
+        };
+        assert_eq!(draft.config.enable_auto_rules, !stored_auto_rules);
+    }
+}
+
+fn init_git_repo(root: &Path) {
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn wait_for_refresh(app: &mut OnomeditApp) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.refresh_pending && Instant::now() < deadline {
+        app.receive_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.refresh_pending, "refresh timed out: {}", app.status);
+}
+
+#[test]
+fn add_paths_excludes_gitignored_and_duplicate_items_from_status_counts_in_both_languages() {
+    for (language, expected) in [
+        (
+            "zh-CN",
+            [
+                "已添加 0 项，共 0 项",
+                "已添加 0 项，共 0 项",
+                "已添加 1 项，共 1 项",
+                "已添加 0 项，共 1 项",
+                "已添加 1 项，共 2 项",
+                "已添加 0 项，共 2 项",
+            ],
+        ),
+        (
+            "en-US",
+            [
+                "Added 0 items; 0 total",
+                "Added 0 items; 0 total",
+                "Added 1 items; 1 total",
+                "Added 0 items; 1 total",
+                "Added 1 items; 2 total",
+                "Added 0 items; 2 total",
+            ],
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        init_git_repo(root.path());
+        fs::write(root.path().join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        let ignored_a = root.path().join("a.log");
+        let ignored_b = root.path().join("b.log");
+        let ignored_dir = root.path().join("ignored_dir");
+        let visible_a = root.path().join("visible-a.txt");
+        let visible_b = root.path().join("visible-b.txt");
+        fs::create_dir_all(&ignored_dir).unwrap();
+        for path in [&ignored_a, &ignored_b, &visible_a, &visible_b] {
+            fs::write(path, "payload").unwrap();
+        }
+
+        let mut app = test_app();
+        app.busy = false;
+        app.config.language = language.into();
+
+        app.add_paths([ignored_a.clone(), ignored_b.clone()]);
+        assert!(app.shown_paths.is_empty());
+        assert_eq!(app.raw_paths.len(), 2);
+        assert_eq!(app.status, expected[0]);
+
+        app.add_paths([ignored_dir.clone()]);
+        assert!(app.shown_paths.is_empty());
+        assert_eq!(app.status, expected[1]);
+
+        app.add_paths([visible_a.clone(), ignored_a.clone()]);
+        assert_eq!(app.shown_paths, vec![visible_a.clone()]);
+        assert_eq!(app.status, expected[2]);
+
+        app.add_paths([visible_a.clone(), ignored_b.clone()]);
+        assert_eq!(app.shown_paths, vec![visible_a.clone()]);
+        assert_eq!(app.status, expected[3]);
+
+        app.add_paths([visible_b.clone()]);
+        assert_eq!(app.shown_paths.len(), 2);
+        assert_eq!(app.status, expected[4]);
+
+        let ignored_c = root.path().join("c.log");
+        fs::write(&ignored_c, "payload").unwrap();
+        app.add_paths([ignored_c.clone()]);
+        assert_eq!(app.shown_paths.len(), 2);
+        assert_eq!(app.status, expected[5]);
+
+        app.config.respect_gitignore = false;
+        app.refresh_paths();
+        assert_eq!(app.shown_paths.len(), 6);
+    }
+}
+
+#[test]
+fn add_paths_counts_visible_expanded_children_and_respects_excludes() {
+    let root = tempfile::tempdir().unwrap();
+    init_git_repo(root.path());
+    fs::write(root.path().join(".gitignore"), "album/ignored.jpg\n").unwrap();
+    let album = root.path().join("album");
+    let nested_dir = album.join("sub");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let visible_a = album.join("a.jpg");
+    let visible_b = album.join("b.jpg");
+    let ignored = album.join("ignored.jpg");
+    for path in [&visible_a, &visible_b, &ignored] {
+        fs::write(path, "payload").unwrap();
+    }
+
+    let mut app = test_app();
+    app.busy = false;
+    app.expand_subdirs = true;
+    app.depth = 1;
+    app.config.exclude.dirs = true;
+    app.add_paths([album.clone()]);
+    assert_eq!(
+        app.shown_paths.iter().cloned().collect::<HashSet<_>>(),
+        HashSet::from([visible_a.clone(), visible_b.clone()])
+    );
+    assert_eq!(app.status, "已添加 2 项，共 2 项");
+
+    let mut excluded_app = test_app();
+    excluded_app.busy = false;
+    excluded_app.config.exclude.files = true;
+    excluded_app.add_paths([visible_a.clone(), visible_b.clone()]);
+    assert!(excluded_app.shown_paths.is_empty());
+    assert_eq!(excluded_app.status, "已添加 0 项，共 0 项");
+
+    excluded_app.config.exclude.files = false;
+    excluded_app.refresh_paths();
+    assert_eq!(excluded_app.shown_paths.len(), 2);
+}
+
+#[test]
+fn async_add_paths_defers_status_until_refresh_and_handles_races() {
+    let root = tempfile::tempdir().unwrap();
+    init_git_repo(root.path());
+    fs::write(root.path().join(".gitignore"), "*.log\n").unwrap();
+    let ignored = root.path().join("ignored.log");
+    let visible_a = root.path().join("a.txt");
+    let visible_b = root.path().join("b.txt");
+    for path in [&ignored, &visible_a, &visible_b] {
+        fs::write(path, "payload").unwrap();
+    }
+
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.busy = false;
+    app.status = "就绪（可拖入文件或文件夹）".into();
+
+    app.add_paths_async(&context, [root.path().join("missing.txt")]);
+    assert!(!app.refresh_pending);
+    assert_eq!(app.status, "已添加 0 项，共 0 项");
+
+    app.status = "就绪（可拖入文件或文件夹）".into();
+    app.add_paths_async(&context, [ignored.clone()]);
+    assert!(app.refresh_pending);
+    assert_eq!(app.status, "就绪（可拖入文件或文件夹）");
+    wait_for_refresh(&mut app);
+    assert!(app.shown_paths.is_empty());
+    assert_eq!(app.status, "已添加 0 项，共 0 项");
+
+    app.add_paths_async(&context, [visible_a.clone()]);
+    let first_gen = app.refresh_generation;
+    app.add_paths_async(&context, [visible_b.clone(), ignored.clone()]);
+    let second_gen = app.refresh_generation;
+    assert!(second_gen > first_gen);
+    wait_for_refresh(&mut app);
+    assert_eq!(
+        app.shown_paths.iter().cloned().collect::<HashSet<_>>(),
+        HashSet::from([visible_a.clone(), visible_b.clone()])
+    );
+    assert_eq!(app.status, "已添加 2 项，共 2 项");
+
+    let visible_c = root.path().join("c.txt");
+    fs::write(&visible_c, "payload").unwrap();
+    app.add_paths_async(&context, [visible_c.clone()]);
+    assert!(app.pending_add_status.is_some());
+    app.expand_subdirs = true;
+    app.start_refresh_paths(&context);
+    app.status = "设置已保存".into();
+    wait_for_refresh(&mut app);
+    assert_eq!(app.status, "设置已保存");
+    assert_eq!(app.shown_paths.len(), 3);
+
+    app.join_all_workers();
+}
+
+#[test]
+fn start_plan_clears_pending_add_status_so_inline_refresh_does_not_clobber_status() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("photo.txt");
+    fs::write(&source, "payload").unwrap();
+
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.busy = false;
+    app.config.open_editor = false;
+    app.config.skip_confirmation = false;
+
+    app.add_paths_async(&context, [source.clone()]);
+    assert!(app.refresh_pending);
+    assert!(app.pending_add_status.is_some());
+
+    app.start_plan(&context, false, true);
+    assert!(app.pending_add_status.is_none());
+    assert_eq!(app.status, "后台线程：正在生成重命名计划…");
+
+    wait_for_worker(&mut app);
+    assert!(matches!(app.view, View::Confirm(_)));
+    assert_eq!(app.status, "预览共 1 项（未执行）");
+    app.join_all_workers();
+}
+
+#[test]
+fn drag_and_drop_and_clipboard_entries_use_filtered_added_count() {
+    let root = tempfile::tempdir().unwrap();
+    init_git_repo(root.path());
+    fs::write(root.path().join(".gitignore"), "*.log\n").unwrap();
+    let ignored = root.path().join("ignored.log");
+    let visible = root.path().join("visible.txt");
+    let visible_b = root.path().join("visible-b.txt");
+    fs::write(&ignored, "ignored").unwrap();
+    fs::write(&visible, "visible").unwrap();
+    fs::write(&visible_b, "visible-b").unwrap();
+
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.busy = false;
+    app.status = "就绪（可拖入文件或文件夹）".into();
+
+    let _ = context.run(
+        egui::RawInput {
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(ignored.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        |ctx| app.handle_dropped_files(ctx),
+    );
+    wait_for_refresh(&mut app);
+    assert!(app.shown_paths.is_empty());
+    assert_eq!(app.status, "已添加 0 项，共 0 项");
+
+    let _ = context.run(
+        egui::RawInput {
+            dropped_files: vec![
+                egui::DroppedFile {
+                    path: Some(visible.clone()),
+                    ..Default::default()
+                },
+                egui::DroppedFile {
+                    path: Some(ignored.clone()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        |ctx| app.handle_dropped_files(ctx),
+    );
+    wait_for_refresh(&mut app);
+    assert_eq!(app.shown_paths, vec![visible.clone()]);
+    assert_eq!(app.status, "已添加 1 项，共 1 项");
+
+    app.add_clipboard_paths(&context, vec![ignored.clone()]);
+    wait_for_refresh(&mut app);
+    assert_eq!(app.shown_paths, vec![visible.clone()]);
+    assert_eq!(app.status, "已添加 0 项，共 1 项");
+
+    app.add_paths_async(&context, [visible_b.clone()]);
+    assert!(app.pending_add_status.is_some());
+    app.add_clipboard_paths(&context, Vec::new());
+    assert!(app.pending_add_status.is_none());
+    assert_eq!(app.status, "剪贴板为空或不可读");
+    wait_for_refresh(&mut app);
+    assert_eq!(app.status, "剪贴板为空或不可读");
+    assert_eq!(app.shown_paths.len(), 2);
+    app.join_all_workers();
+}
+
+#[test]
+fn adding_ignored_file_during_in_flight_non_add_refresh_reports_zero_added() {
+    let root = tempfile::tempdir().unwrap();
+    init_git_repo(root.path());
+    fs::write(root.path().join(".gitignore"), "*.log\n").unwrap();
+    let album = root.path().join("album");
+    fs::create_dir_all(&album).unwrap();
+    let f1 = album.join("f1.txt");
+    let f2 = album.join("f2.txt");
+    let f3 = album.join("f3.txt");
+    let ignored = root.path().join("ignored.log");
+    let extra = root.path().join("extra.txt");
+    for path in [&f1, &f2, &f3, &ignored, &extra] {
+        fs::write(path, "payload").unwrap();
+    }
+
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.busy = false;
+    app.expand_subdirs = false;
+    app.depth = 1;
+    app.add_paths([album.clone()]);
+    assert_eq!(app.shown_paths, vec![album.clone()]);
+    assert_eq!(app.status, "已添加 1 项，共 1 项");
+
+    app.expand_subdirs = true;
+    app.start_refresh_paths(&context);
+    assert!(app.refresh_pending);
+    assert!(app.pending_add_status.is_none());
+    assert_eq!(app.shown_paths, vec![album.clone()]);
+
+    app.add_paths_async(&context, [ignored.clone()]);
+    wait_for_refresh(&mut app);
+    assert_eq!(
+        app.shown_paths.iter().cloned().collect::<HashSet<_>>(),
+        HashSet::from([f1.clone(), f2.clone(), f3.clone()])
+    );
+    assert_eq!(app.status, "已添加 0 项，共 3 项");
+
+    app.expand_subdirs = false;
+    app.start_refresh_paths(&context);
+    assert!(app.refresh_pending);
+    app.add_paths_async(&context, [ignored]);
+    app.add_paths_async(&context, [extra.clone()]);
+    wait_for_refresh(&mut app);
+    assert_eq!(
+        app.shown_paths.iter().cloned().collect::<HashSet<_>>(),
+        HashSet::from([album, extra])
+    );
+    assert_eq!(app.status, "已添加 1 项，共 2 项");
+    app.join_all_workers();
+}
+
+#[test]
+fn overlapping_directories_and_post_rename_async_refresh_keep_counts_accurate() {
+    let root = tempfile::tempdir().unwrap();
+    init_git_repo(root.path());
+    fs::write(root.path().join(".gitignore"), "*.log\n").unwrap();
+    let folder = root.path().join("folder");
+    fs::create_dir_all(&folder).unwrap();
+    let child = folder.join("child.txt");
+    let ignored = root.path().join("ignored.log");
+    fs::write(&child, "payload").unwrap();
+    fs::write(&ignored, "ignored").unwrap();
+
+    let mut app = test_app();
+    app.busy = false;
+    app.add_paths([folder.clone()]);
+    assert_eq!(app.shown_paths, vec![folder.clone()]);
+    assert_eq!(app.status, "已添加 1 项，共 1 项");
+
+    app.add_paths([child.clone()]);
+    assert_eq!(app.shown_paths, vec![child.clone()]);
+    assert_eq!(app.status, "已添加 1 项，共 1 项");
+
+    app.add_paths([folder]);
+    assert_eq!(app.shown_paths, vec![child.clone()]);
+    assert_eq!(app.status, "已添加 0 项，共 1 项");
+
+    #[cfg(windows)]
+    {
+        let mut case_app = test_app();
+        case_app.busy = false;
+        case_app.add_paths([child.clone()]);
+        assert_eq!(case_app.shown_paths, vec![child.clone()]);
+        assert_eq!(case_app.status, "已添加 1 项，共 1 项");
+        let upper = child.with_file_name("CHILD.TXT");
+        case_app.add_paths([upper]);
+        assert_eq!(case_app.shown_paths, vec![child.clone()]);
+        assert_eq!(case_app.status, "已添加 0 项，共 1 项");
+    }
+
+    let context = egui::Context::default();
+    let renamed = root.path().join("folder").join("renamed.txt");
+    let result = Renamer::run_checked(&[RenamePair::new(&child, &renamed)], None).unwrap();
+    assert!(result.failed.is_empty());
+    app.config.exit_after = false;
+    app.sender
+        .send(WorkerEvent::Completed {
+            result,
+            operation: Operation::Rename,
+        })
+        .unwrap();
+    app.receive_events_with_context(Some(&context));
+    assert!(app.status.starts_with("重命名完成"));
+    assert!(app.refresh_pending);
+    app.add_paths_async(&context, [ignored]);
+    wait_for_refresh(&mut app);
+    assert_eq!(app.shown_paths, vec![renamed]);
+    assert_eq!(app.status, "已添加 0 项，共 1 项");
+    app.join_all_workers();
+}
+
+#[test]
+fn refresh_failure_clears_pending_add_status_without_clobbering_error() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("a.txt");
+    fs::write(&file, "payload").unwrap();
+    let mut app = test_app();
+    app.busy = false;
+    app.refresh_generation = 7;
+    app.refresh_pending = true;
+    app.pending_add_status = Some(PendingAddStatus {
+        generation: 7,
+        baseline: AddBaseline::Shown(Vec::new()),
+    });
+    app.sender
+        .send(WorkerEvent::RefreshFailed {
+            generation: 7,
+            error: "simulated refresh panic".into(),
+        })
+        .unwrap();
+    app.receive_events();
+    assert!(!app.refresh_pending);
+    assert!(app.pending_add_status.is_none());
+    assert!(app.status.contains("simulated refresh panic"));
+}
+
+#[test]
+fn initial_status_surfaces_debug_init_warning_non_blockingly() {
+    assert_eq!(
+        initial_status(Language::ZhCn, None),
+        "就绪（可拖入文件或文件夹）"
+    );
+    assert_eq!(
+        initial_status(Language::EnUs, None),
+        "Ready (drop files or folders here)"
+    );
+    assert_eq!(
+        initial_status(Language::ZhCn, Some("permission denied")),
+        "调试日志初始化失败（已继续运行）: permission denied"
+    );
+    assert_eq!(
+        initial_status(Language::EnUs, Some("permission denied")),
+        "Debug log initialization failed (continuing): permission denied"
+    );
+}
+
+// --- New tests for refactored GUI features ---
+
+#[test]
+fn remove_raw_path_updates_shown_list_and_status() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a.txt");
+    let b = root.path().join("b.txt");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.busy = false;
+    app.add_paths([a.clone(), b.clone()]);
+    assert_eq!(app.shown_paths.len(), 2);
+
+    app.remove_raw_path(&context, &a);
+    wait_for_refresh(&mut app);
+    assert_eq!(app.raw_paths, vec![b.clone()]);
+    assert_eq!(app.shown_paths, vec![b]);
+    assert_eq!(app.status, "已移除 1 项");
+    app.join_all_workers();
+}
+
+#[test]
+fn quick_edit_find_replace_and_template_plan_requires_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("photo-1.jpg");
+    let b = root.path().join("photo-2.jpg");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+
+    let mut state = QuickEditState::new(vec![a.clone(), b.clone()], PathType::Stem);
+    assert_eq!(state.line_count(), 2);
+    state.find_text = "photo-".into();
+    state.replace_text = "trip-".into();
+    state.apply_find_replace(Language::ZhCn);
+    assert_eq!(state.buffer, "trip-1\ntrip-2");
+
+    // Invalid regex sets inline error and does not corrupt buffer.
+    state.use_regex = true;
+    state.find_text = "(".into();
+    state.apply_find_replace(Language::ZhCn);
+    assert!(state.inline_error.is_some());
+    assert_eq!(state.buffer, "trip-1\ntrip-2");
+
+    // Template plan generated from quick edit goes to confirmation even when skip_confirmation = true.
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.busy = false;
+    app.config.skip_confirmation = true;
+    app.raw_paths = vec![a.clone(), b.clone()];
+    app.shown_paths = vec![a.clone(), b.clone()];
+    app.start_quick_edit_plan(
+        &context,
+        vec![a.clone(), b.clone()],
+        PathType::Stem,
+        "${seq(width=3)}-img\n${seq(width=3)}-img".into(),
+        false,
+    );
+    wait_for_worker(&mut app);
+    let View::Confirm(confirm) = &app.view else {
+        panic!("quick edit must go to confirmation view: {}", app.status);
+    };
+    assert!(!confirm.dry_run);
+    assert!(confirm.template_plan.is_some());
+    assert_eq!(
+        confirm.rows[0].pair.requested_new,
+        root.path().join("001-img.jpg")
+    );
+    assert_eq!(
+        confirm.rows[1].pair.requested_new,
+        root.path().join("002-img.jpg")
+    );
+    app.join_all_workers();
+}
+
+#[test]
+fn rules_editor_saves_rules_atomically_and_preserves_unknown_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    fs::write(
+        &config_path,
+        r#"{"editor":"notepad","unknown_future_flag":true}"#,
+    )
+    .unwrap();
+
+    let mut app = test_app();
+    app.busy = false;
+    app.open_rules(&config_path);
+    let View::Rules(mut draft) = app.view.clone() else {
+        panic!("expected rules view");
+    };
+    draft.config.auto_rules.push(Rule {
+        scope: PathType::Stem,
+        kind: "replace".into(),
+        find: " ".into(),
+        replace: "-".into(),
+        ..Rule::default()
+    });
+    app.save_rules_to(draft, &config_path);
+    assert!(matches!(app.view, View::Main));
+    assert_eq!(app.status, "规则已保存");
+    assert_eq!(app.config.auto_rules.len(), 1);
+
+    let disk: serde_json::Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(disk["unknown_future_flag"], true);
+    assert_eq!(disk["auto_rules"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn all_refactored_views_render_cleanly_in_dark_and_light_modes() {
+    let root = tempfile::tempdir().unwrap();
+    let file_a = root.path().join("IMG_001.JPG");
+    fs::write(&file_a, "data").unwrap();
+    let logger = RenameLogger::new(root.path().join("logs"));
+    let renamed = root.path().join("trip_001.JPG");
+    Renamer::run_checked(&[RenamePair::new(&file_a, &renamed)], Some(logger.clone())).unwrap();
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let context = egui::Context::default();
+        let mut app = test_app();
+        app.busy = false;
+        app.theme_mode = mode;
+        app.add_paths([renamed.clone()]);
+        let palette = app.palette();
+
+        // Main view
+        let _ = context.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_main(ctx, ui, &palette);
+            });
+        });
+
+        // Quick edit view
+        app.open_quick_edit();
+        assert!(matches!(app.view, View::QuickEdit(_)));
+        let _ = context.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_quick_edit(ctx, ui, &palette);
+            });
+        });
+
+        // Rules view
+        app.view = View::Rules(RulesDraft::new(&app.config));
+        let _ = context.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_rules(ctx, ui, &palette);
+            });
+        });
+
+        // History view
+        app.open_history_from(&logger);
+        assert!(matches!(app.view, View::History(_)));
+        let _ = context.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_history(ui, &palette);
+            });
+        });
+
+        // Restore confirm view (renders entry table)
+        app.restore_last_from(&logger);
+        assert!(matches!(app.view, View::RestoreConfirm(_)));
+        let output = context.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_restore_confirm(ctx, ui, &palette);
+            });
+        });
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("trip_001.JPG")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("IMG_001.JPG")), "{texts:?}");
+    }
+}
+
+#[test]
+fn highlighted_path_job_handles_utf8_trailing_separators_and_roots_without_panic() {
+    let palette = super::theme::Palette::for_mode(ThemeMode::Dark);
+    for path_type in [
+        PathType::Stem,
+        PathType::Name,
+        PathType::Ext,
+        PathType::Full,
+    ] {
+        for sample in [
+            r"C:\测试\",
+            "中文/子目录/",
+            "sub/dir/",
+            "/",
+            r"C:\",
+            "report.tar.gz",
+            ".gitignore",
+        ] {
+            let job = super::main_view::highlighted_path_job(
+                sample,
+                sample.ends_with(['/', '\\']),
+                path_type,
+                &palette,
+            );
+            assert!(
+                !job.text.is_empty(),
+                "empty job for {sample:?} ({path_type})"
+            );
+        }
+    }
+}
+
+#[test]
+fn quick_edit_preserves_trailing_empty_line_and_crlf_and_exact_item_order() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("z_first.txt");
+    let b = root.path().join("a_extensionless");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+
+    // 1. Ext mode with trailing empty line (extensionless file) must plan cleanly without LineCount mismatch.
+    let mut state = QuickEditState::new(vec![a.clone(), b.clone()], PathType::Ext);
+    assert_eq!(state.buffer, ".txt\n");
+    assert_eq!(state.line_count(), 2);
+
+    // 2. CRLF normalization in prefix/suffix helper does not leave stray '\r'.
+    state.buffer = ".md\r\n".into();
+    state.prefix_text = "".into();
+    state.suffix_text = "".into();
+    assert_eq!(state.line_count(), 2);
+
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.busy = false;
+    // Deliberately set sort_by = "name" even though paths are passed in [z_first, a_extensionless] order:
+    // Quick Edit MUST preserve exact edited order rather than re-sorting!
+    app.config.sort_by = "name".into();
+    app.raw_paths = vec![a.clone(), b.clone()];
+    app.shown_paths = vec![a.clone(), b.clone()];
+    app.start_quick_edit_plan(
+        &context,
+        vec![a.clone(), b.clone()],
+        PathType::Ext,
+        ".md\r\n".into(),
+        true,
+    );
+    wait_for_worker(&mut app);
+    let View::Confirm(confirm) = &app.view else {
+        panic!("expected preview confirmation: {}", app.status);
+    };
+    assert_eq!(confirm.rows.len(), 2);
+    assert_eq!(confirm.rows[0].pair.old, a);
+    assert_eq!(
+        confirm.rows[0].pair.requested_new,
+        root.path().join("z_first.md")
+    );
+    assert_eq!(confirm.rows[1].pair.old, b);
+    assert_eq!(confirm.rows[1].pair.requested_new, b);
+    app.join_all_workers();
+}
+
+#[test]
+fn open_quick_edit_flushes_pending_refresh_before_capturing_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("alpha.txt");
+    fs::write(&a, "a").unwrap();
+    let mut app = test_app();
+    app.busy = false;
+    app.raw_paths = vec![a.clone()];
+    app.shown_paths.clear();
+    app.refresh_pending = true;
+
+    app.open_quick_edit();
+    assert!(!app.refresh_pending);
+    let View::QuickEdit(state) = &app.view else {
+        panic!("expected quick edit view: {}", app.status);
+    };
+    assert_eq!(state.paths, vec![a]);
+    assert_eq!(state.originals, vec!["alpha"]);
+}

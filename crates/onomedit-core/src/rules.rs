@@ -177,6 +177,10 @@ pub fn apply(value: &str, rule: &Rule) -> String {
     CompiledRule::compile(rule).apply(value)
 }
 
+pub fn is_valid_regex(pattern: &str) -> bool {
+    compile_python_regex(pattern).is_some()
+}
+
 fn compile_python_regex(pattern: &str) -> Option<Regex> {
     let pattern = adapt_named_conditionals(pattern);
     let pattern = adapt_python_pattern(&pattern);

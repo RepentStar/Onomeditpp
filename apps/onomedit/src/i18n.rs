@@ -140,6 +140,120 @@ impl Language {
             "操作详情" => "Operation details",
             "等待超时必须是数字" => "Wait timeout must be a number",
             "展开层级必须是整数" => "Expansion depth must be an integer",
+            "文件" => "Files",
+            "自动规则" => "Rules",
+            "历史" => "History",
+            "设置" => "Settings",
+            "切换深色 / 浅色主题" => "Toggle dark / light theme",
+            "Git 忽略：开" => "Git ignore: On",
+            "Git 忽略：关" => "Git ignore: Off",
+            "点击切换本次会话的 .gitignore 过滤" => {
+                "Toggle .gitignore filtering for this session"
+            }
+            "排序:" => "Sort:",
+            "升序" => "Asc",
+            "降序" => "Desc",
+            "切换正序 / 倒序" => "Toggle ascending / descending order",
+            "清除筛选" => "Clear filter",
+            "筛选文件名…" => "Filter file names…",
+            "没有匹配当前筛选条件的文件" => "No files match the current filter",
+            "从列表移除" => "Remove from list",
+            "此项来自已展开的文件夹" => "This item comes from an expanded folder",
+            "未配置编辑器" => "No editor configured",
+            "点击打开设置配置编辑器" => "Click to configure editor in Settings",
+            "点击管理自动规则" => "Click to manage automatic rules",
+            "内置编辑" => "Quick edit",
+            "支持在外部编辑器或内置编辑器中批量修改名称、应用规则与安全恢复" => {
+                "Batch rename with your external editor or built-in editor, apply rules, and restore safely"
+            }
+            "模板计划 · 已冻结目标" => "Template plan · Frozen targets",
+            "筛选计划…" => "Filter plan…",
+            "仅显示变更" => "Changed only",
+            "内置批量编辑器" => "Built-in Batch Editor",
+            "生成确认计划" => "Review & Apply",
+            "预览计划" => "Preview plan",
+            "重置内容" => "Reset",
+            "返回" => "Back",
+            "查找…" => "Find…",
+            "替换为…" => "Replace with…",
+            "区分大小写" => "Match case",
+            "正则" => "Regex",
+            "全部替换" => "Replace all",
+            "正则表达式无效" => "Invalid regular expression",
+            "前缀…" => "Prefix…",
+            "后缀…" => "Suffix…",
+            "应用前后缀" => "Apply prefix/suffix",
+            "快捷模板:" => "Templates:",
+            "原值（只读参考）" => "Original (read-only)",
+            "新值（每行对应一项）" => "Edited (one line per item)",
+            "行数与文件数不一致，请保持每行对应一项" => {
+                "Line count does not match file count; keep one line per item"
+            }
+            "自动规则管理" => "Automatic Rules",
+            "保存规则" => "Save rules",
+            "添加规则" => "Add rule",
+            "规则未更改" => "Rules unchanged",
+            "规则已保存" => "Rules saved",
+            "暂无自动规则" => "No automatic rules yet",
+            "点击上方“添加规则”创建常用替换、正则、大小写或插入规则" => {
+                "Click 'Add rule' above to create replace, regex, case, or insert rules"
+            }
+            "复制" => "Duplicate",
+            "删除" => "Delete",
+            "查找" => "Find",
+            "替换为" => "Replace",
+            "插入文本" => "Insert text",
+            "条件正则（可选）" => "Condition regex (optional)",
+            "实时规则预览" => "Live rule preview",
+            "重命名历史" => "Rename History",
+            "最近一次" => "Latest session",
+            "全部历史" => "All history",
+            "筛选历史…" => "Filter history…",
+            "暂无历史记录" => "No history entries",
+            "将按记录把文件移回原路径" => {
+                "Files will be moved back to their original paths"
+            }
+            "当前位置" => "Current path",
+            "恢复至原路径" => "Restore to original",
+            "原路径" => "Original path",
+            "通用与外部编辑器" => "General & External Editor",
+            "规则与模板" => "Rules & Templates",
+            "文件收集与排序" => "Collection & Sorting",
+            "排除项" => "Exclusions",
+            "预览、安全与窗口" => "Preview, Safety & Window",
+            "浏览…" => "Browse…",
+            "自动探测" => "Auto-detect",
+            "遵循 Git 忽略规则" => "Respect .gitignore",
+            "后台线程：正在生成内置编辑计划…" => {
+                "Generating rename plan from built-in editor…"
+            }
+            "已移除 1 项" => "Removed 1 item",
+            "在每行末尾追加 3 位递增序号（如 -001、-002）" => {
+                "Append a 3-digit sequence number to each line (e.g. -001, -002)"
+            }
+            "用修改日期加原主文件名替换全部行" => {
+                "Replace all lines with modification date plus original stem"
+            }
+            "将全部行设为大写主文件名模板" => {
+                "Set all lines to uppercase stem template"
+            }
+            "将全部行设为小写主文件名模板" => {
+                "Set all lines to lowercase stem template"
+            }
+            "用上级目录名加原主文件名替换全部行" => {
+                "Replace all lines with parent folder name plus original stem"
+            }
+            "启用或停用此规则" => "Enable or disable this rule",
+            "转换方式" => "Transform",
+            "位置" => "Position",
+            "仅当匹配此正则时生效…" => "Apply only when matching this regex…",
+            "示例文件名" => "Sample file names",
+            "自动规则当前未启用" => "Automatic rules are currently disabled",
+            "没有匹配当前筛选条件的记录" => {
+                "No history entries match the current filter"
+            }
+            "新路径" => "New path",
+            "不可撤销" => "Cannot be undone",
             _ => source,
         }
     }
@@ -727,5 +841,60 @@ mod tests {
             translate_core_message("源目录项身份已变化，已跳过", Language::ZhCn),
             "源目录项身份已变化，已跳过"
         );
+    }
+
+    #[test]
+    fn refactored_gui_strings_translate_to_non_cjk_english() {
+        let is_cjk = |ch: char| {
+            matches!(
+                ch,
+                '\u{3000}'..='\u{303F}' | '\u{4E00}'..='\u{9FFF}' | '\u{FF00}'..='\u{FFEF}'
+            )
+        };
+        let cases = [
+            ("文件", "Files"),
+            ("自动规则", "Rules"),
+            ("历史", "History"),
+            ("设置", "Settings"),
+            ("切换深色 / 浅色主题", "Toggle dark / light theme"),
+            ("Git 忽略：开", "Git ignore: On"),
+            ("Git 忽略：关", "Git ignore: Off"),
+            (
+                "点击切换本次会话的 .gitignore 过滤",
+                "Toggle .gitignore filtering for this session",
+            ),
+            ("排序:", "Sort:"),
+            ("升序", "Asc"),
+            ("降序", "Desc"),
+            ("内置编辑", "Quick edit"),
+            ("模板计划 · 已冻结目标", "Template plan · Frozen targets"),
+            ("内置批量编辑器", "Built-in Batch Editor"),
+            ("生成确认计划", "Review & Apply"),
+            ("预览计划", "Preview plan"),
+            (
+                "行数与文件数不一致，请保持每行对应一项",
+                "Line count does not match file count; keep one line per item",
+            ),
+            ("自动规则管理", "Automatic Rules"),
+            ("重命名历史", "Rename History"),
+            ("恢复至原路径", "Restore to original"),
+            ("通用与外部编辑器", "General & External Editor"),
+            ("遵循 Git 忽略规则", "Respect .gitignore"),
+            (
+                "后台线程：正在生成内置编辑计划…",
+                "Generating rename plan from built-in editor…",
+            ),
+            ("已移除 1 项", "Removed 1 item"),
+        ];
+
+        for (source, expected) in cases {
+            let translated = Language::EnUs.text(source);
+            assert_eq!(translated, expected, "unexpected translation for {source}");
+            assert!(
+                !translated.chars().any(is_cjk),
+                "translation for {source} still contains CJK characters: {translated}"
+            );
+            assert_eq!(Language::ZhCn.text(source), source);
+        }
     }
 }
