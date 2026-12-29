@@ -165,7 +165,7 @@ Onomedit 的 Rust 版保留 `R` 版本前缀。若输出的版本号不带 `R`�
 
 ```powershell
 onomedit version
-# onomedit R0.4.0
+# onomedit R0.4.1
 ```
 
 ## `completion SHELL`
