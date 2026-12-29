@@ -129,6 +129,16 @@ impl OnomeditApp {
             config.expand_subdirs,
             config.subdirs_depth
         );
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let dbus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+            if is_linux_dbus_session_missing(dbus_addr.as_deref()) {
+                onomedit_core::debug_warn!(
+                    "gui.dialog",
+                    "startup dbus_session_missing=true hint=\"xdg-desktop-portal file dialogs may be unavailable\""
+                );
+            }
+        }
         let debug_init_warning = onomedit_core::debug_log::init_warning();
         let status = initial_status(language, debug_init_warning.as_deref());
         let (sender, receiver) = mpsc::channel();
@@ -722,6 +732,21 @@ impl OnomeditApp {
                     return Err(language
                         .text("未配置编辑器，请先在设置中填写编辑器命令")
                         .to_owned());
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    use std::io::IsTerminal;
+                    if should_block_terminal_editor_in_gui(
+                        &settings.editor,
+                        std::io::stdin().is_terminal(),
+                    ) {
+                        onomedit_core::debug_warn!(
+                            "gui.plan",
+                            "editor_blocked reason=terminal_only_no_tty editor={:?}",
+                            settings.editor
+                        );
+                        return Err(terminal_editor_blocked_message(language, &settings.editor));
+                    }
                 }
                 send_event(
                     &sender,
@@ -2232,4 +2257,100 @@ pub(crate) fn should_execute_without_confirmation(
     has_template_plan: bool,
 ) -> bool {
     skip_confirmation && !dry_run && !has_template_plan
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn is_terminal_only_editor(command: &str) -> bool {
+    let Ok(parts) = editor::split_command(command) else {
+        return false;
+    };
+    let Some(executable) = parts.first() else {
+        return false;
+    };
+    let Some(stem) = Path::new(executable)
+        .file_stem()
+        .and_then(|value| value.to_str())
+    else {
+        return false;
+    };
+    let normalized = stem.to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "nano" | "vi" | "vim" | "nvim" | "micro" | "pico" | "joe" | "jed" | "hx" | "helix"
+    ) {
+        return true;
+    }
+    if matches!(normalized.as_str(), "emacs" | "emacsclient") {
+        return parts[1..]
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-nw" | "--no-window-system" | "-t" | "--tty"));
+    }
+    false
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn should_block_terminal_editor_in_gui(editor: &str, stdin_is_terminal: bool) -> bool {
+    !stdin_is_terminal && is_terminal_only_editor(editor)
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn terminal_editor_blocked_message(language: Language, editor: &str) -> String {
+    match language {
+        Language::ZhCn => format!(
+            "当前配置的编辑器 {editor:?} 需要交互式终端，无法在无终端的图形界面中直接打开。请在设置中改用图形编辑器（如 code -w、kate、gedit），或使用“内置编辑”直接编辑。"
+        ),
+        Language::EnUs => format!(
+            "The configured editor {editor:?} requires an interactive terminal and cannot run directly from the GUI without one. Configure a GUI editor in Settings (for example: code -w, kate, gedit) or use Quick edit instead."
+        ),
+    }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn is_linux_dbus_session_missing(dbus_addr: Option<&str>) -> bool {
+    dbus_addr.is_none_or(|value| value.trim().is_empty())
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn diagnose_empty_file_dialog_with_env(
+    action: &'static str,
+    dbus_addr: Option<&str>,
+    language: Language,
+) -> Option<String> {
+    if is_linux_dbus_session_missing(dbus_addr) {
+        onomedit_core::debug_warn!(
+            "gui.dialog",
+            "file_dialog_empty action={} reason=dbus_session_missing",
+            action
+        );
+        Some(
+            language
+                .text(
+                    "未检测到 D-Bus 会话，系统文件对话框可能无法打开；您也可以直接拖入文件或文件夹",
+                )
+                .to_owned(),
+        )
+    } else {
+        onomedit_core::debug_event!(
+            "gui.dialog",
+            "file_dialog_empty action={} dbus_present=true",
+            action
+        );
+        None
+    }
+}
+
+pub(crate) fn diagnose_empty_file_dialog(
+    action: &'static str,
+    language: Language,
+) -> Option<String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dbus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+        diagnose_empty_file_dialog_with_env(action, dbus_addr.as_deref(), language)
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let _ = (action, language);
+        None
+    }
 }

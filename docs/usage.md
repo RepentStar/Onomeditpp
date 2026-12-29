@@ -94,7 +94,7 @@ onomedit rename .\照片 --depth 0             # 修改“照片”目录本身
 onomedit rename
 ```
 
-Windows 优先读取资源管理器的文件列表（CF_HDROP），也能解析以空格或换行分隔的文本路径；带空格的文本路径应放在双引号内。macOS 使用 `pbpaste`，Linux 会尝试 `xclip` 或 `xsel`
+Windows 优先读取资源管理器的文件列表（CF_HDROP），也能解析以空格或换行分隔的文本路径；带空格的文本路径应放在双引号内。macOS 使用 `pbpaste`。Linux 会尝试 `wl-paste`（Wayland）、`xclip` 或 `xsel`（设置 `WAYLAND_DISPLAY` 时优先使用 `wl-paste`），同时支持从 Linux 文件管理器复制的 `text/uri-list`（`file://...`）以及纯文本路径
 
 ### stdin 管道
 

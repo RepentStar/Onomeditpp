@@ -329,6 +329,9 @@ impl Language {
             "已撤销上一次规则套用" => "Undid last preset apply",
             "已恢复为初始规则列表" => "Reverted to initial rules",
             "已清空规则列表（可撤销套用）" => "Cleared rule list (can undo apply)",
+            "未检测到 D-Bus 会话，系统文件对话框可能无法打开；您也可以直接拖入文件或文件夹" => {
+                "No D-Bus session detected; the system file dialog may not open (you can also drag and drop files or folders)"
+            }
             _ => source,
         }
     }
@@ -1055,6 +1058,10 @@ mod tests {
             ("恢复上次预设库", "Restore previous"),
             ("重新加载预设库", "Reload presets"),
             ("确认删除", "Confirm delete"),
+            (
+                "未检测到 D-Bus 会话，系统文件对话框可能无法打开；您也可以直接拖入文件或文件夹",
+                "No D-Bus session detected; the system file dialog may not open (you can also drag and drop files or folders)",
+            ),
         ];
 
         for (source, expected) in cases {

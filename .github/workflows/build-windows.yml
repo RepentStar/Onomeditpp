@@ -1,4 +1,4 @@
-name: Build Windows Executable
+name: Build Release Executables
 
 on:
   workflow_dispatch:
@@ -68,8 +68,8 @@ jobs:
             Copy-Item -LiteralPath "target/release/$name" -Destination dist
           }
           ./scripts/e2e_release.ps1 -FullExecutable dist/onomedit.exe -CliExecutable dist/onomedit-cli.exe -GuiExecutable dist/onomedit-gui.exe -ExpectedVersion $env:EXPECTED_VERSION
-          ./scripts/release-assets.ps1 -WriteChecksums
-          $hash = (Get-FileHash dist/SHA256SUMS.txt -Algorithm SHA256).Hash
+          ./scripts/release-assets.ps1 -Platform Windows -ManifestName SHA256SUMS-windows.txt -WriteChecksums
+          $hash = (Get-FileHash dist/SHA256SUMS-windows.txt -Algorithm SHA256).Hash
           "manifest=$hash" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         with:
@@ -79,11 +79,105 @@ jobs:
             dist/onomedit.exe
             dist/onomedit-cli.exe
             dist/onomedit-gui.exe
-            dist/SHA256SUMS.txt
+            dist/SHA256SUMS-windows.txt
+
+  build-linux-cli-x86_64:
+    needs: [verify, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      archive_sha256: ${{ steps.package.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install musl toolchain and shell completion test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools zsh fish
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-cli-x86_64
+      - name: Build static Linux x86_64 CLI executable
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl -p onomedit --no-default-features --bin onomedit-cli
+      - name: Package, test and checksum Linux x86_64 CLI archive
+        id: package
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage
+          cp target/x86_64-unknown-linux-musl/release/onomedit-cli stage/onomedit-cli
+          chmod 0755 stage/onomedit-cli
+          cp LICENSE stage/LICENSE
+          chmod 0644 stage/LICENSE
+          archive="onomedit-cli-linux-x86_64.tar.gz"
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "dist/${archive}" -C stage onomedit-cli LICENSE
+          EXPECT_STATIC=1 bash scripts/e2e_release_unix.sh "dist/${archive}" "$EXPECTED_VERSION"
+          sha="$(sha256sum "dist/${archive}" | awk '{print $1}')"
+          echo "archive_sha256=${sha}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: onomedit-linux-x86_64
+          if-no-files-found: error
+          path: dist/onomedit-cli-linux-x86_64.tar.gz
+
+  build-linux-cli-aarch64:
+    needs: [verify, ci]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    outputs:
+      archive_sha256: ${{ steps.package.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install musl toolchain and shell completion test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools zsh fish
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-cli-aarch64
+      - name: Build static Linux aarch64 CLI executable
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --locked --release --target aarch64-unknown-linux-musl -p onomedit --no-default-features --bin onomedit-cli
+      - name: Package, test and checksum Linux aarch64 CLI archive
+        id: package
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage
+          cp target/aarch64-unknown-linux-musl/release/onomedit-cli stage/onomedit-cli
+          chmod 0755 stage/onomedit-cli
+          cp LICENSE stage/LICENSE
+          chmod 0644 stage/LICENSE
+          archive="onomedit-cli-linux-aarch64.tar.gz"
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "dist/${archive}" -C stage onomedit-cli LICENSE
+          EXPECT_STATIC=1 bash scripts/e2e_release_unix.sh "dist/${archive}" "$EXPECTED_VERSION"
+          sha="$(sha256sum "dist/${archive}" | awk '{print $1}')"
+          echo "archive_sha256=${sha}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: onomedit-linux-aarch64
+          if-no-files-found: error
+          path: dist/onomedit-cli-linux-aarch64.tar.gz
 
   draft:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [verify, build-windows]
+    needs: [verify, build-windows, build-linux-cli-x86_64, build-linux-cli-aarch64]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -96,16 +190,43 @@ jobs:
         with:
           name: onomedit-windows
           path: dist
-      - name: Verify downloaded files and prepare release notes
+      - uses: actions/download-artifact@v4
+        with:
+          name: onomedit-linux-x86_64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: onomedit-linux-aarch64
+          path: dist
+      - name: Verify Linux archive transit integrity
+        shell: bash
+        env:
+          LINUX_X86_64_SHA: ${{ needs.build-linux-cli-x86_64.outputs.archive_sha256 }}
+          LINUX_AARCH64_SHA: ${{ needs.build-linux-cli-aarch64.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          actual_x86_64="$(sha256sum dist/onomedit-cli-linux-x86_64.tar.gz | awk '{print $1}')"
+          actual_aarch64="$(sha256sum dist/onomedit-cli-linux-aarch64.tar.gz | awk '{print $1}')"
+          [[ -n "$LINUX_X86_64_SHA" && "$actual_x86_64" == "$LINUX_X86_64_SHA" ]] || {
+            echo "Linux x86_64 archive changed in transit" >&2
+            exit 1
+          }
+          [[ -n "$LINUX_AARCH64_SHA" && "$actual_aarch64" == "$LINUX_AARCH64_SHA" ]] || {
+            echo "Linux aarch64 archive changed in transit" >&2
+            exit 1
+          }
+      - name: Verify downloaded files, build unified checksums and prepare release notes
         shell: pwsh
         env:
           MANIFEST_HASH: ${{ needs.build-windows.outputs.manifest }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          if ((Get-FileHash dist/SHA256SUMS.txt -Algorithm SHA256).Hash -cne $env:MANIFEST_HASH) {
-            throw 'Checksum manifest changed in transit'
+          if ((Get-FileHash dist/SHA256SUMS-windows.txt -Algorithm SHA256).Hash -cne $env:MANIFEST_HASH) {
+            throw 'Windows checksum manifest changed in transit'
           }
-          ./scripts/release-assets.ps1
+          ./scripts/release-assets.ps1 -Platform Windows -ManifestName SHA256SUMS-windows.txt
+          ./scripts/release-assets.ps1 -Platform All -WriteChecksums
+          ./scripts/release-assets.ps1 -Platform All
           ./scripts/release-notes.ps1 -Version $env:VERSION -Repository $env:GITHUB_REPOSITORY |
             Set-Content -LiteralPath notes.md -Encoding utf8NoBOM
       - name: Create a draft for the verified tag
@@ -124,4 +245,9 @@ jobs:
           [[ -n "$TAG_OBJECT" && "$current" == "$TAG_OBJECT" ]] || { echo "Tag changed" >&2; exit 1; }
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
             --title "Onomedit ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes \
-            dist/onomedit.exe dist/onomedit-cli.exe dist/onomedit-gui.exe dist/SHA256SUMS.txt
+            dist/onomedit.exe \
+            dist/onomedit-cli.exe \
+            dist/onomedit-gui.exe \
+            dist/onomedit-cli-linux-x86_64.tar.gz \
+            dist/onomedit-cli-linux-aarch64.tar.gz \
+            dist/SHA256SUMS.txt

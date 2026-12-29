@@ -17,14 +17,19 @@ use onomedit_platform::editor;
 
 use crate::i18n::{ALL_LANGUAGES, Language};
 
+use super::settings_view::select_gui_editor_from_candidates;
 use super::state::{
     AddBaseline, ConfirmationState, MAX_RULES_UNDO_STEPS, Operation, PendingAddStatus,
     PresetFilter, QuickEditState, RulesDraft, SavePresetForm, SettingsDraft, View, WorkerEvent,
 };
-use super::theme::ThemeMode;
+use super::theme::{
+    ThemeMode, has_fc_list_entries, linux_user_font_candidates, parse_fc_match_path,
+};
 use super::{
-    OnomeditApp, format_result, initial_status, is_error_status,
-    should_execute_without_confirmation,
+    OnomeditApp, diagnose_empty_file_dialog_with_env, format_result, initial_status,
+    is_error_status, is_linux_dbus_session_missing, is_terminal_only_editor,
+    should_block_terminal_editor_in_gui, should_execute_without_confirmation,
+    terminal_editor_blocked_message,
 };
 
 #[cfg(windows)]
@@ -3197,4 +3202,256 @@ fn rules_view_with_presets_forms_and_confirmations_renders_cleanly_in_both_langu
             }
         }
     }
+}
+
+#[test]
+fn fontconfig_parsing_helpers_handle_valid_empty_and_whitespace_outputs() {
+    assert!(has_fc_list_entries(
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc: \n"
+    ));
+    assert!(has_fc_list_entries(
+        "\n  /home/user/.local/share/fonts/NotoSansCJKsc-Regular.otf:\n"
+    ));
+    assert!(!has_fc_list_entries(""));
+    assert!(!has_fc_list_entries("   \n\t\r\n"));
+    assert!(!has_fc_list_entries(":\n  :  \n"));
+
+    assert_eq!(
+        parse_fc_match_path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Some(std::path::PathBuf::from(
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+        ))
+    );
+    assert_eq!(
+        parse_fc_match_path("  /home/user/.local/share/fonts/My CJK Font.otf \r\n"),
+        Some(std::path::PathBuf::from(
+            "/home/user/.local/share/fonts/My CJK Font.otf"
+        ))
+    );
+    assert_eq!(parse_fc_match_path(""), None);
+    assert_eq!(parse_fc_match_path("   \n\t  "), None);
+    // Reject bitmap/non-SFNT font formats unsupported by ab_glyph/egui.
+    assert_eq!(
+        parse_fc_match_path("/usr/share/fonts/X11/misc/unifont.pcf.gz"),
+        None
+    );
+    assert_eq!(
+        parse_fc_match_path("/usr/share/fonts/X11/misc/wenquanyi_10pt.pcf"),
+        None
+    );
+    assert_eq!(parse_fc_match_path("/usr/share/fonts/misc/song.bdf"), None);
+    assert_eq!(
+        parse_fc_match_path("/usr/share/fonts/truetype/MyFont.TTF"),
+        Some(std::path::PathBuf::from(
+            "/usr/share/fonts/truetype/MyFont.TTF"
+        ))
+    );
+
+    let user_candidates = linux_user_font_candidates(Path::new("/home/demo"));
+    assert!(user_candidates.contains(&std::path::PathBuf::from(
+        "/home/demo/.local/share/fonts/NotoSansCJK-Regular.ttc"
+    )));
+    assert!(user_candidates.contains(&std::path::PathBuf::from(
+        "/home/demo/.local/share/fonts/NotoSansCJKsc-Regular.otf"
+    )));
+}
+
+#[test]
+fn terminal_only_editor_detection_and_gui_guard() {
+    for terminal_cmd in [
+        "nano",
+        "vi",
+        "/usr/bin/vim",
+        "nvim",
+        "micro",
+        "pico",
+        "joe",
+        "jed",
+        "hx",
+        "helix",
+        "emacs -nw",
+        "/usr/bin/emacs --no-window-system",
+        "\"/usr/bin/emacs\" -q -nw",
+        "emacs -t",
+        "emacsclient -nw",
+        "emacsclient --tty",
+    ] {
+        assert!(
+            is_terminal_only_editor(terminal_cmd),
+            "expected terminal-only editor: {terminal_cmd}"
+        );
+        assert!(
+            should_block_terminal_editor_in_gui(terminal_cmd, false),
+            "expected GUI guard to block without TTY: {terminal_cmd}"
+        );
+        assert!(
+            !should_block_terminal_editor_in_gui(terminal_cmd, true),
+            "expected GUI guard to allow when stdin is a TTY: {terminal_cmd}"
+        );
+    }
+
+    for gui_or_invalid_cmd in [
+        "emacs",
+        "/usr/bin/emacs -q",
+        "code -w",
+        "kate",
+        "gedit",
+        "subl -w",
+        "",
+        "   ",
+    ] {
+        assert!(
+            !is_terminal_only_editor(gui_or_invalid_cmd),
+            "expected non-terminal editor: {gui_or_invalid_cmd}"
+        );
+        assert!(!should_block_terminal_editor_in_gui(
+            gui_or_invalid_cmd,
+            false
+        ));
+        assert!(!should_block_terminal_editor_in_gui(
+            gui_or_invalid_cmd,
+            true
+        ));
+    }
+}
+
+#[test]
+fn terminal_editor_blocked_message_is_localized_without_cjk_in_english() {
+    let is_cjk = |ch: char| {
+        matches!(
+            ch,
+            '\u{3000}'..='\u{303F}' | '\u{4E00}'..='\u{9FFF}' | '\u{FF00}'..='\u{FFEF}'
+        )
+    };
+
+    let zh = terminal_editor_blocked_message(Language::ZhCn, "nano");
+    assert!(zh.contains("nano"), "{zh}");
+    assert!(zh.contains("终端"), "{zh}");
+    assert!(zh.contains("内置编辑"), "{zh}");
+    assert!(
+        zh.contains("code -w") && zh.contains("kate") && zh.contains("gedit"),
+        "{zh}"
+    );
+
+    let en = terminal_editor_blocked_message(Language::EnUs, "nano");
+    assert!(en.contains("nano"), "{en}");
+    assert!(en.contains("terminal"), "{en}");
+    assert!(en.contains("Quick edit"), "{en}");
+    assert!(
+        en.contains("code -w") && en.contains("kate") && en.contains("gedit"),
+        "{en}"
+    );
+    assert!(
+        !en.chars().any(is_cjk),
+        "English message must not contain CJK characters: {en}"
+    );
+}
+
+#[test]
+fn select_gui_editor_from_candidates_prefers_gui_over_terminal_editors() {
+    // VISUAL GUI editor wins over EDITOR
+    assert_eq!(
+        select_gui_editor_from_candidates(
+            Some("code -w"),
+            Some("kate"),
+            |_| true,
+            || "nano".into(),
+        ),
+        "code -w"
+    );
+
+    // Terminal-only VISUAL is skipped in favor of GUI EDITOR
+    assert_eq!(
+        select_gui_editor_from_candidates(Some("nvim"), Some("kate"), |_| false, || "nano".into()),
+        "kate"
+    );
+
+    // Terminal-only EDITOR is skipped when a GUI editor exists in PATH
+    assert_eq!(
+        select_gui_editor_from_candidates(
+            None,
+            Some("nano"),
+            |binary| binary == "gedit",
+            || "nano".into(),
+        ),
+        "gedit"
+    );
+
+    // Blank VISUAL + terminal-only EDITOR picks highest-priority GUI editor with -w flag
+    assert_eq!(
+        select_gui_editor_from_candidates(
+            Some("   "),
+            Some("/usr/bin/vim"),
+            |binary| matches!(binary, "code" | "gedit"),
+            || "vi".into(),
+        ),
+        "code -w"
+    );
+
+    // Terminal-only emacs -nw is skipped, whereas GUI emacs is accepted
+    assert_eq!(
+        select_gui_editor_from_candidates(
+            Some("emacs -nw"),
+            None,
+            |binary| binary == "subl",
+            || "nano".into(),
+        ),
+        "subl -w"
+    );
+    assert_eq!(
+        select_gui_editor_from_candidates(
+            Some("emacs"),
+            None,
+            |binary| binary == "code",
+            || "nano".into(),
+        ),
+        "emacs"
+    );
+
+    // Falls back to CLI default when no GUI editor is available
+    assert_eq!(
+        select_gui_editor_from_candidates(None, Some("nano"), |_| false, || "nano".into()),
+        "nano"
+    );
+}
+
+#[test]
+fn linux_file_dialog_dbus_diagnostics_handles_missing_and_present_session() {
+    let is_cjk = |ch: char| {
+        matches!(
+            ch,
+            '\u{3000}'..='\u{303F}' | '\u{4E00}'..='\u{9FFF}' | '\u{FF00}'..='\u{FFEF}'
+        )
+    };
+
+    assert!(is_linux_dbus_session_missing(None));
+    assert!(is_linux_dbus_session_missing(Some("")));
+    assert!(is_linux_dbus_session_missing(Some("   ")));
+    assert!(!is_linux_dbus_session_missing(Some(
+        "unix:path=/run/user/1000/bus"
+    )));
+
+    let zh_hint =
+        diagnose_empty_file_dialog_with_env("settings_browse_editor", None, Language::ZhCn)
+            .expect("missing D-Bus should return a status hint");
+    assert!(zh_hint.contains("D-Bus"), "{zh_hint}");
+    assert!(zh_hint.contains("文件对话框"), "{zh_hint}");
+
+    let en_hint =
+        diagnose_empty_file_dialog_with_env("settings_browse_editor", Some(" "), Language::EnUs)
+            .expect("blank D-Bus address should return a status hint");
+    assert!(en_hint.contains("D-Bus"), "{en_hint}");
+    assert!(
+        !en_hint.chars().any(is_cjk),
+        "English D-Bus hint must not contain CJK characters: {en_hint}"
+    );
+
+    assert_eq!(
+        diagnose_empty_file_dialog_with_env(
+            "settings_browse_editor",
+            Some("unix:path=/run/user/1000/bus"),
+            Language::EnUs,
+        ),
+        None
+    );
 }

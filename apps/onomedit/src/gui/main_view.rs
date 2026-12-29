@@ -26,17 +26,33 @@ impl OnomeditApp {
             // Row 1: File source actions
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if theme::tinted_button(ui, palette, language.text("添加文件…")).clicked()
-                    && let Some(paths) = rfd::FileDialog::new().pick_files()
-                {
-                    onomedit_core::debug_event!("gui.action", "add_files picked={}", paths.len());
-                    self.add_paths_async(context, paths);
+                if theme::tinted_button(ui, palette, language.text("添加文件…")).clicked() {
+                    if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                        onomedit_core::debug_event!(
+                            "gui.action",
+                            "add_files picked={}",
+                            paths.len()
+                        );
+                        self.add_paths_async(context, paths);
+                    } else if let Some(hint) =
+                        super::diagnose_empty_file_dialog("main_add_files", language)
+                    {
+                        self.status = hint;
+                    }
                 }
-                if ui.button(language.text("添加文件夹…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
-                {
-                    onomedit_core::debug_event!("gui.action", "add_folder path={}", path.display());
-                    self.add_paths_async(context, [path]);
+                if ui.button(language.text("添加文件夹…")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        onomedit_core::debug_event!(
+                            "gui.action",
+                            "add_folder path={}",
+                            path.display()
+                        );
+                        self.add_paths_async(context, [path]);
+                    } else if let Some(hint) =
+                        super::diagnose_empty_file_dialog("main_add_folder", language)
+                    {
+                        self.status = hint;
+                    }
                 }
                 if ui.button(language.text("从剪贴板")).clicked() {
                     let paths: Vec<PathBuf> =
@@ -564,24 +580,33 @@ impl OnomeditApp {
                         let left_pad = ((ui.available_width() - buttons_width) * 0.5).max(0.0);
                         ui.add_space(left_pad);
                         if theme::primary_button(ui, palette, language.text("添加文件…")).clicked()
-                            && let Some(paths) = rfd::FileDialog::new().pick_files()
                         {
-                            onomedit_core::debug_event!(
-                                "gui.action",
-                                "add_files picked={}",
-                                paths.len()
-                            );
-                            self.add_paths_async(context, paths);
+                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                onomedit_core::debug_event!(
+                                    "gui.action",
+                                    "add_files picked={}",
+                                    paths.len()
+                                );
+                                self.add_paths_async(context, paths);
+                            } else if let Some(hint) =
+                                super::diagnose_empty_file_dialog("empty_add_files", language)
+                            {
+                                self.status = hint;
+                            }
                         }
-                        if ui.button(language.text("添加文件夹…")).clicked()
-                            && let Some(path) = rfd::FileDialog::new().pick_folder()
-                        {
-                            onomedit_core::debug_event!(
-                                "gui.action",
-                                "add_folder path={}",
-                                path.display()
-                            );
-                            self.add_paths_async(context, [path]);
+                        if ui.button(language.text("添加文件夹…")).clicked() {
+                            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                onomedit_core::debug_event!(
+                                    "gui.action",
+                                    "add_folder path={}",
+                                    path.display()
+                                );
+                                self.add_paths_async(context, [path]);
+                            } else if let Some(hint) =
+                                super::diagnose_empty_file_dialog("empty_add_folder", language)
+                            {
+                                self.status = hint;
+                            }
                         }
                         if ui.button(language.text("从剪贴板")).clicked() {
                             let paths: Vec<PathBuf> =

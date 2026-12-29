@@ -44,27 +44,37 @@ impl OnomeditApp {
                     if theme::tinted_button(ui, palette, language.text("+ 文件"))
                         .on_hover_text(language.text("添加文件…"))
                         .clicked()
-                        && let Some(paths) = rfd::FileDialog::new().pick_files()
                     {
-                        onomedit_core::debug_event!(
-                            "gui.action",
-                            "add_files picked={}",
-                            paths.len()
-                        );
-                        self.add_paths_async(context, paths);
+                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                            onomedit_core::debug_event!(
+                                "gui.action",
+                                "add_files picked={}",
+                                paths.len()
+                            );
+                            self.add_paths_async(context, paths);
+                        } else if let Some(hint) =
+                            super::diagnose_empty_file_dialog("mini_add_files", language)
+                        {
+                            self.status = hint;
+                        }
                     }
                     if ui
                         .button(language.text("+ 文件夹"))
                         .on_hover_text(language.text("添加文件夹…"))
                         .clicked()
-                        && let Some(path) = rfd::FileDialog::new().pick_folder()
                     {
-                        onomedit_core::debug_event!(
-                            "gui.action",
-                            "add_folder path={}",
-                            path.display()
-                        );
-                        self.add_paths_async(context, [path]);
+                        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                            onomedit_core::debug_event!(
+                                "gui.action",
+                                "add_folder path={}",
+                                path.display()
+                            );
+                            self.add_paths_async(context, [path]);
+                        } else if let Some(hint) =
+                            super::diagnose_empty_file_dialog("mini_add_folder", language)
+                        {
+                            self.status = hint;
+                        }
                     }
                     if ui
                         .button(language.text("剪贴板"))

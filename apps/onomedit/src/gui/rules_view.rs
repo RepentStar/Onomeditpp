@@ -86,6 +86,7 @@ impl OnomeditApp {
         let mut save = false;
         let mut cancel = false;
         let mut preset_action: Option<PresetAction> = None;
+        let mut dialog_hint: Option<String> = None;
 
         let all_entries = draft.preset_store.all_entries(language.code());
         let favorite_count = all_entries
@@ -468,19 +469,30 @@ impl OnomeditApp {
                                 egui::Button::new(language.text("导出…")),
                             )
                             .clicked()
-                            && let Some(path) = rfd::FileDialog::new()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
                                 .add_filter("JSON", &["json"])
                                 .set_file_name("onomedit_presets.json")
                                 .save_file()
-                        {
-                            preset_action = Some(PresetAction::ExportFile(path, None));
+                            {
+                                preset_action = Some(PresetAction::ExportFile(path, None));
+                            } else if let Some(hint) =
+                                super::diagnose_empty_file_dialog("rules_export_all", language)
+                            {
+                                dialog_hint = Some(hint);
+                            }
                         }
-                        if ui.button(language.text("导入…")).clicked()
-                            && let Some(path) = rfd::FileDialog::new()
+                        if ui.button(language.text("导入…")).clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
                                 .add_filter("JSON", &["json"])
                                 .pick_file()
-                        {
-                            preset_action = Some(PresetAction::ImportFile(path));
+                            {
+                                preset_action = Some(PresetAction::ImportFile(path));
+                            } else if let Some(hint) =
+                                super::diagnose_empty_file_dialog("rules_import", language)
+                            {
+                                dialog_hint = Some(hint);
+                            }
                         }
                     });
                 });
@@ -837,7 +849,8 @@ impl OnomeditApp {
                                                             if ui
                                                                 .button(language.text("导出…"))
                                                                 .clicked()
-                                                                && let Some(path) =
+                                                            {
+                                                                if let Some(path) =
                                                                     rfd::FileDialog::new()
                                                                         .add_filter(
                                                                             "JSON",
@@ -850,15 +863,26 @@ impl OnomeditApp {
                                                                             )
                                                                         ))
                                                                         .save_file()
-                                                            {
-                                                                preset_action = Some(
-                                                                    PresetAction::ExportFile(
-                                                                        path,
-                                                                        Some(
-                                                                            entry.preset.id.clone(),
+                                                                {
+                                                                    preset_action = Some(
+                                                                        PresetAction::ExportFile(
+                                                                            path,
+                                                                            Some(
+                                                                                entry
+                                                                                    .preset
+                                                                                    .id
+                                                                                    .clone(),
+                                                                            ),
                                                                         ),
-                                                                    ),
-                                                                );
+                                                                    );
+                                                                } else if let Some(hint) =
+                                                                    super::diagnose_empty_file_dialog(
+                                                                        "rules_export_preset",
+                                                                        language,
+                                                                    )
+                                                                {
+                                                                    dialog_hint = Some(hint);
+                                                                }
                                                             }
                                                         }
                                                         if ui
@@ -1217,6 +1241,10 @@ impl OnomeditApp {
         }
 
         let save_draft = if save { Some((**draft).clone()) } else { None };
+
+        if let Some(hint) = dialog_hint {
+            self.status = hint;
+        }
 
         if let Some(action) = preset_action {
             match action {

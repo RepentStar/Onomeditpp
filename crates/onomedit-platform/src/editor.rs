@@ -21,7 +21,9 @@ const SAVE_POLL_EDITORS: &[&str] = &[
     "code",
     "code-insiders",
     "codium",
+    "geany",
     "gedit",
+    "gnome-text-editor",
     "kate",
     "mousepad",
     "notepad",
@@ -29,6 +31,7 @@ const SAVE_POLL_EDITORS: &[&str] = &[
     "pluma",
     "subl",
     "sublime_text",
+    "xed",
 ];
 
 #[derive(Debug, Error)]
@@ -714,8 +717,11 @@ mod tests {
             "codium",
             "subl.exe",
             "sublime_text.exe",
+            "geany",
             "gedit",
+            "gnome-text-editor",
             "kate",
+            "xed",
         ] {
             assert!(
                 uses_save_polling(Path::new(editor)),

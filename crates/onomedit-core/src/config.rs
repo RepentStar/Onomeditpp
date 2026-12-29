@@ -1,7 +1,10 @@
 use std::env;
+#[cfg(any(not(windows), test))]
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -710,17 +713,51 @@ pub fn detect_default_editor() -> String {
     String::new()
 }
 
+#[cfg(windows)]
 fn command_exists(command: &str) -> bool {
-    let locator = if cfg!(windows) { "where" } else { "which" };
-    let mut cmd = Command::new(locator);
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new("where");
     cmd.arg(command);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.output().is_ok_and(|output| output.status.success())
+}
+
+#[cfg(not(windows))]
+fn command_exists(command: &str) -> bool {
+    command_exists_in_path(command, env::var_os("PATH").as_deref())
+}
+
+#[cfg(any(not(windows), test))]
+fn command_exists_in_path(command: &str, path_var: Option<&OsStr>) -> bool {
+    if command.is_empty() {
+        return false;
+    }
+    if command.contains('/') {
+        return is_executable_file(Path::new(command));
+    }
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    env::split_paths(path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| is_executable_file(&dir.join(command)))
+}
+
+#[cfg(any(not(windows), test))]
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
 }
 
 pub fn merge_exclude_tags(base: &ExcludeOptions, tags: &[String]) -> ExcludeOptions {
@@ -1065,5 +1102,102 @@ mod tests {
         assert_eq!(detected.editor, "vim");
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["editor"], "vim");
+    }
+
+    #[cfg(unix)]
+    fn set_unix_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn command_exists_in_path_finds_executable_and_skips_directories_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+
+        let executable = bin.join("my-editor");
+        fs::write(&executable, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        set_unix_mode(&executable, 0o755);
+
+        let subdir = bin.join("dir-editor");
+        fs::create_dir(&subdir).unwrap();
+
+        let path_var = env::join_paths([bin.as_path()]).unwrap();
+        assert!(command_exists_in_path(
+            "my-editor",
+            Some(path_var.as_os_str())
+        ));
+        assert!(!command_exists_in_path(
+            "dir-editor",
+            Some(path_var.as_os_str())
+        ));
+        assert!(!command_exists_in_path(
+            "missing-editor",
+            Some(path_var.as_os_str())
+        ));
+        assert!(!command_exists_in_path("", Some(path_var.as_os_str())));
+        assert!(!command_exists_in_path("my-editor", None));
+
+        // Direct path containing '/' bypasses PATH lookup.
+        let direct_exec = executable.to_string_lossy().replace('\\', "/");
+        let direct_dir = subdir.to_string_lossy().replace('\\', "/");
+        let direct_missing = bin.join("nope").to_string_lossy().replace('\\', "/");
+        assert!(command_exists_in_path(&direct_exec, None));
+        assert!(!command_exists_in_path(&direct_dir, None));
+        assert!(!command_exists_in_path(&direct_missing, None));
+    }
+
+    #[test]
+    fn command_exists_in_path_handles_empty_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+
+        let executable = bin.join("tool");
+        fs::write(&executable, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        set_unix_mode(&executable, 0o755);
+
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let with_empty = format!("{sep}{sep}{}{sep}", bin.display());
+        assert!(command_exists_in_path(
+            "tool",
+            Some(OsStr::new(&with_empty))
+        ));
+        assert!(!command_exists_in_path(
+            "missing",
+            Some(OsStr::new(&with_empty))
+        ));
+
+        let only_empty = format!("{sep}{sep}");
+        assert!(!command_exists_in_path("tool", Some(OsStr::new(""))));
+        assert!(!command_exists_in_path(
+            "tool",
+            Some(OsStr::new(&only_empty))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_exists_in_path_ignores_non_executable_files_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+
+        let non_exec = bin.join("plain-file");
+        fs::write(&non_exec, b"not executable\n").unwrap();
+        set_unix_mode(&non_exec, 0o644);
+
+        let path_var = env::join_paths([bin.as_path()]).unwrap();
+        assert!(!command_exists_in_path(
+            "plain-file",
+            Some(path_var.as_os_str())
+        ));
+        assert!(!command_exists_in_path(
+            non_exec.to_str().unwrap(),
+            Some(path_var.as_os_str())
+        ));
     }
 }

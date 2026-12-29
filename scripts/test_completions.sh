@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+cli="${1:-${CLI_BIN:-target/debug/onomedit-cli}}"
+if [[ ! -x "$cli" ]]; then
+    echo "CLI binary not found or not executable: $cli" >&2
+    exit 1
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 export XDG_CONFIG_HOME="$tmp" HOME="$tmp"
-cli=target/debug/onomedit-cli
 "$cli" completion bash > "$tmp/onomedit.bash"
 "$cli" completion zsh > "$tmp/_onomedit"
 "$cli" completion fish > "$tmp/onomedit.fish"

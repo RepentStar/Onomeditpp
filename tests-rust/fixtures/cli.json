@@ -274,7 +274,7 @@
       "args": ["completion"],
       "exit_code": 2,
       "stderr_len": 108,
-      "stderr_fnv1a64": "9b4794978699e7df",
+      "stderr_fnv1a64": "3a60bdcef375afb3",
       "stderr_windows_len": 110,
       "stderr_windows_fnv1a64": "7cace7e1599c29d1"
     },

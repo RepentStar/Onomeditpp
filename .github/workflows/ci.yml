@@ -48,8 +48,14 @@ jobs:
       - run: cargo clippy --workspace --locked --no-default-features --all-targets -- -D warnings
       - run: cargo test --locked -p onomedit-core
       - run: cargo test --locked -p onomedit-platform
-      - run: cargo test --locked -p onomedit --no-default-features --test cli_compatibility absolute_cli
-      - run: cargo test --locked -p onomedit --no-default-features --test cli_compatibility partial_restore_only
+      - name: Run full CLI unit and compatibility tests (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --locked -p onomedit --no-default-features --lib --test cli_compatibility
+      - name: Run targeted CLI compatibility tests (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --locked -p onomedit --no-default-features --test cli_compatibility absolute_cli
+          cargo test --locked -p onomedit --no-default-features --test cli_compatibility partial_restore_only
       - name: Check both command names in Bash, Zsh and Fish
         if: runner.os == 'Linux'
         run: |

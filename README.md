@@ -27,7 +27,14 @@
 | [onomedit-cli.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli.exe) | 命令行和脚本，无 GUI 依赖 | `.\onomedit-cli.exe version` |
 | [onomedit-gui.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-gui.exe) | 只用图形界面 | 双击启动，无控制台 |
 
-三个文件任选一个，无需改名、配置 `PATH` 或安装 Python。若提示缺少 `VCRUNTIME140.dll`，请安装微软官方的 [Visual C++ v14 x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe)。图形界面还需要支持 OpenGL 2.0 或更高版本的显卡驱动
+| Linux CLI 下载 | 适用场景 | 启动方式 |
+| --- | --- | --- |
+| [onomedit-cli-linux-x86_64.tar.gz](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli-linux-x86_64.tar.gz) | Linux x86_64 静态纯 CLI，无 glibc 依赖 | `tar -xzf onomedit-cli-linux-x86_64.tar.gz && ./onomedit-cli version` |
+| [onomedit-cli-linux-aarch64.tar.gz](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli-linux-aarch64.tar.gz) | Linux ARM64 静态纯 CLI，无 glibc 依赖 | `tar -xzf onomedit-cli-linux-aarch64.tar.gz && ./onomedit-cli version` |
+
+Windows 三个文件任选一个，无需改名、配置 `PATH` 或安装 Python。若提示缺少 `VCRUNTIME140.dll`，请安装微软官方的 [Visual C++ v14 x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe)。图形界面还需要支持 OpenGL 2.0 或更高版本的显卡驱动
+
+Linux 提供 musl 静态链接的纯 CLI 归档（无 glibc 依赖），解压后保留可执行权限并附带 `LICENSE`，不包含 `gui` 子命令；如需在 Linux 上使用图形界面，请参见[开发与打包](docs/development.md)从源码构建
 
 ## 快速上手
 

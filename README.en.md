@@ -27,7 +27,14 @@ The demo uses the `onomedit` command from the full build
 | [onomedit-cli.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli.exe) | Terminal and scripts, no GUI dependencies | `.\onomedit-cli.exe version` |
 | [onomedit-gui.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-gui.exe) | GUI only | Double-click to launch without a console |
 
-Download one file and keep its name. You can run it without installing Python or changing `PATH`. If Windows reports a missing `VCRUNTIME140.dll`, install Microsoft's [Visual C++ v14 x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe). The GUI also requires a graphics driver with OpenGL 2.0 or later.
+| Linux CLI archive | Use it for | Launch |
+| --- | --- | --- |
+| [onomedit-cli-linux-x86_64.tar.gz](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli-linux-x86_64.tar.gz) | Linux x86_64 static CLI-only (musl, no glibc dependency) | `tar -xzf onomedit-cli-linux-x86_64.tar.gz && ./onomedit-cli version` |
+| [onomedit-cli-linux-aarch64.tar.gz](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli-linux-aarch64.tar.gz) | Linux ARM64 static CLI-only (musl, no glibc dependency) | `tar -xzf onomedit-cli-linux-aarch64.tar.gz && ./onomedit-cli version` |
+
+For Windows, download one file and keep its name. You can run it without installing Python or changing `PATH`. If Windows reports a missing `VCRUNTIME140.dll`, install Microsoft's [Visual C++ v14 x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe). The GUI also requires a graphics driver with OpenGL 2.0 or later.
+
+The Linux packages are static musl CLI-only archives with no glibc dependency; each archive preserves executable permissions, includes `LICENSE`, and does not include the `gui` subcommand. To run the GUI on Linux, build from source per the [development guide](docs/development.md).
 
 ## Quick start
 

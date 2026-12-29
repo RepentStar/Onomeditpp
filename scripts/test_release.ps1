@@ -99,19 +99,83 @@ try {
     if (-not $notes.Contains('- second') -or $notes.Contains('- test') -or $notes.Contains('/latest/')) {
         throw "Wrong changelog section: $notes"
     }
+    if (-not $notes.Contains('Get-FileHash') -or -not $notes.Contains('sha256sum -c SHA256SUMS.txt --ignore-missing')) {
+        throw "Missing checksum instructions in release notes: $notes"
+    }
     Assert-Failure { & "$PSScriptRoot/release-notes.ps1" -Version $current -Repository 'owner/repo' -Changelog $changelog } 'changelog entry'
+
     $assets = "$PSScriptRoot/release-assets.ps1"
-    foreach ($name in 'onomedit.exe','onomedit-cli.exe','onomedit-gui.exe','SHA256SUMS.txt') {
+    $windowsAssets = 'onomedit.exe','onomedit-cli.exe','onomedit-gui.exe'
+    $linuxAssets = 'onomedit-cli-linux-x86_64.tar.gz','onomedit-cli-linux-aarch64.tar.gz'
+    $allAssets = $windowsAssets + $linuxAssets
+    foreach ($name in $allAssets + @('SHA256SUMS.txt')) {
         if (-not $notes.Contains("/releases/download/vR$target/$name")) { throw "Missing link to $name" }
         if ($name -ne 'SHA256SUMS.txt') { [IO.File]::WriteAllText((Join-Path $root $name), $name) }
     }
+
+    # Test -Platform Windows
+    & $assets -Directory $root -Platform Windows -ManifestName SHA256SUMS-windows.txt -WriteChecksums
+    & $assets -Directory $root -Platform Windows -ManifestName SHA256SUMS-windows.txt
+    if (@(Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS-windows.txt')).Count -ne 3) {
+        throw 'Expected 3 entries in SHA256SUMS-windows.txt'
+    }
+    Assert-Failure { & $assets -Directory $root -Platform All -ManifestName SHA256SUMS-windows.txt } 'does not match'
+
+    # Test -Platform Linux
+    & $assets -Directory $root -Platform Linux -ManifestName SHA256SUMS-linux.txt -WriteChecksums
+    & $assets -Directory $root -Platform Linux -ManifestName SHA256SUMS-linux.txt
+    if (@(Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS-linux.txt')).Count -ne 2) {
+        throw 'Expected 2 entries in SHA256SUMS-linux.txt'
+    }
+    Assert-Failure { & $assets -Directory $root -Platform Windows -ManifestName SHA256SUMS-linux.txt } 'does not match'
+
+    # Test -Platform All (default)
     & $assets -Directory $root -WriteChecksums
     & $assets -Directory $root
-    $sample = Join-Path $root 'onomedit.exe'
-    [IO.File]::AppendAllText($sample, 'changed')
-    Assert-Failure { & $assets -Directory $root } 'does not match'
-    Remove-Item -LiteralPath $sample
-    Assert-Failure { & $assets -Directory $root -WriteChecksums } 'Missing or empty'
+    $manifestPath = Join-Path $root 'SHA256SUMS.txt'
+    $manifestBytes = [IO.File]::ReadAllBytes($manifestPath)
+    if ($manifestBytes.Length -ge 3 -and $manifestBytes[0] -eq 0xEF -and $manifestBytes[1] -eq 0xBB -and $manifestBytes[2] -eq 0xBF) {
+        throw 'SHA256SUMS.txt must not have UTF-8 BOM'
+    }
+    if ($manifestBytes -contains [byte]13) {
+        throw 'SHA256SUMS.txt must use LF line endings'
+    }
+    $manifestLines = @(Get-Content -LiteralPath $manifestPath)
+    if ($manifestLines.Count -ne 5) { throw "Expected 5 entries in SHA256SUMS.txt, got $($manifestLines.Count)" }
+    for ($i = 0; $i -lt $allAssets.Count; $i++) {
+        if (-not $manifestLines[$i].EndsWith("  $($allAssets[$i])")) {
+            throw "Unexpected order at index ${i}: $($manifestLines[$i])"
+        }
+    }
+
+    # Reject mismatched count (extra line)
+    [IO.File]::AppendAllText($manifestPath, "0000000000000000000000000000000000000000000000000000000000000000  extra.bin`n")
+    Assert-Failure { & $assets -Directory $root -Platform All } 'does not match'
+    & $assets -Directory $root -Platform All -WriteChecksums
+
+    # Reject modified file (Windows and Linux)
+    $winSample = Join-Path $root 'onomedit.exe'
+    [IO.File]::AppendAllText($winSample, 'changed')
+    Assert-Failure { & $assets -Directory $root -Platform All } 'does not match'
+    Assert-Failure { & $assets -Directory $root -Platform Windows -ManifestName SHA256SUMS-windows.txt } 'does not match'
+    [IO.File]::WriteAllText($winSample, 'onomedit.exe')
+
+    $linuxSample = Join-Path $root 'onomedit-cli-linux-aarch64.tar.gz'
+    [IO.File]::AppendAllText($linuxSample, 'changed')
+    Assert-Failure { & $assets -Directory $root -Platform All } 'does not match'
+    Assert-Failure { & $assets -Directory $root -Platform Linux -ManifestName SHA256SUMS-linux.txt } 'does not match'
+    [IO.File]::WriteAllText($linuxSample, 'onomedit-cli-linux-aarch64.tar.gz')
+
+    # Reject empty and missing files
+    [IO.File]::WriteAllText($linuxSample, '')
+    Assert-Failure { & $assets -Directory $root -Platform Linux -WriteChecksums } 'Missing or empty'
+    Remove-Item -LiteralPath $linuxSample
+    Assert-Failure { & $assets -Directory $root -Platform Linux -WriteChecksums } 'Missing or empty'
+    Assert-Failure { & $assets -Directory $root -Platform All -WriteChecksums } 'Missing or empty'
+
+    Remove-Item -LiteralPath $winSample
+    Assert-Failure { & $assets -Directory $root -Platform Windows -WriteChecksums } 'Missing or empty'
+
     Write-Host 'Release preparation, notes and checksum tests passed'
 }
 finally {

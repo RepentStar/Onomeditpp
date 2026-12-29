@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+use std::path::Path;
 use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, TextStyle};
@@ -443,53 +445,192 @@ pub(crate) fn load_logo_texture(context: &egui::Context) -> Option<egui::Texture
     Some(context.load_texture("onomedit_logo", image, egui::TextureOptions::LINEAR))
 }
 
-fn system_font_candidates() -> Vec<PathBuf> {
-    if cfg!(windows) {
-        vec![
-            PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
-            PathBuf::from(r"C:\Windows\Fonts\msyh.ttf"),
-            PathBuf::from(r"C:\Windows\Fonts\simhei.ttf"),
-            PathBuf::from(r"C:\Windows\Fonts\simsun.ttc"),
-        ]
-    } else if cfg!(target_os = "macos") {
-        vec![
-            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-            PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"),
-            PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
-            PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
-            PathBuf::from("/System/Library/Fonts/Supplemental/Songti.ttc"),
-            PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
-            PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
-            PathBuf::from("/Library/Fonts/NotoSansCJK-Regular.ttc"),
-        ]
-    } else {
-        vec![
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"),
-            PathBuf::from(
-                "/usr/share/fonts/google-noto-sans-cjk-ttc-fonts/NotoSansCJK-Regular.ttc",
-            ),
-            PathBuf::from("/usr/share/fonts/noto/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf"),
-            PathBuf::from("/usr/share/fonts/opentype/source-han-sans/SourceHanSansCN-Regular.otf"),
-            PathBuf::from("/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc"),
-            PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
-            PathBuf::from("/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc"),
-            PathBuf::from("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc"),
-            PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
-            PathBuf::from("/usr/share/fonts/truetype/arphic/uming.ttc"),
-        ]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn has_fc_list_entries(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| !line.trim().trim_end_matches(':').trim().is_empty())
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn is_supported_font_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("ttf")
+                || ext.eq_ignore_ascii_case("otf")
+                || ext.eq_ignore_ascii_case("ttc")
+        })
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn parse_fc_match_path(output: &str) -> Option<PathBuf> {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| is_supported_font_path(path))
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn linux_user_font_candidates(home: &Path) -> Vec<PathBuf> {
+    let user_fonts = home.join(".local/share/fonts");
+    vec![
+        user_fonts.join("NotoSansCJK-Regular.ttc"),
+        user_fonts.join("NotoSansCJKsc-Regular.otf"),
+        user_fonts.join("NotoSansSC-Regular.otf"),
+        user_fonts.join("NotoSansSC-Regular.ttf"),
+        user_fonts.join("SourceHanSansCN-Regular.otf"),
+        user_fonts.join("wqy-zenhei.ttc"),
+        user_fonts.join("wqy-microhei.ttc"),
+    ]
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn discover_fontconfig_cjk_font() -> Option<PathBuf> {
+    use std::process::Stdio;
+
+    let list_output = match std::process::Command::new("fc-list")
+        .args([":lang=zh:outline=true", "file"])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            onomedit_core::debug_event!(
+                "gui.theme",
+                "fontconfig fc_list unavailable error={}",
+                error
+            );
+            return None;
+        }
+    };
+    if !list_output.status.success() {
+        onomedit_core::debug_event!(
+            "gui.theme",
+            "fontconfig fc_list status={:?}",
+            list_output.status.code()
+        );
+        return None;
     }
+    let list_stdout = String::from_utf8_lossy(&list_output.stdout);
+    if !has_fc_list_entries(&list_stdout) {
+        onomedit_core::debug_event!("gui.theme", "fontconfig fc_list zh_outline_entries=0");
+        return None;
+    }
+    for pattern in [
+        "sans-serif:lang=zh-cn:outline=true",
+        ":lang=zh:outline=true",
+    ] {
+        let Ok(match_output) = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", pattern])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !match_output.status.success() {
+            continue;
+        }
+        let match_stdout = String::from_utf8_lossy(&match_output.stdout);
+        if let Some(path) = parse_fc_match_path(&match_stdout)
+            && path.is_file()
+        {
+            onomedit_core::debug_event!(
+                "gui.theme",
+                "fontconfig matched pattern={:?} path={}",
+                pattern,
+                path.display()
+            );
+            return Some(path);
+        }
+    }
+    onomedit_core::debug_event!("gui.theme", "fontconfig fc_match not_found");
+    None
+}
+
+#[cfg(windows)]
+fn system_font_candidates() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
+        PathBuf::from(r"C:\Windows\Fonts\msyh.ttf"),
+        PathBuf::from(r"C:\Windows\Fonts\simhei.ttf"),
+        PathBuf::from(r"C:\Windows\Fonts\simsun.ttc"),
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn system_font_candidates() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+        PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"),
+        PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
+        PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+        PathBuf::from("/System/Library/Fonts/Supplemental/Songti.ttc"),
+        PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+        PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
+        PathBuf::from("/Library/Fonts/NotoSansCJK-Regular.ttc"),
+    ]
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_font_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        candidates.extend(linux_user_font_candidates(Path::new(&home)));
+    }
+    candidates.extend([
+        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf"),
+        PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf"),
+        PathBuf::from("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/usr/share/fonts/google-noto-cjk/NotoSansCJKsc-Regular.otf"),
+        PathBuf::from("/usr/share/fonts/google-noto-sans-cjk-ttc-fonts/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/usr/share/fonts/noto/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf"),
+        PathBuf::from("/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf"),
+        PathBuf::from("/usr/share/fonts/opentype/source-han-sans/SourceHanSansCN-Regular.otf"),
+        PathBuf::from("/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc"),
+        PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+        PathBuf::from("/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc"),
+        PathBuf::from("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc"),
+        PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+        PathBuf::from("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"),
+        PathBuf::from("/usr/share/fonts/droid/DroidSansFallbackFull.ttf"),
+        PathBuf::from("/usr/share/fonts/truetype/arphic/uming.ttc"),
+    ]);
+    candidates
+}
+
+fn load_system_font() -> Option<(&'static str, PathBuf, Vec<u8>)> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(path) = discover_fontconfig_cjk_font()
+        && let Ok(bytes) = fs::read(&path)
+    {
+        return Some(("fontconfig", path, bytes));
+    }
+    system_font_candidates().into_iter().find_map(|path| {
+        let bytes = fs::read(&path).ok()?;
+        Some(("fallback", path, bytes))
+    })
 }
 
 pub(crate) fn install_system_font(context: &egui::Context) {
-    let Some(bytes) = system_font_candidates()
-        .into_iter()
-        .find_map(|path| fs::read(path).ok())
-    else {
+    let Some((source, path, bytes)) = load_system_font() else {
+        onomedit_core::debug_event!("gui.theme", "system_font status=not_found");
         return;
     };
+    onomedit_core::debug_event!(
+        "gui.theme",
+        "system_font status=loaded source={} path={} bytes={}",
+        source,
+        path.display(),
+        bytes.len()
+    );
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "onomedit_cjk".to_owned(),

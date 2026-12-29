@@ -60,3 +60,22 @@ pwsh -NoProfile -File scripts/e2e_release.ps1
 三个程序位于 `target\release\`。测试脚本使用临时目录、独立配置和模拟编辑器，检查改名、预览、冲突处理和恢复。纯 GUI 版只检查 Windows 子系统和程序资源，界面交互需要手动验证
 
 准备 Windows 完整版的社区分发时，按 [WinGet 清单与验收](winget.md) 核对公开发行文件、生成清单并在隔离环境验证升级和卸载
+
+## Linux 静态 CLI 本地构建与验收
+
+在 Linux 上可使用 musl 目标构建无 glibc 依赖的纯 CLI 静态归档（Debian/Ubuntu 需先安装 `musl-tools`，补全验收需要 `zsh` 和 `fish`）：
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+  cargo build --locked --release --target x86_64-unknown-linux-musl -p onomedit --no-default-features --bin onomedit-cli
+mkdir -p dist stage
+cp target/x86_64-unknown-linux-musl/release/onomedit-cli stage/onomedit-cli
+chmod 0755 stage/onomedit-cli
+cp LICENSE stage/LICENSE
+chmod 0644 stage/LICENSE
+tar --sort=name --owner=0 --group=0 --numeric-owner -czf dist/onomedit-cli-linux-x86_64.tar.gz -C stage onomedit-cli LICENSE
+EXPECT_STATIC=1 bash scripts/e2e_release_unix.sh dist/onomedit-cli-linux-x86_64.tar.gz
+```
+
+`EXPECT_STATIC=1` 会检查可执行文件确为静态链接，验收脚本还会验证归档权限与 `LICENSE`、`onomedit-cli gui` 报错退出、隔离配置下的中英文改名/模板/冲突/绝对路径/恢复以及 bash、zsh、fish 补全。构建 ARM64 归档时将目标和文件名分别替换为 `aarch64-unknown-linux-musl` 与 `onomedit-cli-linux-aarch64.tar.gz`

@@ -28,6 +28,7 @@ impl OnomeditApp {
         let mut save_requested = false;
         let mut cancel_requested = false;
         let mut reset_requested = false;
+        let mut dialog_hint: Option<String> = None;
 
         // Header bar
         theme::card_frame(palette).show(ui, |ui| {
@@ -95,13 +96,20 @@ impl OnomeditApp {
                                         egui::TextEdit::singleline(&mut draft.config.editor)
                                             .desired_width(input_width),
                                     );
-                                    if ui.button(language.text("浏览…")).clicked()
-                                        && let Some(path) = rfd::FileDialog::new().pick_file()
-                                    {
-                                        draft.config.editor = format_editor_path(&path);
+                                    if ui.button(language.text("浏览…")).clicked() {
+                                        if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                            draft.config.editor = format_editor_path(&path);
+                                        } else if let Some(hint) =
+                                            super::diagnose_empty_file_dialog(
+                                                "settings_browse_editor",
+                                                language,
+                                            )
+                                        {
+                                            dialog_hint = Some(hint);
+                                        }
                                     }
                                     if ui.button(language.text("自动探测")).clicked() {
-                                        let detected = config::detect_default_editor();
+                                        let detected = detect_gui_editor();
                                         if !detected.is_empty() {
                                             draft.config.editor = detected;
                                         }
@@ -366,7 +374,95 @@ impl OnomeditApp {
                     };
                 }
             }
+        } else if let Some(hint) = dialog_hint {
+            self.status = hint;
         }
+    }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+const LINUX_GUI_EDITOR_CANDIDATES: &[(&str, &str)] = &[
+    ("code", "code -w"),
+    ("codium", "codium -w"),
+    ("subl", "subl -w"),
+    ("kate", "kate"),
+    ("gnome-text-editor", "gnome-text-editor"),
+    ("gedit", "gedit"),
+    ("mousepad", "mousepad"),
+    ("xed", "xed"),
+    ("pluma", "pluma"),
+    ("geany", "geany"),
+];
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn select_gui_editor_from_candidates<F>(
+    visual: Option<&str>,
+    editor: Option<&str>,
+    mut command_exists: F,
+    fallback: impl FnOnce() -> String,
+) -> String
+where
+    F: FnMut(&str) -> bool,
+{
+    for env_value in [visual, editor].into_iter().flatten() {
+        let trimmed = env_value.trim();
+        if !trimmed.is_empty() && !super::is_terminal_only_editor(trimmed) {
+            return trimmed.to_owned();
+        }
+    }
+    for (binary, command) in LINUX_GUI_EDITOR_CANDIDATES {
+        if command_exists(binary) {
+            return (*command).to_owned();
+        }
+    }
+    fallback()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn command_exists_in_path(command: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
+    if command.is_empty() {
+        return false;
+    }
+    if command.contains('/') {
+        return is_executable_file(Path::new(command));
+    }
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    std::env::split_paths(path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| is_executable_file(&dir.join(command)))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+pub(crate) fn detect_gui_editor() -> String {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let visual = std::env::var("VISUAL").ok();
+        let editor = std::env::var("EDITOR").ok();
+        let path_var = std::env::var_os("PATH");
+        let detected = select_gui_editor_from_candidates(
+            visual.as_deref(),
+            editor.as_deref(),
+            |binary| command_exists_in_path(binary, path_var.as_deref()),
+            config::detect_default_editor,
+        );
+        onomedit_core::debug_event!(
+            "gui.settings",
+            "detect_gui_editor platform=linux result={:?}",
+            detected
+        );
+        detected
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        config::detect_default_editor()
     }
 }
 
