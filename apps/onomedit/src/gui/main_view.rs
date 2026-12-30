@@ -545,77 +545,102 @@ impl OnomeditApp {
             6.0,
         );
 
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(dashed_rect.shrink(16.0)),
-            |ui| {
-                ui.vertical_centered(|ui| {
-                    let top_pad = ((dashed_rect.height() - 155.0) * 0.45).max(8.0);
-                    ui.add_space(top_pad);
-                    let (icon_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::hover());
-                    paint_icon(
-                        ui.painter(),
-                        icon_rect,
-                        Icon::UploadDrop,
-                        palette.accent,
-                        2.2,
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(language.text("拖入文件/文件夹，或使用上方按钮添加"))
-                            .size(15.0)
-                            .color(palette.text_primary)
-                            .strong(),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(language.text(
-                            "支持在外部编辑器或内置编辑器中批量修改名称、应用规则与安全恢复",
-                        ))
-                        .color(palette.text_muted)
-                        .small(),
-                    );
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        let buttons_width = 252.0;
-                        let left_pad = ((ui.available_width() - buttons_width) * 0.5).max(0.0);
-                        ui.add_space(left_pad);
-                        if theme::primary_button(ui, palette, language.text("添加文件…")).clicked()
-                        {
-                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                                onomedit_core::debug_event!(
-                                    "gui.action",
-                                    "add_files picked={}",
-                                    paths.len()
-                                );
-                                self.add_paths_async(context, paths);
-                            } else if let Some(hint) =
-                                super::diagnose_empty_file_dialog("empty_add_files", language)
-                            {
-                                self.status = hint;
-                            }
-                        }
-                        if ui.button(language.text("添加文件夹…")).clicked() {
-                            if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                                onomedit_core::debug_event!(
-                                    "gui.action",
-                                    "add_folder path={}",
-                                    path.display()
-                                );
-                                self.add_paths_async(context, [path]);
-                            } else if let Some(hint) =
-                                super::diagnose_empty_file_dialog("empty_add_folder", language)
-                            {
-                                self.status = hint;
-                            }
-                        }
-                        if ui.button(language.text("从剪贴板")).clicked() {
-                            self.start_clipboard_read(context);
-                        }
-                    });
-                });
-            },
+        let title = RichText::new(language.text("拖入文件/文件夹，或使用上方按钮添加"))
+            .size(15.0)
+            .color(palette.text_primary)
+            .strong();
+        let hint = RichText::new(
+            language.text("支持在外部编辑器或内置编辑器中批量修改名称、应用规则与安全恢复"),
+        )
+        .color(palette.text_muted)
+        .small();
+        let buttons = |ui: &mut egui::Ui| {
+            [
+                theme::primary_button(ui, palette, language.text("添加文件…")),
+                ui.button(language.text("添加文件夹…")),
+                ui.button(language.text("从剪贴板")),
+            ]
+        };
+
+        // Reserve the measured button row first, then fit the optional content above it.
+        let inner = dashed_rect.shrink(10.0);
+        let mut measure = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .sizing_pass()
+                .invisible(),
         );
+        let gap = ui.spacing().item_spacing.y;
+        let row = measure.horizontal(buttons).response.rect.size();
+        let title_height = measure.label(title.clone()).rect.height() + gap;
+        let hint_height = measure.label(hint.clone()).rect.height() + gap;
+        let mut height = row.y;
+        let show_title = height + title_height <= inner.height();
+        if show_title {
+            height += title_height;
+        }
+        let show_hint = show_title && height + hint_height <= inner.height();
+        if show_hint {
+            height += hint_height;
+        }
+        let icon_size = (inner.height() - height - gap).min(38.0);
+        if icon_size >= 20.0 {
+            height += icon_size + gap;
+        }
+
+        let mut content = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+        );
+        content.add_space((inner.height() - height).max(0.0) * 0.5);
+        if icon_size >= 20.0 {
+            let (rect, _) =
+                content.allocate_exact_size(Vec2::splat(icon_size), egui::Sense::hover());
+            paint_icon(
+                content.painter(),
+                rect,
+                Icon::UploadDrop,
+                palette.accent,
+                2.2,
+            );
+        }
+        if show_title {
+            content.label(title);
+        }
+        if show_hint {
+            content.label(hint);
+        }
+        let [files, folder, clipboard] = content
+            .allocate_ui_with_layout(
+                row,
+                egui::Layout::left_to_right(egui::Align::Center),
+                buttons,
+            )
+            .inner;
+        if files.clicked() {
+            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                onomedit_core::debug_event!("gui.action", "add_files picked={}", paths.len());
+                self.add_paths_async(context, paths);
+            } else if let Some(hint) =
+                super::diagnose_empty_file_dialog("empty_add_files", language)
+            {
+                self.status = hint;
+            }
+        }
+        if folder.clicked() {
+            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                onomedit_core::debug_event!("gui.action", "add_folder path={}", path.display());
+                self.add_paths_async(context, [path]);
+            } else if let Some(hint) =
+                super::diagnose_empty_file_dialog("empty_add_folder", language)
+            {
+                self.status = hint;
+            }
+        }
+        if clipboard.clicked() {
+            self.start_clipboard_read(context);
+        }
     }
 
     pub(crate) fn show_drag_overlay(&self, context: &egui::Context, palette: &Palette) {

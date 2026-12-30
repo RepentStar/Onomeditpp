@@ -38,6 +38,7 @@ use super::restore_failure;
 fn test_app() -> OnomeditApp {
     let (sender, receiver) = mpsc::channel();
     OnomeditApp {
+        window: Default::default(),
         config: Config {
             exit_after: true,
             ..Config::default()
@@ -2554,6 +2555,120 @@ fn apply_theme_syncs_native_viewport_title_bar_theme() {
             ),
             "expected SetTheme({expected:?}) in viewport commands: {commands:?}"
         );
+    }
+}
+
+fn render_empty_main(language: Language, screen: egui::Rect) -> egui::FullOutput {
+    use eframe::App;
+
+    let mut app = test_app();
+    app.busy = false;
+    app.config.language = language.code().into();
+    let context = egui::Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut render = || {
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.5);
+        context.run(input, |ctx| app.update(ctx, &mut frame))
+    };
+    let _ = render();
+    render()
+}
+
+#[test]
+fn empty_dropzone_keeps_all_three_buttons_inside_border() {
+    use egui::epaint::Shape;
+
+    for language in ALL_LANGUAGES {
+        for size in [
+            [1020.0, 574.0],
+            [1020.0, 538.0],
+            [760.0, 520.0],
+            [1020.0, 690.0],
+        ] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+            let output = render_empty_main(language, screen);
+            let rects: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Rect(rect) => Some(rect.rect),
+                    _ => None,
+                })
+                .collect();
+            // The dashed stroke follows the filled drop zone's outer rectangle.
+            let border = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Rect(rect)
+                        if rect.corner_radius == egui::CornerRadius::same(12)
+                            && rect.rect.width() > screen.width() * 0.8 =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .expect("empty drop zone");
+            for label in ["添加文件…", "添加文件夹…", "从剪贴板"].map(|s| language.text(s))
+            {
+                let center = output
+                    .shapes
+                    .iter()
+                    .rev()
+                    .find_map(|shape| match &shape.shape {
+                        Shape::Text(text) if text.galley.job.text == label => {
+                            Some(text.pos + text.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let button = rects
+                    .iter()
+                    .filter(|rect| rect.contains(center))
+                    .min_by(|a, b| a.area().total_cmp(&b.area()))
+                    .unwrap();
+                assert!(
+                    border.shrink(5.0).contains_rect(*button),
+                    "{size:?} {label}: {button:?}, border {border:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_window_keeps_main_actions_visible_in_both_languages() {
+    // 1080p at 150% with room for the taskbar and window decorations.
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1020.0, 538.0));
+    for language in ALL_LANGUAGES {
+        let output = render_empty_main(language, screen);
+        for action in [
+            "开始（打开编辑器）",
+            "内置编辑",
+            "直接应用规则（跳过编辑器）",
+            "预览（进入重命名确认）",
+        ] {
+            let label = language.text(action);
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    let egui::epaint::Shape::Text(text) = &shape.shape else {
+                        return false;
+                    };
+                    let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    text.galley.job.text == label
+                        && screen.intersect(shape.clip_rect).contains_rect(bounds)
+                }),
+                "missing or clipped action: {label}"
+            );
+        }
     }
 }
 

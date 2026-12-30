@@ -8,6 +8,7 @@ mod rules_view;
 mod settings_view;
 mod state;
 mod theme;
+mod window;
 
 #[cfg(test)]
 mod tests;
@@ -66,16 +67,15 @@ pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(mini_view::FULL_DEFAULT_SIZE)
-            .with_min_inner_size([340.0, 340.0])
+            .with_min_inner_size(window::MIN_SIZE)
             .with_icon(icon),
+        centered: true,
+        #[cfg(windows)]
+        window_builder: Some(Box::new(window::initial_viewport)),
         ..eframe::NativeOptions::default()
     };
     let title = language.text(WINDOW_TITLE);
-    onomedit_core::debug_event!(
-        "gui.lifecycle",
-        "viewport_launch title={:?} size=1020x690",
-        title
-    );
+    onomedit_core::debug_event!("gui.lifecycle", "viewport_launch title={:?}", title);
     let result = eframe::run_native(
         title,
         options,
@@ -91,6 +91,7 @@ pub fn run() -> eframe::Result<()> {
 }
 
 pub(crate) struct OnomeditApp {
+    window: window::WindowSizing,
     pub(crate) config: Config,
     pub(crate) raw_paths: Vec<PathBuf>,
     pub(crate) shown_paths: Vec<PathBuf>,
@@ -144,6 +145,7 @@ impl OnomeditApp {
         let status = initial_status(language, debug_init_warning.as_deref());
         let (sender, receiver) = mpsc::channel();
         Self {
+            window: window::WindowSizing::default(),
             path_type: config.path_type,
             expand_subdirs: config.expand_subdirs,
             depth: config.subdirs_depth,
@@ -1720,11 +1722,7 @@ impl OnomeditApp {
                                     )
                                     .clicked()
                                     {
-                                        context.send_viewport_cmd(
-                                            egui::ViewportCommand::InnerSize(Vec2::from(
-                                                mini_view::FULL_DEFAULT_SIZE,
-                                            )),
-                                        );
+                                        self.window.resize(context, mini_view::FULL_DEFAULT_SIZE);
                                     }
 
                                     // Theme toggle
@@ -1772,11 +1770,8 @@ impl OnomeditApp {
                                                 .button(language.text("恢复标准窗口大小"))
                                                 .clicked()
                                             {
-                                                context.send_viewport_cmd(
-                                                    egui::ViewportCommand::InnerSize(Vec2::from(
-                                                        mini_view::FULL_DEFAULT_SIZE,
-                                                    )),
-                                                );
+                                                self.window
+                                                    .resize(context, mini_view::FULL_DEFAULT_SIZE);
                                                 ui.close();
                                             }
                                         });
@@ -1862,11 +1857,7 @@ impl OnomeditApp {
                                     )
                                     .clicked()
                                     {
-                                        context.send_viewport_cmd(
-                                            egui::ViewportCommand::InnerSize(Vec2::from(
-                                                mini_view::MINI_DEFAULT_SIZE,
-                                            )),
-                                        );
+                                        self.window.resize(context, mini_view::MINI_DEFAULT_SIZE);
                                     }
 
                                     if ui.button(language.text("恢复上次")).clicked() {
@@ -1939,6 +1930,7 @@ fn nav_tab(ui: &mut egui::Ui, palette: &Palette, label: &str, active: bool) -> e
 
 impl eframe::App for OnomeditApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.window.update(context);
         if let Some(mode) = self.pending_titlebar_refresh.take()
             && !theme::refresh_windows_titlebar(mode)
         {
