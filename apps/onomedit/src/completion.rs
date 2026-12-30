@@ -50,9 +50,13 @@ _onomedit()
     if [ "$sub_cword" -eq 0 ]; then
         comps="@@COMMANDS@@ --debug"
     else
-        local arg1="" arg2="" pos_count=0
+        local arg1="" arg2="" pos_count=0 favorites=0
         for (( i = cmd_idx + 1; i < COMP_CWORD; i++ )); do
             if [ "${COMP_WORDS[i]}" = "--debug" ]; then
+                continue
+            fi
+            if [ "$cmd" = "preset" ] && [ "${COMP_WORDS[i]}" = "--favorites" ]; then
+                favorites=1
                 continue
             fi
             if [ "$pos_count" -eq 0 ]; then
@@ -69,7 +73,10 @@ _onomedit()
             ;;
 
         preset)
-            if [ "$pos_count" -eq 0 ]; then
+            if (( favorites )); then
+                comps="--debug"
+                if (( pos_count == 0 )); then comps="list --debug"; fi
+            elif [ "$pos_count" -eq 0 ]; then
                 comps="list show apply save favorite delete import export rollback --favorites --debug"
             else
                 case "$arg1" in
@@ -183,7 +190,7 @@ _onomedit() {
     local cmd="$words[cmd_idx]"
     local -a pos_words
     local i
-    local after_double_dash=0
+    local after_double_dash=0 favorites=0
     for (( i = cmd_idx + 1; i < CURRENT; i++ )); do
         if (( after_double_dash )); then
             pos_words+=("$words[i]")
@@ -196,7 +203,11 @@ _onomedit() {
         [[ "$words[i]" == "--debug" ]] && continue
         if [[ "$cmd" == "preset" ]]; then
             case "$words[i]" in
-                --favorites|--replace|--off|--yes|--favorite|--enabled-only|--overwrite|--preset=*|--description=*)
+                --favorites)
+                    favorites=1
+                    continue
+                    ;;
+                --replace|--off|--yes|--favorite|--enabled-only|--overwrite|--preset=*|--description=*)
                     continue
                     ;;
                 --preset|--description)
@@ -215,7 +226,7 @@ _onomedit() {
                 '--dry-run[预览不执行]' \
                 '--no-editor[跳过编辑器]' \
                 '--no-gitignore[包含 Git 忽略的路径]' \
-                '--absolute[使用绝对路径编辑（仅适用于 full）]' \
+                '--absolute[使用绝对路径编辑（默认启用 full）]' \
                 '--multi-tab[多标签编辑器]' \
                 '--reverse[反转顺序]' \
                 '(-r --recursive)'{-r,--recursive}'[递归匹配通配符]' \
@@ -240,7 +251,11 @@ _onomedit() {
                 'export:导出预设到 JSON 文件'
                 'rollback:回退到上一次预设备份'
             )
-            if (( ${#pos_words} == 0 )); then
+            if (( favorites )); then
+                preset_actions=('--debug:启用调试日志')
+                if (( ${#pos_words} == 0 )); then preset_actions+=('list:列出预设'); fi
+                _describe -t actions 'preset 操作' preset_actions
+            elif (( ${#pos_words} == 0 )); then
                 if [[ "$words[CURRENT]" == -* ]]; then
                     _arguments -s '--debug[启用调试日志]' '--favorites[仅显示收藏预设]'
                 else
@@ -393,9 +408,12 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
     }
     $cmd = if ($cmdIdx -le $prevIdx -and $cmds -contains $tokens[$cmdIdx]) { $tokens[$cmdIdx] } else { '' }
     $posArgs = @()
+    $favorites = $false
     if ($cmd -ne '') {
         for ($i = $cmdIdx + 1; $i -le $prevIdx; $i++) {
-            if ($tokens[$i] -ne '--debug') { $posArgs += $tokens[$i] }
+            if ($tokens[$i] -eq '--debug') { continue }
+            if ($cmd -eq 'preset' -and $tokens[$i] -eq '--favorites') { $favorites = $true; continue }
+            $posArgs += $tokens[$i]
         }
     }
 
@@ -443,7 +461,10 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
                 '--timeout','--depth','--sort-by','--exclude','--path-type','--preset','--debug'
         }
         'preset' {
-            if ($posArgs.Count -eq 0) {
+            if ($favorites) {
+                $candidates = @('--debug')
+                if ($posArgs.Count -eq 0) { $candidates += 'list' }
+            } elseif ($posArgs.Count -eq 0) {
                 $candidates = 'list','show','apply','save','favorite','delete','import','export','rollback','--favorites','--debug'
             } else {
                 switch ($posArgs[0]) {
@@ -508,7 +529,7 @@ complete -c onomedit -f -n '__fish_use_subcommand' -a 'version'
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l dry-run -d '--dry-run'
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l no-editor -d '--no-editor'
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l no-gitignore -d '包含 Git 忽略的路径'
-complete -c onomedit -n '__fish_seen_subcommand_from rename' -l absolute -d '使用绝对路径编辑（仅适用于 full）'
+complete -c onomedit -n '__fish_seen_subcommand_from rename' -l absolute -d '使用绝对路径编辑（默认启用 full）'
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l multi-tab -d '--multi-tab'
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l reverse -d '--reverse'
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l recursive -d '递归匹配通配符'
@@ -520,17 +541,20 @@ complete -c onomedit -n '__fish_seen_subcommand_from rename' -l timeout -r -d 't
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l depth -r -d 'depth'
 complete -c onomedit -n '__fish_seen_subcommand_from rename' -l preset -x -a '@@BUILTIN_PRESETS@@' -d '临时应用自动规则预设'
 
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and not __fish_seen_subcommand_from list show apply save favorite delete import export rollback' -l favorites -d '仅显示收藏预设'
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'list' -d '列出预设'
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'show' -d '查看预设详情'
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'apply' -d '应用预设到配置'
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'save' -d '保存当前规则为预设'
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'favorite' -d '收藏或取消收藏预设'
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'delete' -d '删除自定义预设'
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'import' -d '从 JSON 文件导入预设'
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'export' -d '导出预设到 JSON 文件'
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_is_nth_token 2' -a 'rollback' -d '回退到上一次预设备份'
-complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from list' -l favorites -d '仅显示收藏预设'
+set -l preset_pending '__fish_seen_subcommand_from preset; and not __fish_seen_subcommand_from list show apply save favorite delete import export rollback'
+set -l preset_unfiltered "$preset_pending; and not contains -- --favorites (commandline -opc)"
+complete -c onomedit -f -n "$preset_pending" -a 'list' -d '列出预设'
+complete -c onomedit -f -n "$preset_unfiltered" -l favorites -d '仅显示收藏预设'
+complete -c onomedit -f -n "$preset_unfiltered" -a 'show' -d '查看预设详情'
+complete -c onomedit -f -n "$preset_unfiltered" -a 'apply' -d '应用预设到配置'
+complete -c onomedit -f -n "$preset_unfiltered" -a 'save' -d '保存当前规则为预设'
+complete -c onomedit -f -n "$preset_unfiltered" -a 'favorite' -d '收藏或取消收藏预设'
+complete -c onomedit -f -n "$preset_unfiltered" -a 'delete' -d '删除自定义预设'
+complete -c onomedit -f -n "$preset_unfiltered" -a 'import' -d '从 JSON 文件导入预设'
+complete -c onomedit -f -n "$preset_unfiltered" -a 'export' -d '导出预设到 JSON 文件'
+complete -c onomedit -f -n "$preset_unfiltered" -a 'rollback' -d '回退到上一次预设备份'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from list; and not contains -- --favorites (commandline -opc)' -l favorites -d '仅显示收藏预设'
+complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and contains -- --favorites (commandline -opc)' -a '--debug' -d '启用调试日志'
 complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from show' -a '@@BUILTIN_PRESETS@@' -d '内置预设'
 complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from apply' -l replace -d '替换现有自动规则'
 complete -c onomedit -f -n '__fish_seen_subcommand_from preset; and __fish_seen_subcommand_from apply' -a '@@BUILTIN_PRESETS@@' -d '内置预设'
@@ -585,9 +609,12 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
     }
     $cmd = if ($cmdIdx -le $prevIdx -and $cmds -contains $tokens[$cmdIdx]) { $tokens[$cmdIdx] } else { '' }
     $posArgs = @()
+    $favorites = $false
     if ($cmd -ne '') {
         for ($i = $cmdIdx + 1; $i -le $prevIdx; $i++) {
-            if ($tokens[$i] -ne '--debug') { $posArgs += $tokens[$i] }
+            if ($tokens[$i] -eq '--debug') { continue }
+            if ($cmd -eq 'preset' -and $tokens[$i] -eq '--favorites') { $favorites = $true; continue }
+            $posArgs += $tokens[$i]
         }
     }
 
@@ -646,7 +673,7 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
         @{ name='--dry-run'; tip='预览不执行' }
         @{ name='--no-editor'; tip='跳过编辑器直接重命名' }
         @{ name='--no-gitignore'; tip='包含 Git 忽略的路径' }
-        @{ name='--absolute'; tip='使用绝对路径编辑（仅适用于 full）' }
+        @{ name='--absolute'; tip='使用绝对路径编辑（默认启用 full）' }
         @{ name='--multi-tab'; tip='多标签编辑器适配' }
         @{ name='--reverse'; tip='反转排序顺序' }
         @{ name='-r'; tip='递归匹配通配符' }
@@ -699,7 +726,10 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
         ''           { $candidates = $commands + @($debugOpt) }
         'rename'     { $candidates = $renameOpts }
         'preset'     {
-            if ($posArgs.Count -eq 0) {
+            if ($favorites) {
+                $candidates = @($debugOpt)
+                if ($posArgs.Count -eq 0) { $candidates += @{ name='list'; tip='列出预设' } }
+            } elseif ($posArgs.Count -eq 0) {
                 $candidates = @(
                     @{ name='list'; tip='列出预设' }
                     @{ name='show'; tip='查看预设详情' }
@@ -910,8 +940,8 @@ const EN_REPLACEMENTS: &[(&str, &str)] = &[
     ("预览不执行", "Preview without applying"),
     ("跳过编辑器", "Skip the editor"),
     (
-        "使用绝对路径编辑（仅适用于 full）",
-        "Edit absolute paths (requires full)",
+        "使用绝对路径编辑（默认启用 full）",
+        "Edit absolute paths (defaults to full)",
     ),
     ("多标签编辑器", "Multi-tab editor"),
     ("反转排序顺序", "Reverse sort order"),
@@ -1201,8 +1231,9 @@ mod tests {
             assert!(zsh.contains("_values 'shell' bash zsh pwsh fish psc"));
             assert!(zsh.contains("history_actions=("));
             assert!(zsh.contains("if [[ \"$cmd\" == \"preset\" ]]; then"));
+            assert!(zsh.contains("--favorites)\n                    favorites=1"));
             assert!(zsh.contains(
-                "--favorites|--replace|--off|--yes|--favorite|--enabled-only|--overwrite|--preset=*|--description=*)"
+                "--replace|--off|--yes|--favorite|--enabled-only|--overwrite|--preset=*|--description=*)"
             ));
             assert!(zsh.contains("--preset|--description)"));
         }
@@ -1224,6 +1255,57 @@ mod tests {
                     "{shell} ({language:?}) missing literal StartsWith prefix match"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn absolute_descriptions_are_consistent_across_shells() {
+        for (language, expected_desc) in [
+            (Language::ZhCn, "使用绝对路径编辑（默认启用 full）"),
+            (Language::EnUs, "Edit absolute paths (defaults to full)"),
+        ] {
+            for shell in ["zsh", "fish", "psc"] {
+                let script = generate_for_language(shell, language).unwrap();
+                assert!(
+                    script.contains(expected_desc),
+                    "{shell} ({language:?}) missing updated --absolute description"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preset_favorites_limits_completions_to_list_and_debug() {
+        let bash = generate_for_language("bash", Language::ZhCn).unwrap();
+        assert!(bash.contains(
+            "if [ \"$cmd\" = \"preset\" ] && [ \"${COMP_WORDS[i]}\" = \"--favorites\" ]; then"
+        ));
+        assert!(bash.contains("if (( pos_count == 0 )); then comps=\"list --debug\"; fi"));
+
+        let zsh = generate_for_language("zsh", Language::ZhCn).unwrap();
+        assert!(zsh.contains("preset_actions=('--debug:启用调试日志')"));
+        assert!(
+            zsh.contains("if (( ${#pos_words} == 0 )); then preset_actions+=('list:列出预设')")
+        );
+
+        let fish = generate_for_language("fish", Language::ZhCn).unwrap();
+        assert!(fish.contains(r#""$preset_pending" -a 'list'"#));
+        assert!(
+            fish.contains(
+                r#""$preset_pending; and not contains -- --favorites (commandline -opc)""#
+            )
+        );
+        assert!(fish.contains(r#""$preset_unfiltered" -l favorites"#));
+        assert!(fish.contains(r#""$preset_unfiltered" -a 'show'"#));
+
+        for shell in ["pwsh", "psc"] {
+            let script = generate_for_language(shell, Language::ZhCn).unwrap();
+            assert!(
+                script.contains(
+                    "if ($cmd -eq 'preset' -and $tokens[$i] -eq '--favorites') { $favorites = $true; continue }"
+                ),
+                "{shell} should skip --favorites for preset positional words"
+            );
         }
     }
 }

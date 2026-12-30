@@ -3764,6 +3764,10 @@ $cases = @(
     @{ name='rename_preset_opt'; line='onomedit rename --pr' },
     @{ name='rename_preset_val'; line='onomedit rename --preset ' },
     @{ name='preset_actions';    line='onomedit preset ' },
+    @{ name='preset_favorites';  line='onomedit preset --favorites ' },
+    @{ name='preset_list';       line='onomedit preset list ' },
+    @{ name='favorites_list';    line='onomedit preset --favorites list ' },
+    @{ name='list_favorites';    line='onomedit preset list --favorites ' },
     @{ name='preset_apply';      line='onomedit preset apply ' },
     @{ name='preset_save';       line='onomedit preset save --' },
     @{ name='preset_export_val'; line='onomedit preset export out.json --preset ' }
@@ -3802,10 +3806,27 @@ foreach ($case in $cases) {
                 && map["rename_preset_val"].contains("seq_suffix"),
             "{shell}: {stdout}"
         );
-        assert!(
-            map["preset_actions"].contains("rollback") && map["preset_actions"].contains("import"),
-            "{shell}: {stdout}"
-        );
+        for action in [
+            "rollback",
+            "import",
+            "list",
+            "show",
+            "--favorites",
+            "--debug",
+        ] {
+            assert!(
+                map["preset_actions"].split(',').any(|item| item == action),
+                "{shell}: {stdout}"
+            );
+        }
+        for (case, option) in [("preset_favorites", "list"), ("preset_list", "--favorites")] {
+            let mut matches: Vec<_> = map[case].split(',').collect();
+            matches.sort_unstable();
+            assert_eq!(matches, ["--debug", option], "{shell}: {stdout}");
+        }
+        for case in ["favorites_list", "list_favorites"] {
+            assert_eq!(map[case], "--debug", "{shell}: {stdout}");
+        }
         assert!(
             map["preset_apply"].contains("--replace")
                 && map["preset_apply"].contains("space_to_hyphen_lower"),
