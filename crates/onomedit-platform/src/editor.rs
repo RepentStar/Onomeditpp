@@ -245,16 +245,7 @@ pub fn launch_and_wait(
     mut on_status: impl FnMut(&str),
 ) -> Result<(), EditorError> {
     let mut args = split_command(editor_command)?;
-    let graphical_vim = is_graphical_vim(&args);
-    if graphical_vim
-        && !args[1..]
-            .iter()
-            .take_while(|arg| arg.as_str() != "--")
-            .any(|arg| matches!(arg.as_str(), "-f" | "--nofork" | "-gf" | "-fg"))
-    {
-        // GUI Vim otherwise forks and its launcher exits before editing ends.
-        args.insert(1, "-f".into());
-    }
+    let graphical_vim = inject_graphical_vim_nofork(&mut args);
     let executable = match resolve_command(&args[0]) {
         Some(executable) => executable,
         None => {
@@ -283,8 +274,10 @@ pub fn launch_and_wait(
     })?;
     let pid = child.id();
     let mut process = ChildGuard::new(child);
-    let foreground_process_editor = is_foreground_process_editor(&executable);
-    let explicit_wait = !multi_tab && has_explicit_wait_flag(&args[1..]);
+    let foreground_process_editor = is_foreground_process_editor(&executable)
+        || (!graphical_vim && is_gui_vim_executable(Path::new(&args[0])));
+    let explicit_wait = !multi_tab
+        && (has_explicit_wait_flag(&args[1..]) || graphical_vim_blocks(graphical_vim, &args[1..]));
     let save_polling_editor = uses_save_polling(&executable);
     let strategy = if foreground_process_editor {
         "foreground_process"
@@ -420,17 +413,49 @@ fn uses_save_polling(executable: &Path) -> bool {
     SAVE_POLL_EDITORS.contains(&name.as_str())
 }
 
+fn inject_graphical_vim_nofork(args: &mut Vec<String>) -> bool {
+    let graphical_vim = is_graphical_vim(args);
+    if graphical_vim
+        && !args[1..]
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| matches!(arg.as_str(), "-f" | "--nofork" | "-gf" | "-fg"))
+    {
+        // GUI Vim otherwise forks and its launcher exits before editing ends.
+        args.insert(1, "-f".into());
+    }
+    graphical_vim
+}
+
+fn is_gui_vim_executable(executable: &Path) -> bool {
+    executable
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("gvim") || stem.eq_ignore_ascii_case("mvim"))
+}
+
+// After -f injection, a local GUI exits only when the window closes. A remote
+// invocation can still exit quickly after handing off to another process.
+fn graphical_vim_blocks(graphical_vim: bool, flags: &[String]) -> bool {
+    graphical_vim
+        && !flags
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg.starts_with("--remote"))
+}
+
 pub fn is_graphical_vim(args: &[String]) -> bool {
     let Some((executable, flags)) = args.split_first() else {
         return false;
     };
-    Path::new(executable)
+    let executable = Path::new(executable);
+    let mut flags = flags.iter().take_while(|arg| arg.as_str() != "--");
+    if is_gui_vim_executable(executable) {
+        return !flags.any(|arg| arg == "-v");
+    }
+    executable
         .file_stem()
         .is_some_and(|stem| stem.eq_ignore_ascii_case("vim"))
-        && flags
-            .iter()
-            .take_while(|arg| arg.as_str() != "--")
-            .any(|arg| matches!(arg.as_str(), "-g" | "-gf" | "-fg"))
+        && flags.any(|arg| matches!(arg.as_str(), "-g" | "-gf" | "-fg"))
 }
 
 fn is_foreground_process_editor(executable: &Path) -> bool {
@@ -985,6 +1010,141 @@ mod tests {
         assert!(text.contains("\"a\"^%\"TEMP\"^%\"b\""), "{text}");
         assert!(text.contains("\"a!TEMP!b\""), "{text}");
         assert!(text.contains("\"C:\\Users\\A&B\\edit.txt\""), "{text}");
+    }
+
+    #[test]
+    fn graphical_vim_detects_gvim_mvim_and_vim_g_flags() {
+        let to_args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let joined_gvim = Path::new("Editors").join("GVIM.EXE");
+        let joined_gvim = joined_gvim.to_str().unwrap();
+
+        for positive in [
+            vec!["gvim"],
+            vec!["gvim.exe"],
+            vec!["GVIM.EXE", "-u", "NONE"],
+            vec![joined_gvim],
+            vec!["mvim"],
+            vec!["mvim", "--remote-tab-silent"],
+            vec!["gvim", "--", "-v"],
+            vec!["/usr/bin/gvim"],
+            vec!["/opt/homebrew/bin/mvim"],
+            vec!["vim", "-g"],
+            vec!["vim.exe", "-gf"],
+            vec!["VIM", "-fg"],
+            vec!["/usr/bin/vim", "-u", "NONE", "-g"],
+        ] {
+            let args = to_args(&positive);
+            assert!(
+                is_graphical_vim(&args),
+                "{positive:?} should be detected as graphical Vim"
+            );
+        }
+
+        for negative in [
+            vec![],
+            vec!["vim"],
+            vec!["vim", "-f"],
+            vec!["vim", "--", "-g"],
+            vec!["gvim", "-v"],
+            vec!["mvim", "-v"],
+            vec!["nvim", "-g"],
+            vec!["code", "-g"],
+        ] {
+            let args = to_args(&negative);
+            assert!(
+                !is_graphical_vim(&args),
+                "{negative:?} should not be detected as graphical Vim"
+            );
+        }
+
+        // gvim/mvim are GUI windows, not foreground terminal editors.
+        for gui_vim in ["gvim", "gvim.exe", "mvim", "/usr/bin/gvim"] {
+            assert!(
+                !is_foreground_process_editor(Path::new(gui_vim)),
+                "{gui_vim} should not be treated as a foreground terminal editor"
+            );
+        }
+    }
+
+    #[test]
+    fn closing_graphical_vim_without_edits_returns_on_process_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let editor = root
+            .path()
+            .join(if cfg!(windows) { "gvim.cmd" } else { "gvim" });
+        #[cfg(windows)]
+        std::fs::write(&editor, "@exit /b 0\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&editor, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let file = root.path().join("edit.txt");
+        std::fs::write(&file, "unchanged").unwrap();
+        launch_and_wait(
+            &format!(r#""{}""#, editor.display()),
+            &file,
+            signature(&file).unwrap(),
+            false,
+            Duration::from_secs(5),
+            |status| panic!("unexpected polling or timeout: {status}"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn local_graphical_vim_quick_exit_does_not_require_a_save() {
+        for (command, blocking) in [
+            ("gvim", true),
+            ("mvim -f", true),
+            ("gvim --nofork", true),
+            ("vim -gf", true),
+            ("gvim -- --remote", true),
+            ("gvim --remote", false),
+            ("mvim --remote-tab-silent", false),
+            ("code", false),
+        ] {
+            let mut args = split_command(command).unwrap();
+            let graphical = inject_graphical_vim_nofork(&mut args);
+            assert_eq!(
+                graphical_vim_blocks(graphical, &args[1..]),
+                blocking,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn inject_graphical_vim_nofork_inserts_once_and_respects_existing_flags_and_double_dash() {
+        let to_args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        for (input, expected) in [
+            (vec!["gvim"], vec!["gvim", "-f"]),
+            (
+                vec!["gvim.exe", "-u", "NONE"],
+                vec!["gvim.exe", "-f", "-u", "NONE"],
+            ),
+            (vec!["mvim", "--", "-f"], vec!["mvim", "-f", "--", "-f"]),
+            (vec!["/usr/bin/gvim", "-f"], vec!["/usr/bin/gvim", "-f"]),
+            (vec!["gvim", "--nofork"], vec!["gvim", "--nofork"]),
+            (
+                vec!["mvim", "-f", "-u", "NONE"],
+                vec!["mvim", "-f", "-u", "NONE"],
+            ),
+            (vec!["vim", "-g"], vec!["vim", "-f", "-g"]),
+            (vec!["vim", "-gf"], vec!["vim", "-gf"]),
+            (vec!["vim", "-fg"], vec!["vim", "-fg"]),
+            (vec!["vim", "-g", "--nofork"], vec!["vim", "-g", "--nofork"]),
+        ] {
+            let mut args = to_args(&input);
+            assert!(inject_graphical_vim_nofork(&mut args), "{input:?}");
+            assert_eq!(args, to_args(&expected), "{input:?}");
+        }
+
+        let mut terminal_vim = to_args(&["vim", "-u", "NONE"]);
+        assert!(!inject_graphical_vim_nofork(&mut terminal_vim));
+        assert_eq!(terminal_vim, to_args(&["vim", "-u", "NONE"]));
     }
 
     #[cfg(windows)]

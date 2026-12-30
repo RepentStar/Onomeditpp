@@ -2420,7 +2420,18 @@ pub(crate) fn is_terminal_only_editor(command: &str) -> bool {
     let normalized = stem.to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
-        "nano" | "vi" | "vim" | "nvim" | "micro" | "pico" | "joe" | "jed" | "hx" | "helix"
+        "nano"
+            | "vi"
+            | "vim"
+            | "gvim"
+            | "mvim"
+            | "nvim"
+            | "micro"
+            | "pico"
+            | "joe"
+            | "jed"
+            | "hx"
+            | "helix"
     ) {
         return true;
     }
