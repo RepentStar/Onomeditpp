@@ -532,8 +532,12 @@ fn run_entry(arguments: &[OsString], scan: &DebugScan, gui_available: bool) -> i
 }
 
 fn localize_parse_error(message: &str) -> String {
+    localize_parse_error_for_language(message, current())
+}
+
+fn localize_parse_error_for_language(message: &str, language: Language) -> String {
     let Some(choice) = message.find("invalid choice: ") else {
-        return localize_parse_error_fragment(message);
+        return localize_parse_error_fragment_for_language(message, language);
     };
     let value_start = choice + "invalid choice: ".len();
     let Some(quote) = message
@@ -542,7 +546,7 @@ fn localize_parse_error(message: &str) -> String {
         .copied()
         .filter(|&byte| matches!(byte, b'\'' | b'"'))
     else {
-        return localize_parse_error_fragment(message);
+        return localize_parse_error_fragment_for_language(message, language);
     };
     let mut escaped = false;
     let value_end = message.as_bytes()[value_start + 1..]
@@ -561,19 +565,19 @@ fn localize_parse_error(message: &str) -> String {
     let Some(value_end) = value_end.filter(|&end| {
         message.is_char_boundary(end) && message[end..].starts_with(" (choose from ")
     }) else {
-        return localize_parse_error_fragment(message);
+        return localize_parse_error_fragment_for_language(message, language);
     };
     format!(
         "{}{}{}",
-        localize_parse_error_fragment(&message[..value_start]),
+        localize_parse_error_fragment_for_language(&message[..value_start], language),
         &message[value_start..value_end],
-        localize_parse_error_fragment(&message[value_end..]),
+        localize_parse_error_fragment_for_language(&message[value_end..], language),
     )
 }
 
-fn localize_parse_error_fragment(message: &str) -> String {
+fn localize_parse_error_fragment_for_language(message: &str, language: Language) -> String {
     let mut message = message.to_owned();
-    if current() == Language::ZhCn {
+    if language == Language::ZhCn {
         for (from, to) in [
             ("usage:", "用法:"),
             ("error:", "错误:"),
@@ -588,12 +592,14 @@ fn localize_parse_error_fragment(message: &str) -> String {
             ("expected one argument", "需要一个参数"),
             ("invalid int value:", "无效整数值:"),
             ("invalid float value:", "无效数值:"),
-            (" (choose from ", "（可选: "),
         ] {
             message = message.replacen(from, to, 1);
         }
-        if let Some(prefix) = message.strip_suffix(')') {
-            message = format!("{prefix}）");
+        if message.contains(" (choose from ") {
+            message = message.replacen(" (choose from ", "（可选: ", 1);
+            if let Some(prefix) = message.strip_suffix(')') {
+                message = format!("{prefix}）");
+            }
         }
     } else {
         for (from, to) in [
@@ -999,6 +1005,34 @@ fn root_unrecognized(args: &[String], allowed: usize) -> Option<String> {
     })
 }
 
+fn resolve_rename_option_value<'a>(
+    args: &'a [String],
+    index: usize,
+    inline_value: Option<&'a str>,
+    allow_negative: bool,
+) -> Option<&'a str> {
+    if let Some(value) = inline_value {
+        return Some(value);
+    }
+    let next = args.get(index + 1).map(String::as_str)?;
+    if next.starts_with("--") {
+        return None;
+    }
+    if next.starts_with('-') && next != "-" {
+        let is_negative_number = allow_negative
+            && next.strip_prefix('-').is_some_and(|rest| {
+                rest.as_bytes()
+                    .first()
+                    .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
+                    && rest.parse::<f64>().is_ok()
+            });
+        if !is_negative_number {
+            return None;
+        }
+    }
+    Some(next)
+}
+
 fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
     const PATH_TYPES: [&str; 4] = PathType::ALL;
     const SORT_KEYS: [&str; 6] = collection::SORT_BY_CHOICES;
@@ -1012,44 +1046,35 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
         let (option, inline_value) = raw_option
             .split_once('=')
             .map_or((raw_option, None), |(option, value)| (option, Some(value)));
-        let value = inline_value.or_else(|| args.get(index + 1).map(String::as_str));
         let consumed = if inline_value.is_some() { 1 } else { 2 };
-        let invalid_choice = |name: &str, choices: &[&str], display: &str| {
-            value
-                .filter(|value| !value.starts_with("--") && !choices.contains(value))
-                .map(|value| {
-                    format!(
-                        "{RENAME_USAGE}\nonomedit rename: error: argument {name}: invalid choice: {} (choose from {display})",
-                        python_quote(value)
-                    )
-                })
-        };
         match option {
             "--path-type" => {
-                if value.is_none_or(|value| value.starts_with("--")) {
+                let Some(value) = resolve_rename_option_value(args, index, inline_value, false)
+                else {
                     return Some(format!(
                         "{RENAME_USAGE}\nonomedit rename: error: argument --path-type: expected one argument"
                     ));
-                }
-                if let Some(message) =
-                    invalid_choice("--path-type", &PATH_TYPES, "'full', 'name', 'stem', 'ext'")
-                {
-                    return Some(message);
+                };
+                if !PATH_TYPES.contains(&value) {
+                    return Some(format!(
+                        "{RENAME_USAGE}\nonomedit rename: error: argument --path-type: invalid choice: {} (choose from 'full', 'name', 'stem', 'ext')",
+                        python_quote(value)
+                    ));
                 }
                 index += consumed;
             }
             "--sort-by" => {
-                if value.is_none_or(|value| value.starts_with("--")) {
+                let Some(value) = resolve_rename_option_value(args, index, inline_value, false)
+                else {
                     return Some(format!(
                         "{RENAME_USAGE}\nonomedit rename: error: argument --sort-by: expected one argument"
                     ));
-                }
-                if let Some(message) = invalid_choice(
-                    "--sort-by",
-                    &SORT_KEYS,
-                    "'default', 'name', 'path', 'mtime', 'ctime', 'size'",
-                ) {
-                    return Some(message);
+                };
+                if !SORT_KEYS.contains(&value) {
+                    return Some(format!(
+                        "{RENAME_USAGE}\nonomedit rename: error: argument --sort-by: invalid choice: {} (choose from 'default', 'name', 'path', 'mtime', 'ctime', 'size')",
+                        python_quote(value)
+                    ));
                 }
                 index += consumed;
             }
@@ -1083,15 +1108,13 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                 index = value_index;
             }
             "--depth" => {
-                if value.is_none_or(|value| value.starts_with("--")) {
+                let Some(value) = resolve_rename_option_value(args, index, inline_value, true)
+                else {
                     return Some(format!(
                         "{RENAME_USAGE}\nonomedit rename: error: argument --depth: expected one argument"
                     ));
-                }
-                if let Some(value) = value
-                    && !value.starts_with("--")
-                    && value.parse::<i32>().is_err()
-                {
+                };
+                if value.parse::<i32>().is_err() {
                     return Some(format!(
                         "{RENAME_USAGE}\nonomedit rename: error: argument --depth: invalid int value: {}",
                         python_quote(value)
@@ -1100,15 +1123,13 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                 index += consumed;
             }
             "--timeout" => {
-                if value.is_none_or(|value| value.starts_with("--")) {
+                let Some(value) = resolve_rename_option_value(args, index, inline_value, true)
+                else {
                     return Some(format!(
                         "{RENAME_USAGE}\nonomedit rename: error: argument --timeout: expected one argument"
                     ));
-                }
-                if let Some(value) = value
-                    && !value.starts_with("--")
-                    && value.parse::<f64>().is_err()
-                {
+                };
+                if value.parse::<f64>().is_err() {
                     return Some(format!(
                         "{RENAME_USAGE}\nonomedit rename: error: argument --timeout: invalid float value: {}",
                         python_quote(value)
@@ -1117,7 +1138,7 @@ fn compatible_rename_parse_error(args: &[String]) -> Option<String> {
                 index += consumed;
             }
             "--preset" => {
-                if value.is_none_or(|value| value.starts_with("--")) {
+                if resolve_rename_option_value(args, index, inline_value, false).is_none() {
                     return Some(format!(
                         "{RENAME_USAGE}\nonomedit rename: error: argument --preset: expected one argument"
                     ));
@@ -1550,10 +1571,14 @@ fn localize_config_validation_message_for_language(message: &str, language: Lang
             "subdirs_depth must be an integer >= 0" => {
                 "subdirs_depth 必须是大于或等于 0 的整数".into()
             }
+            "editor_timeout must be a number" => "等待超时必须是数字".into(),
             "editor_timeout must be a finite number greater than 0" => {
                 "editor_timeout 必须是大于 0 的有限数值".into()
             }
             "editor_timeout is out of range" => "editor_timeout 超出范围".into(),
+            "Configuration changed externally; reopen Settings before saving" => {
+                "配置文件已被外部修改，请重试".into()
+            }
             "sort_by must be one of default, name, path, mtime, ctime, size" => {
                 "sort_by 必须是以下值之一: default, name, path, mtime, ctime, size".into()
             }
@@ -2074,7 +2099,11 @@ fn compatible_config_set_error_for_language(
             "subdirs_depth 必须是大于或等于 0 的整数".into()
         };
     }
-    if key == "editor_timeout" && value.parse::<f64>().is_ok_and(|seconds| seconds <= 0.0) {
+    if key == "editor_timeout"
+        && value
+            .parse::<f64>()
+            .is_ok_and(|seconds| !seconds.is_finite() || seconds <= 0.0)
+    {
         return if english {
             "editor_timeout must be a finite number greater than 0".into()
         } else {
@@ -2827,6 +2856,23 @@ fn command_preset_show(query: &str) -> i32 {
     }
 }
 
+fn format_preset_apply_commit_error(
+    error: &config::ConfigError,
+    language: Language,
+) -> Option<&'static str> {
+    match error {
+        config::ConfigError::InvalidValue(message)
+            if message == "Configuration changed externally; reopen Settings before saving" =>
+        {
+            Some(match language {
+                Language::ZhCn => "配置文件已被外部修改，请重试",
+                Language::EnUs => "Configuration changed externally; retry the command",
+            })
+        }
+        _ => None,
+    }
+}
+
 fn command_preset_apply(query: &str, replace: bool) -> i32 {
     onomedit_core::debug_event!(
         "cli.preset",
@@ -2862,7 +2908,11 @@ fn command_preset_apply(query: &str, replace: bool) -> i32 {
         return 1;
     }
     if let Err(error) = config::commit_candidate_at(cfg, &config::config_path()) {
-        localized_config_error(&error);
+        if let Some(message) = format_preset_apply_commit_error(&error, current()) {
+            localized_error(&message);
+        } else {
+            localized_config_error(&error);
+        }
         return 1;
     }
     match current() {
@@ -4512,5 +4562,148 @@ mod tests {
             &format!("/tmp/old{SEPARATOR}/tmp/edited\r\n"),
         );
         assert!(validate_partial_restore_lines(&multi_pairs, &altered).is_err());
+    }
+
+    #[test]
+    fn compatible_rename_parse_error_distinguishes_inline_values_from_flags() {
+        let to_os = |slice: &[&str]| slice.iter().map(OsString::from).collect::<Vec<_>>();
+
+        // Inline `--opt=val` values starting with `-` or `--` are explicit values, not missing args.
+        for (argv, expected) in [
+            (
+                vec!["rename", "--path-type=--foo"],
+                "argument --path-type: invalid choice: '--foo'",
+            ),
+            (
+                vec!["rename", "--path-type=-r"],
+                "argument --path-type: invalid choice: '-r'",
+            ),
+            (
+                vec!["rename", "--path-type="],
+                "argument --path-type: invalid choice: ''",
+            ),
+            (
+                vec!["rename", "--sort-by=--foo"],
+                "argument --sort-by: invalid choice: '--foo'",
+            ),
+            (
+                vec!["rename", "--depth=--foo"],
+                "argument --depth: invalid int value: '--foo'",
+            ),
+            (
+                vec!["rename", "--timeout=--foo"],
+                "argument --timeout: invalid float value: '--foo'",
+            ),
+            (
+                vec!["rename", "--depth", "-1.5"],
+                "argument --depth: invalid int value: '-1.5'",
+            ),
+            // Separate short/long flags report missing argument.
+            (
+                vec!["rename", "--path-type", "-r"],
+                "argument --path-type: expected one argument",
+            ),
+            (
+                vec!["rename", "--path-type", "-h"],
+                "argument --path-type: expected one argument",
+            ),
+            (
+                vec!["rename", "--sort-by", "-r"],
+                "argument --sort-by: expected one argument",
+            ),
+            (
+                vec!["rename", "--depth", "-r"],
+                "argument --depth: expected one argument",
+            ),
+            (
+                vec!["rename", "--timeout", "-r"],
+                "argument --timeout: expected one argument",
+            ),
+            (
+                vec!["rename", "--preset", "-r"],
+                "argument --preset: expected one argument",
+            ),
+        ] {
+            let msg = compatible_parse_error(&to_os(&argv)).unwrap_or_else(|| panic!("{argv:?}"));
+            assert!(msg.contains(expected), "{argv:?}: {msg}");
+        }
+
+        // Inline `--preset=--foo` is accepted as the preset name, not treated as missing argument.
+        assert!(compatible_parse_error(&to_os(&["rename", "--preset=--foo", "--bogus"])).is_none());
+        // Negative numbers for `--depth` and `--timeout` are consumed as values, not missing args.
+        assert!(compatible_parse_error(&to_os(&["rename", "--depth", "-1", "--bogus"])).is_none());
+        assert!(
+            compatible_parse_error(&to_os(&["rename", "--timeout", "-0.5", "--bogus"])).is_none()
+        );
+    }
+
+    #[test]
+    fn localize_parse_error_preserves_trailing_paren_without_choose_from() {
+        let unrecognized = localize_parse_error_for_language(
+            "usage: onomedit <子命令> ...\nonomedit: error: unrecognized arguments: foo)",
+            Language::ZhCn,
+        );
+        assert!(unrecognized.ends_with("foo)"), "{unrecognized}");
+        assert!(!unrecognized.ends_with("foo）"), "{unrecognized}");
+
+        let choice = localize_parse_error_for_language(
+            "usage: onomedit completion {bash,zsh,pwsh,fish,psc}\nonomedit completion: error: argument shell: invalid choice: 'bad)' (choose from 'bash', 'zsh', 'pwsh', 'fish', 'psc')",
+            Language::ZhCn,
+        );
+        assert!(choice.contains("'bad)'"), "{choice}");
+        assert!(
+            choice.ends_with("（可选: 'bash', 'zsh', 'pwsh', 'fish', 'psc'）"),
+            "{choice}"
+        );
+    }
+
+    #[test]
+    fn non_finite_editor_timeout_and_external_config_change_localize_cleanly() {
+        let err = config::ConfigError::InvalidValue("editor_timeout must be a number".into());
+        for raw in ["NaN", "inf", "-inf"] {
+            let zh = compatible_config_set_error_for_language(
+                "editor_timeout",
+                raw,
+                &err,
+                Language::ZhCn,
+            );
+            assert_eq!(zh, "editor_timeout 必须是大于 0 的有限数值", "{raw}");
+            let en = compatible_config_set_error_for_language(
+                "editor_timeout",
+                raw,
+                &err,
+                Language::EnUs,
+            );
+            assert_eq!(
+                en, "editor_timeout must be a finite number greater than 0",
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            localize_config_validation_message_for_language(
+                "editor_timeout must be a number",
+                Language::ZhCn
+            ),
+            "等待超时必须是数字"
+        );
+
+        let ext_err = config::ConfigError::InvalidValue(
+            "Configuration changed externally; reopen Settings before saving".into(),
+        );
+        assert_eq!(
+            format_preset_apply_commit_error(&ext_err, Language::ZhCn),
+            Some("配置文件已被外部修改，请重试")
+        );
+        assert_eq!(
+            format_preset_apply_commit_error(&ext_err, Language::EnUs),
+            Some("Configuration changed externally; retry the command")
+        );
+        assert_eq!(
+            localize_config_validation_message_for_language(
+                "Configuration changed externally; reopen Settings before saving",
+                Language::ZhCn
+            ),
+            "配置文件已被外部修改，请重试"
+        );
     }
 }

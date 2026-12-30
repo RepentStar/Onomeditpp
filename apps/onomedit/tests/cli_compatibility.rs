@@ -4033,3 +4033,41 @@ foreach ($case in $cases) {
         );
     }
 }
+
+#[test]
+fn config_set_non_finite_timeout_and_rename_inline_flag_errors_localize_properly() {
+    let root = tempfile::tempdir().unwrap();
+    localized_config(root.path(), "zh-CN", serde_json::json!({}));
+
+    for args in [
+        &["config", "set", "editor_timeout", "NaN"][..],
+        &["config", "set", "editor_timeout", "inf"][..],
+        &["config", "set", "editor_timeout", "--", "-inf"][..],
+    ] {
+        let out = run(args, root.path(), None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let label = args.last().copied().unwrap_or("");
+        assert_eq!(out.status.code(), Some(1), "{label}: {stderr}");
+        assert!(
+            stderr.contains("editor_timeout 必须是大于 0 的有限数值"),
+            "{label}: {stderr}"
+        );
+        assert!(!stderr.contains("must be a number"), "{label}: {stderr}");
+    }
+
+    let inline_dash = run(&["rename", "--path-type=--foo"], root.path(), None);
+    let stderr = String::from_utf8_lossy(&inline_dash.stderr);
+    assert_eq!(inline_dash.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("无效选项: '--foo'"), "{stderr}");
+
+    let short_flag = run(&["rename", "--path-type", "-r"], root.path(), None);
+    let stderr = String::from_utf8_lossy(&short_flag.stderr);
+    assert_eq!(short_flag.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("需要一个参数"), "{stderr}");
+
+    let trailing_paren = run(&["history", "foo)"], root.path(), None);
+    let stderr = String::from_utf8_lossy(&trailing_paren.stderr);
+    assert_eq!(trailing_paren.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("foo)"), "{stderr}");
+    assert!(!stderr.contains("foo）"), "{stderr}");
+}

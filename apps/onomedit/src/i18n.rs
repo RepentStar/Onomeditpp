@@ -600,14 +600,35 @@ pub const CLI_TRANSLATIONS: &[(&str, &str)] = &[
     ),
     ("目标路径不能为空", "Target path cannot be empty"),
     ("目标路径缺少文件名", "Target path is missing a file name"),
+    (
+        "目标文件名不能为空或指向目录",
+        "Target file name cannot be empty or point to a directory",
+    ),
+    ("路径为空", "Path is empty"),
     ("源父目录已变化", "Source parent directory changed"),
     (
         "待移动的目标占用项暂存或放置失败",
         "Failed to stage or place an occupied target",
     ),
     (
+        "待移动的目标占用项移动失败",
+        "Failed to move an occupied target",
+    ),
+    (
         "待移动的目标占用项已变化",
         "Occupied target to move has changed",
+    ),
+    (
+        "交换环中其他项目验证失败，已跳过",
+        "Another item in the swap cycle failed verification; skipped",
+    ),
+    (
+        "交换环中待移动项暂存失败，已跳过",
+        "Failed to stage an item in the swap cycle; skipped",
+    ),
+    (
+        "交换环中其他项目移动失败，已回滚",
+        "Another item in the swap cycle failed to move; rolled back",
     ),
     (
         "交换环中其他项目验证失败，已回滚",
@@ -792,8 +813,9 @@ fn translate_core_line_en(line: &str) -> String {
         && let Some((rollback_err, retained)) = suffix.split_once(")，暂存项保留在: ")
     {
         return format!(
-            "{}; staging rollback failed ({rollback_err}); staged item retained at: {retained}",
-            translate_core_line_en(prefix)
+            "{}; staging rollback failed ({}); staged item retained at: {retained}",
+            translate_core_line_en(prefix),
+            translate_core_line_en(rollback_err)
         );
     }
 
@@ -808,6 +830,25 @@ fn translate_core_line_en(line: &str) -> String {
         return format!(
             "{} (staged item rolled back to original path)",
             translate_core_line_en(prefix)
+        );
+    }
+
+    if let Some((prefix, suffix)) = line.split_once("；回滚已移动项失败 (")
+        && let Some((undo_err, current_path)) = suffix.split_once(")，当前路径: ")
+    {
+        return format!(
+            "{}; failed to roll back moved item ({}), current path: {current_path}",
+            translate_core_line_en(prefix),
+            translate_core_line_en(undo_err)
+        );
+    }
+
+    if let Some(rest) = line.strip_prefix("回滚已移动项失败 (")
+        && let Some((undo_err, current_path)) = rest.split_once(")，当前路径: ")
+    {
+        return format!(
+            "Failed to roll back moved item ({}), current path: {current_path}",
+            translate_core_line_en(undo_err)
         );
     }
 
@@ -848,6 +889,9 @@ fn translate_core_line_en(line: &str) -> String {
             "Source entry changed or does not exist: ",
             false,
         ),
+        ("源目录项不存在: ", "Source entry does not exist: ", false),
+        ("未知路径类型: ", "Unknown path type: ", false),
+        ("路径缺少文件名: ", "Path is missing a file name: ", false),
         (
             "无效的 Windows 路径段 ",
             "Invalid Windows path segment ",
@@ -1162,6 +1206,66 @@ mod tests {
                     .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)),
                 "CJK leaked into en-US translation: {translated}"
             );
+        }
+    }
+
+    #[test]
+    fn translate_core_message_localizes_swap_cycle_path_and_rollback_errors() {
+        let cases = [
+            (
+                "目标文件名不能为空或指向目录",
+                "Target file name cannot be empty or point to a directory",
+            ),
+            (
+                "源路径包含换行符或 NUL，无法安全写入日志",
+                "Source path contains a newline or NUL and cannot be logged safely",
+            ),
+            (
+                "待移动的目标占用项移动失败",
+                "Failed to move an occupied target",
+            ),
+            (
+                "交换环中其他项目验证失败，已跳过",
+                "Another item in the swap cycle failed verification; skipped",
+            ),
+            (
+                "交换环中待移动项暂存失败，已跳过",
+                "Failed to stage an item in the swap cycle; skipped",
+            ),
+            (
+                "交换环中其他项目移动失败，已回滚",
+                "Another item in the swap cycle failed to move; rolled back",
+            ),
+            ("路径为空", "Path is empty"),
+            (
+                "源目录项不存在: /tmp/missing.txt",
+                "Source entry does not exist: /tmp/missing.txt",
+            ),
+            ("未知路径类型: bogus", "Unknown path type: bogus"),
+            ("路径缺少文件名: /", "Path is missing a file name: /"),
+            (
+                "回滚已移动项失败 (permission denied)，当前路径: /tmp/b.txt",
+                "Failed to roll back moved item (permission denied), current path: /tmp/b.txt",
+            ),
+            (
+                "交换环中其他项目移动失败，已回滚；回滚已移动项失败 (源目录项身份已变化，已跳过)，当前路径: /tmp/b.txt",
+                "Another item in the swap cycle failed to move; rolled back; failed to roll back moved item (Source entry identity changed; skipped), current path: /tmp/b.txt",
+            ),
+            (
+                "交换环中其他项目移动失败，已回滚；回滚已移动项失败 (permission denied)，当前路径: /tmp/b.txt；暂存项保留在: /tmp/.tmp",
+                "Another item in the swap cycle failed to move; rolled back; failed to roll back moved item (permission denied), current path: /tmp/b.txt; staged item retained at: /tmp/.tmp",
+            ),
+        ];
+        for (input, expected) in cases {
+            let translated = translate_core_message(input, Language::EnUs);
+            assert_eq!(translated, expected, "{input}");
+            assert!(
+                !translated
+                    .chars()
+                    .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)),
+                "CJK leaked into en-US translation: {translated}"
+            );
+            assert_eq!(translate_core_message(input, Language::ZhCn), input);
         }
     }
 }
