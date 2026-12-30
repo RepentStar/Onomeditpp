@@ -1418,7 +1418,10 @@ fn worker_panic_recovery_clears_busy_and_reports_error() {
 #[test]
 fn settings_reset_populates_detected_default_editor() {
     let detected = config::detect_default_editor();
-    let draft = SettingsDraft::reset_defaults(Some(b"{}".to_vec()));
+    let draft = SettingsDraft::reset_defaults(&Config {
+        loaded_bytes: Some(b"{}".to_vec()),
+        ..Config::default()
+    });
     assert_eq!(draft.config.editor, detected);
     assert_eq!(draft.config.loaded_bytes.as_deref(), Some(b"{}".as_slice()));
     #[cfg(windows)]
@@ -4725,6 +4728,101 @@ fn exit_after_update_clears_close_at_once_and_suppresses_close_while_busy() {
         .filter(|cmd| matches!(cmd, egui::ViewportCommand::Close))
         .count();
     assert_eq!(second_closes, 0);
+}
+
+#[test]
+fn settings_reset_defaults_preserves_non_settings_fields_and_unknown_legacy_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let raw = r#"{
+        "language": "en-US",
+        "editor": 123,
+        "sort_by": 456,
+        "sort_reverse": true,
+        "editor_timeout": 45.0,
+        "skip_confirmation": false,
+        "enable_envvars": false,
+        "temp_dir": "/custom/tmp",
+        "shell_props": ["Title", "Author"],
+        "auto_rules": [{"scope": "stem", "kind": "replace", "find": "a", "replace": "b", "enabled": true}],
+        "exclude": {"files": true, "hidden": "legacy", "future_exclude": 99},
+        "unknown_extension": "keep-me"
+    }"#;
+    fs::write(&path, raw).unwrap();
+
+    let source = config::try_load_from(&path).unwrap();
+    assert_eq!(source.auto_rules.len(), 1);
+    assert_eq!(source.temp_dir, "/custom/tmp");
+    assert_eq!(source.shell_props.len(), 2);
+    assert!(!source.enable_envvars);
+    assert!(source.legacy_values.contains_key("unknown_extension"));
+    assert!(source.legacy_values.contains_key("editor"));
+    assert!(source.legacy_values.contains_key("sort_by"));
+
+    let reset = SettingsDraft::reset_defaults(&source);
+    let defaults = Config::default();
+    assert_eq!(reset.config.language, defaults.language);
+    assert_eq!(reset.config.editor, config::detect_default_editor());
+    assert_eq!(reset.config.sort_by, defaults.sort_by);
+    assert_eq!(reset.config.sort_reverse, defaults.sort_reverse);
+    assert_eq!(reset.config.editor_timeout, defaults.editor_timeout);
+    assert_eq!(reset.config.skip_confirmation, defaults.skip_confirmation);
+    assert_eq!(reset.config.exclude, defaults.exclude);
+    assert_eq!(reset.config.auto_rules, source.auto_rules);
+    assert_eq!(reset.config.temp_dir, "/custom/tmp");
+    assert_eq!(reset.config.shell_props, source.shell_props);
+    assert!(!reset.config.enable_envvars);
+    assert_eq!(reset.config.loaded_bytes, source.loaded_bytes);
+    assert_eq!(
+        reset.config.legacy_values.get("unknown_extension"),
+        Some(&serde_json::json!("keep-me"))
+    );
+    assert!(!reset.config.legacy_values.contains_key("editor"));
+    assert!(!reset.config.legacy_values.contains_key("sort_by"));
+
+    let committed = config::commit_candidate_at(reset.finish().unwrap(), &path).unwrap();
+    assert_eq!(committed.auto_rules, source.auto_rules);
+    let disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(disk["language"], "zh-CN");
+    assert_eq!(disk["editor"], committed.editor);
+    assert_eq!(disk["sort_by"], "default");
+    assert_eq!(disk["sort_reverse"], false);
+    assert_eq!(disk["skip_confirmation"], true);
+    assert_eq!(disk["exclude"]["files"], false);
+    assert_eq!(disk["exclude"]["hidden"], true);
+    assert_eq!(disk["exclude"]["future_exclude"], 99);
+    assert_eq!(disk["unknown_extension"], "keep-me");
+    assert_eq!(disk["temp_dir"], "/custom/tmp");
+    assert_eq!(disk["shell_props"], serde_json::json!(["Title", "Author"]));
+    assert_eq!(disk["enable_envvars"], false);
+    assert_eq!(disk["auto_rules"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn settings_reset_preserves_nested_extensions_with_an_invalid_rule() {
+    let source = Config {
+        auto_rules: vec![Rule {
+            kind: "unknown".into(),
+            ..Rule::default()
+        }],
+        legacy_values: serde_json::from_value(serde_json::json!({
+            "exclude": {"hidden": "legacy", "future_exclude": 99},
+            "preview": {"diff": "legacy", "custom": true}
+        }))
+        .unwrap(),
+        ..Config::default()
+    };
+    let draft = SettingsDraft::reset_defaults(&source);
+    assert_eq!(draft.config.auto_rules, source.auto_rules);
+    assert_eq!(
+        draft.config.legacy_values["exclude"],
+        serde_json::json!({"future_exclude": 99})
+    );
+    assert_eq!(
+        draft.config.legacy_values["preview"],
+        serde_json::json!({"custom": true})
+    );
+    assert!(draft.finish().is_err());
 }
 
 #[test]

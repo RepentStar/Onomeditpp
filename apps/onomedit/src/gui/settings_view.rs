@@ -318,9 +318,8 @@ impl OnomeditApp {
 
         if reset_requested {
             onomedit_core::debug_event!("gui.settings", "reset_defaults");
-            self.view = View::Settings(SettingsDraft::reset_defaults(
-                draft.config.loaded_bytes.clone(),
-            ));
+            let reset = SettingsDraft::reset_defaults(&draft.config);
+            self.view = View::Settings(reset);
         } else if cancel_requested {
             onomedit_core::debug_event!("gui.settings", "cancel");
             self.view = View::Main;

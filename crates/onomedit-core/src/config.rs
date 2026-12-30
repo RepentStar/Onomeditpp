@@ -623,17 +623,24 @@ pub fn validate(config: &Config) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Discard overrides for edited fields without validating unrelated settings.
+/// Keep unknown nested keys for compatibility with newer configuration files.
+pub fn clear_legacy_values_for_fields(config: &mut Config, fields: &[&str]) {
+    let modeled =
+        serde_json::to_value(Config::default()).expect("default configuration is serializable");
+    for field in fields {
+        if let Some(retained) = config.legacy_values.remove(*field)
+            && let Some(extras) = unknown_fields(&retained, &modeled[*field])
+        {
+            config.legacy_values.insert((*field).into(), extras);
+        }
+    }
+}
+
 /// Form submission replaces known values while retaining extension fields.
 pub fn validate_user_update(config: &mut Config, fields: &[&str]) -> Result<(), ConfigError> {
     let mut candidate = config.clone();
-    let modeled = serde_json::to_value(&candidate)?;
-    for field in fields {
-        if let Some(retained) = candidate.legacy_values.remove(*field)
-            && let Some(extras) = unknown_fields(&retained, &modeled[*field])
-        {
-            candidate.legacy_values.insert((*field).into(), extras);
-        }
-    }
+    clear_legacy_values_for_fields(&mut candidate, fields);
     validate(&candidate)?;
     *config = candidate;
     Ok(())
@@ -953,6 +960,39 @@ mod tests {
         let config = load_from(&path);
         assert_eq!(config.path_type, PathType::Stem);
         assert!(dir.path().join("config.json.bak").exists());
+    }
+
+    #[test]
+    fn clearing_legacy_fields_keeps_unknown_keys_even_with_invalid_rules() {
+        let mut config = Config {
+            auto_rules: vec![Rule {
+                kind: "invalid".into(),
+                ..Rule::default()
+            }],
+            legacy_values: serde_json::from_value(serde_json::json!({
+                "editor": "legacy",
+                "exclude": {"hidden": false, "future": 1},
+                "preview": {"diff": true, "custom": {"level": 2}},
+                "safety": {"sanitize": false, "extra": 3},
+                "unrelated": true
+            }))
+            .unwrap(),
+            ..Config::default()
+        };
+        let fields = &["editor", "exclude", "preview", "safety"];
+        assert!(validate_user_update(&mut config, fields).is_err());
+        assert!(config.legacy_values.contains_key("editor"));
+        clear_legacy_values_for_fields(&mut config, fields);
+        assert!(validate(&config).is_err());
+        assert_eq!(
+            Value::Object(config.legacy_values),
+            serde_json::json!({
+                "exclude": {"future": 1},
+                "preview": {"custom": {"level": 2}},
+                "safety": {"extra": 3},
+                "unrelated": true
+            })
+        );
     }
 
     #[test]

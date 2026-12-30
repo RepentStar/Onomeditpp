@@ -166,6 +166,29 @@ impl ConfirmationState {
     }
 }
 
+const SETTINGS_FIELDS: &[&str] = &[
+    "language",
+    "editor",
+    "editor_alt",
+    "editor_timeout",
+    "subdirs_depth",
+    "path_type",
+    "sort_by",
+    "multi_tab",
+    "open_editor",
+    "apply_rules",
+    "respect_gitignore",
+    "enable_envvars",
+    "enable_auto_rules",
+    "sort_reverse",
+    "expand_subdirs",
+    "skip_confirmation",
+    "exit_after",
+    "exclude",
+    "preview",
+    "safety",
+];
+
 #[derive(Debug, Clone)]
 pub(crate) struct SettingsDraft {
     pub(crate) config: Config,
@@ -182,12 +205,18 @@ impl SettingsDraft {
         }
     }
 
-    pub(crate) fn reset_defaults(loaded_bytes: Option<Vec<u8>>) -> Self {
+    pub(crate) fn reset_defaults(existing: &Config) -> Self {
         let mut defaults = Config {
-            loaded_bytes,
+            auto_rules: existing.auto_rules.clone(),
+            temp_dir: existing.temp_dir.clone(),
+            shell_props: existing.shell_props.clone(),
+            enable_envvars: existing.enable_envvars,
+            loaded_bytes: existing.loaded_bytes.clone(),
+            legacy_values: existing.legacy_values.clone(),
             ..Config::default()
         };
         config::ensure_default_editor(&mut defaults);
+        config::clear_legacy_values_for_fields(&mut defaults, SETTINGS_FIELDS);
         Self::new(&defaults)
     }
 
@@ -203,32 +232,8 @@ impl SettingsDraft {
             .trim()
             .parse()
             .map_err(|_| language.text("展开层级必须是整数").to_owned())?;
-        config::validate_user_update(
-            &mut self.config,
-            &[
-                "language",
-                "editor",
-                "editor_alt",
-                "editor_timeout",
-                "subdirs_depth",
-                "path_type",
-                "sort_by",
-                "multi_tab",
-                "open_editor",
-                "apply_rules",
-                "respect_gitignore",
-                "enable_envvars",
-                "enable_auto_rules",
-                "sort_reverse",
-                "expand_subdirs",
-                "skip_confirmation",
-                "exit_after",
-                "exclude",
-                "preview",
-                "safety",
-            ],
-        )
-        .map_err(|error| error.to_string())?;
+        config::validate_user_update(&mut self.config, SETTINGS_FIELDS)
+            .map_err(|error| error.to_string())?;
         Ok(self.config)
     }
 }
