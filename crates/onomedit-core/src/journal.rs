@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -39,10 +40,16 @@ enum UndoCursor {
     Done,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UndoSession {
     id: u64,
     entries: Vec<UndoEntry>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    legacy_history: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +125,7 @@ pub struct RestoreSnapshot {
     entry_refs: Vec<SnapshotEntryRef>,
     identities: Vec<Option<Identity>>,
     legacy_source: Option<LegacySource>,
+    legacy_history_sessions: HashSet<u64>,
     last_bytes: Option<Vec<u8>>,
     history_bytes: Option<Vec<u8>>,
     identity_bytes: Option<Vec<u8>>,
@@ -160,6 +168,24 @@ impl RestoreSnapshot {
 
     pub(crate) fn identities(&self) -> Vec<Option<Identity>> {
         self.identities.clone()
+    }
+
+    pub(crate) fn is_legacy_history_session(
+        &self,
+        session_id: u64,
+        legacy_session: Option<u64>,
+    ) -> bool {
+        self.legacy_history_sessions.contains(&session_id)
+            || (matches!(self.legacy_source, Some(LegacySource::History))
+                && legacy_session == Some(session_id))
+    }
+
+    pub(crate) fn is_legacy_last_entry(&self, index: usize) -> bool {
+        matches!(self.legacy_source, Some(LegacySource::Last))
+            && matches!(
+                self.entry_refs.get(index),
+                Some(SnapshotEntryRef::Legacy(_))
+            )
     }
 
     pub(crate) fn verify(&self, logger: &RenameLogger) -> io::Result<()> {
@@ -294,8 +320,12 @@ impl RenameLogger {
         let mut entry_refs = Vec::new();
         let mut identities = Vec::new();
         let mut legacy_source = None;
+        let mut legacy_history_sessions = HashSet::new();
 
         let mut append_session = |session: &UndoSession| {
+            if session.legacy_history {
+                legacy_history_sessions.insert(session.id);
+            }
             for entry in &session.entries {
                 entries.push((entry.old.clone(), entry.new.clone()));
                 entry_refs.push(SnapshotEntryRef::Archived(RestoreEntryRef {
@@ -372,6 +402,7 @@ impl RenameLogger {
             entry_refs,
             identities,
             legacy_source,
+            legacy_history_sessions,
             last_bytes,
             history_bytes,
             identity_bytes: read_optional(&self.identity_path)?,
@@ -415,6 +446,7 @@ impl RenameLogger {
         state: &mut UndoState,
         pairs: Vec<(PathBuf, PathBuf)>,
         identities: Vec<Option<Identity>>,
+        legacy_history: bool,
     ) -> Option<u64> {
         if pairs.is_empty() {
             return None;
@@ -435,6 +467,7 @@ impl RenameLogger {
                     legacy_identity: Some(identity.is_none()),
                 })
                 .collect(),
+            legacy_history,
         });
         Some(id)
     }
@@ -460,22 +493,28 @@ impl RenameLogger {
                 state,
                 history[..start].to_vec(),
                 identities[..start].to_vec(),
+                true,
             );
             Ok(Self::push_session(
                 state,
                 pairs,
                 identities[start..].to_vec(),
+                false,
             ))
         } else {
+            if !history.is_empty() {
+                let history_identities = self.read_identities(&history)?.0;
+                Self::push_session(state, history, history_identities, true);
+            }
             let identities = self.read_identities(&pairs)?.0;
-            Ok(Self::push_session(state, pairs, identities))
+            Ok(Self::push_session(state, pairs, identities, false))
         }
     }
 
     fn archive_history(&self, state: &mut UndoState) -> io::Result<Option<u64>> {
         let pairs = read_pairs_checked(&self.history_path)?;
         let identities = self.read_identities(&pairs)?.0;
-        Ok(Self::push_session(state, pairs, identities))
+        Ok(Self::push_session(state, pairs, identities, true))
     }
 
     fn prepare_new_session(&self) -> io::Result<Option<u64>> {
@@ -1439,5 +1478,67 @@ mod tests {
             snapshot.entries(),
             &[(PathBuf::from("a.txt"), PathBuf::from("b.txt"))]
         );
+    }
+
+    #[test]
+    fn archive_last_preserves_non_suffix_legacy_history_before_last() {
+        for via_begin_session in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let logger = RenameLogger::new(root.path().join("logs"));
+            fs::create_dir_all(&logger.log_dir).unwrap();
+            fs::write(
+                &logger.history_path,
+                format!("old1.txt{SEPARATOR}mid1.txt\nold2.txt{SEPARATOR}mid2.txt\n"),
+            )
+            .unwrap();
+            fs::write(
+                &logger.last_path,
+                format!("latest.txt{SEPARATOR}final.txt\n"),
+            )
+            .unwrap();
+
+            if via_begin_session {
+                let session = logger.begin_checked_session(true).unwrap();
+                drop(session);
+            } else {
+                let id = logger.import_last_for_restore().unwrap();
+                assert_eq!(id, 2);
+            }
+
+            let state = logger.read_undo_state().unwrap();
+            assert_eq!(state.sessions.len(), 2);
+            assert!(state.sessions[0].legacy_history);
+            assert!(!state.sessions[1].legacy_history);
+            assert_eq!(
+                state.sessions[0]
+                    .entries
+                    .iter()
+                    .map(|e| (e.old.clone(), e.new.clone()))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (PathBuf::from("old1.txt"), PathBuf::from("mid1.txt")),
+                    (PathBuf::from("old2.txt"), PathBuf::from("mid2.txt")),
+                ]
+            );
+            assert_eq!(
+                state.sessions[1]
+                    .entries
+                    .iter()
+                    .map(|e| (e.old.clone(), e.new.clone()))
+                    .collect::<Vec<_>>(),
+                vec![(PathBuf::from("latest.txt"), PathBuf::from("final.txt"))]
+            );
+
+            // Non-legacy session omits `legacy_history` in undo.json.
+            let raw: serde_json::Value =
+                serde_json::from_slice(&fs::read(&logger.undo_path).unwrap()).unwrap();
+            assert_eq!(raw["sessions"][0]["legacy_history"], true);
+            assert!(raw["sessions"][1].get("legacy_history").is_none());
+
+            let snapshot = logger.snapshot(true).unwrap();
+            assert_eq!(snapshot.entries().len(), 3);
+            assert!(snapshot.is_legacy_history_session(1, None));
+            assert!(!snapshot.is_legacy_history_session(2, None));
+        }
     }
 }

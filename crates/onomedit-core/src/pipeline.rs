@@ -1693,6 +1693,18 @@ impl Renamer {
         let mut done = vec![false; pairs.len()];
         let mut failed_deps = HashSet::new();
 
+        // A restore phase can include a shift or swap whose peer disappeared.
+        // Mark it before any move can populate that path with another file.
+        if let Some(checked) = log.as_deref_mut().filter(|log| log.is_restore()) {
+            for &idx in dependencies.iter().flatten() {
+                let pair = &pairs[idx];
+                if !done[idx] && matches!(entry_identity(&pair.old), Ok(None)) {
+                    record_restore_failure(&mut result, checked, pair, "源目录项不存在".into());
+                    done[idx] = true;
+                }
+            }
+        }
+
         for start in 0..pairs.len() {
             if done[start] {
                 continue;
@@ -2575,6 +2587,19 @@ pub fn restore_snapshot(
     if indexes.is_empty() {
         return Ok(RenameResult::default());
     }
+    let legacy_last_pairs: Vec<_> = indexes
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&index| snapshot.is_legacy_last_entry(index))
+        .map(|index| {
+            let (old, new) = &original[index];
+            RenamePair::new(new, old)
+        })
+        .collect();
+    if !legacy_last_pairs.is_empty() {
+        check_duplicate_targets(&legacy_last_pairs)?;
+    }
     let legacy_session = snapshot.import_legacy_for_restore(logger)?;
     let original_refs = snapshot.entry_refs(legacy_session)?;
     let original_identities = snapshot.identities();
@@ -2584,6 +2609,8 @@ pub fn restore_snapshot(
         .chunk_by(|&left, &right| original_refs[left].session_id == original_refs[right].session_id)
         .rev()
     {
+        let session_id = original_refs[session[0]].session_id;
+        let is_legacy_history = snapshot.is_legacy_history_session(session_id, legacy_session);
         let mut pairs = Vec::with_capacity(session.len());
         let mut identities = Vec::with_capacity(session.len());
         let mut entry_refs = Vec::with_capacity(session.len());
@@ -2605,16 +2632,15 @@ pub fn restore_snapshot(
                 .identity_warnings
                 .push("部分日志记录没有身份数据，缺失项按路径兼容恢复".to_owned());
         }
-        let current = restore_session(logger, &mut checked, &pairs, identities, entry_refs)?;
-        result.success.extend(current.success);
-        result.skipped.extend(current.skipped);
-        result.failed.extend(current.failed);
-        result.log_errors.extend(current.log_errors);
-        result.state_errors.extend(current.state_errors);
-        if !result.failed.is_empty()
-            || !result.log_errors.is_empty()
-            || !result.state_errors.is_empty()
-        {
+        let current = restore_session(
+            logger,
+            &mut checked,
+            &pairs,
+            identities,
+            entry_refs,
+            is_legacy_history,
+        );
+        if !merge_restore_step(&mut result, &mut checked, &pairs, current)? {
             break;
         }
     }
@@ -2634,48 +2660,100 @@ pub fn restore_snapshot(
     Ok(result)
 }
 
+/// Sessions and phases both stop on error. Once anything has been consumed,
+/// callers need the accumulated result even if a later step cannot start.
+fn merge_restore_step(
+    result: &mut RenameResult,
+    checked: &mut CheckedSession,
+    pairs: &[RenamePair],
+    current: Result<RenameResult, PipelineError>,
+) -> Result<bool, PipelineError> {
+    match current {
+        Ok(current) => merge_rename_result(result, current),
+        Err(error) if result.success.is_empty() && result.skipped.is_empty() => return Err(error),
+        Err(error) => {
+            let reason = error.to_string();
+            for pair in pairs {
+                record_restore_failure(result, checked, pair, reason.clone());
+            }
+            return Ok(false);
+        }
+    }
+    Ok(result.failed.is_empty() && result.log_errors.is_empty() && result.state_errors.is_empty())
+}
+
 fn restore_session(
     logger: &RenameLogger,
     checked: &mut CheckedSession,
     reverse_pairs: &[RenamePair],
     expected: Vec<Option<Identity>>,
     entry_refs: Vec<RestoreEntryRef>,
+    allow_cross_session_phases: bool,
 ) -> Result<RenameResult, PipelineError> {
-    check_duplicate_targets(reverse_pairs)?;
+    if !allow_cross_session_phases {
+        check_duplicate_targets(reverse_pairs)?;
+    }
     let all_absolute = reverse_pairs.iter().all(|pair| {
         absolute_path::target(&pair.old, true).is_ok()
             && absolute_path::target(&pair.requested_new, true).is_ok()
     });
-    if all_absolute {
-        return restore_absolute_session(logger, checked, reverse_pairs, expected, entry_refs);
-    }
-    let mut seen_sources = HashSet::with_capacity(reverse_pairs.len());
-    let has_duplicate_source = reverse_pairs
-        .iter()
-        .any(|pair| !seen_sources.insert(path_key(&pair.old)));
-    if has_duplicate_source {
-        let mut result = RenameResult::default();
-        for ((pair, expected_id), entry_ref) in reverse_pairs.iter().zip(expected).zip(entry_refs) {
+    let mut result = RenameResult::default();
+    let mut expected_iter = expected.into_iter();
+    let mut refs_iter = entry_refs.into_iter();
+    let mut offset = 0;
+    while offset < reverse_pairs.len() {
+        let mut end = offset;
+        let mut phase_sources = HashSet::new();
+        let mut phase_targets = HashSet::new();
+        while end < reverse_pairs.len() {
+            let pair = &reverse_pairs[end];
+            if pair.old == pair.requested_new {
+                end += 1;
+                continue;
+            }
+            let old_key = path_key(&pair.old);
+            let new_key = path_key(&pair.requested_new);
+            // Absolute preflight can isolate duplicate entries within a session.
+            let duplicate_source =
+                (allow_cross_session_phases || !all_absolute) && phase_sources.contains(&old_key);
+            let duplicate_target = allow_cross_session_phases && phase_targets.contains(&new_key);
+            // Within one session a missing peer of a shift or swap is a failure,
+            // not a source to recreate by moving another entry first.
+            let missing_produced_source = ((allow_cross_session_phases
+                && phase_targets.contains(&old_key))
+                || pair
+                    .old
+                    .ancestors()
+                    .skip(1)
+                    .any(|ancestor| phase_targets.contains(&path_key(ancestor))))
+                && entry_identity(&pair.old).ok().flatten().is_none();
+            if end > offset && (duplicate_source || duplicate_target || missing_produced_source) {
+                break;
+            }
+            phase_sources.insert(old_key);
+            phase_targets.insert(new_key);
+            end += 1;
+        }
+        let phase_len = end - offset;
+        let phase_pairs = &reverse_pairs[offset..end];
+        let phase_expected: Vec<_> = expected_iter.by_ref().take(phase_len).collect();
+        let phase_refs: Vec<_> = refs_iter.by_ref().take(phase_len).collect();
+        let current = if all_absolute {
+            restore_absolute_session(logger, checked, phase_pairs, phase_expected, phase_refs)
+        } else {
             let renamer = Renamer {
-                restore_identities: Some(vec![expected_id]),
-                restore_entry_refs: Some(vec![entry_ref]),
+                restore_identities: Some(phase_expected),
+                restore_entry_refs: Some(phase_refs),
                 ..Renamer::new(None)
             };
-            let current = renamer.run_pairs(
-                std::slice::from_ref(pair),
-                rename_ensure_parent,
-                Some(checked),
-            );
-            merge_rename_result(&mut result, current);
+            Ok(renamer.run_pairs(phase_pairs, rename_ensure_parent, Some(checked)))
+        };
+        if !merge_restore_step(&mut result, checked, phase_pairs, current)? {
+            break;
         }
-        return Ok(result);
+        offset = end;
     }
-    let renamer = Renamer {
-        restore_identities: Some(expected),
-        restore_entry_refs: Some(entry_refs),
-        ..Renamer::new(None)
-    };
-    Ok(renamer.run_pairs(reverse_pairs, rename_ensure_parent, Some(checked)))
+    Ok(result)
 }
 
 fn restore_absolute_session(
@@ -2688,15 +2766,12 @@ fn restore_absolute_session(
     let cwd = std::env::current_dir()?;
     let mut result = RenameResult::default();
     let mut seen = HashSet::new();
-    let mut has_duplicate_source = false;
-
     let mut candidates = Vec::with_capacity(reverse_pairs.len());
-    let mut preflight_failures: Vec<(&RenamePair, String)> = Vec::new();
     for ((pair, expected_id), entry_ref) in reverse_pairs.iter().zip(&expected).zip(&entry_refs) {
-        let mut source = match Source::read(&pair.old, &cwd) {
+        let source = match Source::read(&pair.old, &cwd) {
             Ok(source) => source,
             Err(error) => {
-                preflight_failures.push((pair, error.to_string()));
+                record_restore_failure(&mut result, checked, pair, error.to_string());
                 continue;
             }
         };
@@ -2707,7 +2782,12 @@ fn restore_absolute_session(
                     "restore_absolute_identity status=mismatch path={:?}",
                     pair.old.display()
                 );
-                preflight_failures.push((pair, "源目录项身份已变化，已跳过".into()));
+                record_restore_failure(
+                    &mut result,
+                    checked,
+                    pair,
+                    "源目录项身份已变化，已跳过".into(),
+                );
                 continue;
             }
             crate::debug_event!(
@@ -2723,11 +2803,15 @@ fn restore_absolute_session(
             );
         }
         if !seen.insert(source.key()) {
-            has_duplicate_source = true;
-            break;
-        }
-        if let Some(expected_id) = expected_id {
-            source.identity = *expected_id;
+            // Only the newest matching entry can own this source. Re-reading
+            // sources after each move could pick up a newly restored peer.
+            record_restore_failure(
+                &mut result,
+                checked,
+                pair,
+                "源目录项与编辑计划不匹配".into(),
+            );
+            continue;
         }
         let normalized_pair = RenamePair::new(&source.path, &pair.requested_new);
         candidates.push(RestoreCandidate {
@@ -2735,25 +2819,6 @@ fn restore_absolute_session(
             pair: normalized_pair,
             entry_ref: *entry_ref,
         });
-    }
-
-    if has_duplicate_source {
-        for ((pair, expected_id), entry_ref) in reverse_pairs.iter().zip(expected).zip(entry_refs) {
-            restore_single_absolute_entry(
-                logger,
-                checked,
-                &cwd,
-                pair,
-                expected_id,
-                entry_ref,
-                &mut result,
-            )?;
-        }
-        return Ok(result);
-    }
-
-    for (pair, reason) in preflight_failures {
-        record_restore_failure(&mut result, checked, pair, reason);
     }
 
     if candidates.is_empty() {
@@ -2845,7 +2910,7 @@ fn restore_absolute_session(
                                         );
                                     }
                                 } else {
-                                    for candidate in component {
+                                    for candidate in order_acyclic_restore_component(component) {
                                         match MovePlan::build_with_restore_entries(
                                             vec![candidate.source],
                                             std::slice::from_ref(&candidate.pair),
@@ -2910,21 +2975,10 @@ fn partition_restore_components(runnable: &[RestoreCandidate]) -> Vec<Vec<usize>
             .or_default()
             .push(index);
 
-        if let Ok(target) = absolute_path::target(&candidate.pair.requested_new, true)
-            && let Some(target_parent_path) = target.parent()
-            && let Ok(target_parent) = absolute_path::Parent::read(target_parent_path)
-        {
-            let target_key = target_parent.child_key(&target);
-            endpoint_owners.entry(target_key).or_default().push(index);
-            for ancestor in target_parent.ancestors(target_parent_path) {
-                ancestor_owners.entry(ancestor).or_default().push(index);
-            }
-        } else {
-            endpoint_owners
-                .entry(absolute_path::key(&candidate.pair.requested_new))
-                .or_default()
-                .push(index);
-        }
+        let target_key = restore_target_key(&candidate.pair.requested_new, |ancestor| {
+            ancestor_owners.entry(ancestor).or_default().push(index);
+        });
+        endpoint_owners.entry(target_key).or_default().push(index);
 
         if let Some(source_parent_path) = candidate.source.path.parent() {
             for ancestor in candidate.source.parent.ancestors(source_parent_path) {
@@ -2963,6 +3017,91 @@ fn partition_restore_components(runnable: &[RestoreCandidate]) -> Vec<Vec<usize>
         .collect()
 }
 
+fn restore_target_key(path: &Path, mut visit_ancestor: impl FnMut(PathBuf)) -> PathBuf {
+    if let Ok(target) = absolute_path::target(path, true)
+        && let Some(parent_path) = target.parent()
+        && let Ok(parent) = absolute_path::Parent::read(parent_path)
+    {
+        parent.ancestors(parent_path).for_each(visit_ancestor);
+        return parent.child_key(&target);
+    }
+    for ancestor in path.ancestors().skip(1) {
+        visit_ancestor(absolute_path::key(ancestor));
+    }
+    absolute_path::key(path)
+}
+
+fn order_acyclic_restore_component(component: Vec<RestoreCandidate>) -> Vec<RestoreCandidate> {
+    fn visit(idx: usize, deps: &[Vec<usize>], state: &mut [u8], order: &mut Vec<usize>) {
+        if state[idx] != 0 {
+            return;
+        }
+        state[idx] = 1;
+        for &dep in &deps[idx] {
+            visit(dep, deps, state, order);
+        }
+        state[idx] = 2;
+        order.push(idx);
+    }
+
+    let count = component.len();
+    let by_source: HashMap<PathBuf, usize> = component
+        .iter()
+        .enumerate()
+        .map(|(idx, candidate)| (candidate.source.key(), idx))
+        .collect();
+    let mut by_target = HashMap::with_capacity(count);
+    let mut target_ancestors = vec![Vec::new(); count];
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (idx, candidate) in component.iter().enumerate() {
+        let target_key = restore_target_key(&candidate.pair.requested_new, |ancestor| {
+            target_ancestors[idx].push(ancestor);
+        });
+        if let Some(&dep) = by_source.get(&target_key)
+            && dep != idx
+        {
+            deps[idx].push(dep);
+        }
+        by_target.insert(target_key, idx);
+        if let Some(source_parent_path) = candidate.source.path.parent() {
+            for ancestor in candidate.source.parent.ancestors(source_parent_path) {
+                if let Some(&dir_idx) = by_source.get(&ancestor)
+                    && dir_idx != idx
+                    && !deps[dir_idx].contains(&idx)
+                {
+                    deps[dir_idx].push(idx);
+                }
+            }
+        }
+    }
+    // Restore the directory first when moving an external entry into its old
+    // or new location. Entries already inside must still leave before it moves.
+    for (idx, ancestors) in target_ancestors.into_iter().enumerate() {
+        for ancestor in ancestors {
+            for &dir_idx in by_source
+                .get(&ancestor)
+                .into_iter()
+                .chain(by_target.get(&ancestor))
+            {
+                if dir_idx != idx && !deps[dir_idx].contains(&idx) && !deps[idx].contains(&dir_idx)
+                {
+                    deps[idx].push(dir_idx);
+                }
+            }
+        }
+    }
+    let mut state = vec![0u8; count];
+    let mut order = Vec::with_capacity(count);
+    for start in 0..count {
+        visit(start, &deps, &mut state, &mut order);
+    }
+    let mut slots: Vec<Option<RestoreCandidate>> = component.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|idx| slots[idx].take().expect("unique candidate"))
+        .collect()
+}
+
 fn component_has_cycle(component: &[&RestoreCandidate]) -> bool {
     let by_source: HashMap<PathBuf, usize> = component
         .iter()
@@ -2975,13 +3114,7 @@ fn component_has_cycle(component: &[&RestoreCandidate]) -> bool {
             if candidate.source.path == candidate.pair.requested_new {
                 return None;
             }
-            let target_key = absolute_path::target(&candidate.pair.requested_new, true)
-                .ok()
-                .and_then(|target| {
-                    let parent = absolute_path::Parent::read(target.parent()?).ok()?;
-                    Some(parent.child_key(&target))
-                })
-                .unwrap_or_else(|| absolute_path::key(&candidate.pair.requested_new));
+            let target_key = restore_target_key(&candidate.pair.requested_new, |_| {});
             by_source.get(&target_key).copied()
         })
         .collect();
@@ -3009,54 +3142,6 @@ fn component_has_cycle(component: &[&RestoreCandidate]) -> bool {
         }
     }
     false
-}
-
-fn restore_single_absolute_entry(
-    logger: &RenameLogger,
-    checked: &mut CheckedSession,
-    cwd: &Path,
-    pair: &RenamePair,
-    expected_id: Option<Identity>,
-    entry_ref: RestoreEntryRef,
-    result: &mut RenameResult,
-) -> Result<(), PipelineError> {
-    let mut source = match Source::read(&pair.old, cwd) {
-        Ok(source) => source,
-        Err(error) => {
-            record_restore_failure(result, checked, pair, error.to_string());
-            return Ok(());
-        }
-    };
-    if let Some(expected_id) = expected_id
-        && source.identity != expected_id
-    {
-        crate::debug_warn!(
-            "core.pipeline",
-            "restore_absolute_identity status=mismatch path={:?}",
-            pair.old.display()
-        );
-        record_restore_failure(result, checked, pair, "源目录项身份已变化，已跳过".into());
-        return Ok(());
-    }
-    if let Some(expected_id) = expected_id {
-        source.identity = expected_id;
-    }
-    let normalized = RenamePair::new(&source.path, &pair.requested_new);
-    match MovePlan::build_with_restore_entries(
-        vec![source],
-        std::slice::from_ref(&normalized),
-        Some(logger),
-        vec![entry_ref],
-    ) {
-        Ok(plan) => {
-            let executed = plan.execute_with_log(false, Some(checked))?;
-            merge_rename_result(result, executed);
-        }
-        Err(error) => {
-            record_restore_failure(result, checked, &normalized, error.to_string());
-        }
-    }
-    Ok(())
 }
 
 fn record_restore_failure(
@@ -5557,7 +5642,7 @@ mod tests {
         let logger = RenameLogger::new(dir.path().join("logs"));
         fs::create_dir_all(&logger.log_dir).unwrap();
         // Entries are restored in reverse order: missing fails preflight first,
-        // then the two duplicate-source entries trigger the sequential fallback.
+        // then only the newer of the two duplicate-source entries can be restored.
         fs::write(
             &logger.last_path,
             format!(
@@ -6379,5 +6464,501 @@ mod tests {
             );
             assert!(!dir.path().join("b.txt").exists());
         }
+    }
+
+    #[test]
+    fn legacy_absolute_history_restore_handles_chains_round_trip_swap_then_rename_and_duplicate_old()
+     {
+        // 1. Absolute chain across legacy sessions: a -> b, b -> c (only c exists).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let a = dir.path().join("a.txt");
+            let b = dir.path().join("b.txt");
+            let c = dir.path().join("c.txt");
+            fs::write(&c, "chain").unwrap();
+
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            fs::create_dir_all(&logger.log_dir).unwrap();
+            fs::write(
+                &logger.history_path,
+                format!(
+                    "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                    a.display(),
+                    b.display(),
+                    b.display(),
+                    c.display(),
+                ),
+            )
+            .unwrap();
+
+            let result = restore(&logger, true, None).unwrap();
+            assert!(result.failed.is_empty(), "{result:?}");
+            assert_eq!(result.success.len(), 2);
+            assert_eq!(fs::read_to_string(&a).unwrap(), "chain");
+            assert!(!b.exists() && !c.exists());
+            assert!(logger.snapshot(true).unwrap().entries().is_empty());
+        }
+
+        // 2. Absolute round-trip across legacy sessions: a -> b, b -> a (only a exists).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let a = dir.path().join("a.txt");
+            let b = dir.path().join("b.txt");
+            fs::write(&a, "roundtrip").unwrap();
+
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            fs::create_dir_all(&logger.log_dir).unwrap();
+            fs::write(
+                &logger.history_path,
+                format!(
+                    "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                    a.display(),
+                    b.display(),
+                    b.display(),
+                    a.display(),
+                ),
+            )
+            .unwrap();
+
+            let result = restore(&logger, true, None).unwrap();
+            assert!(result.failed.is_empty(), "{result:?}");
+            assert_eq!(result.success.len(), 2);
+            assert_eq!(fs::read_to_string(&a).unwrap(), "roundtrip");
+            assert!(!b.exists());
+            assert!(logger.snapshot(true).unwrap().entries().is_empty());
+        }
+
+        // 3. Absolute swap-then-rename in legacy history in both log orderings.
+        for swap_b_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let a = dir.path().join("a.txt");
+            let b = dir.path().join("b.txt");
+            let d = dir.path().join("d.txt");
+            fs::write(&d, "orig-b").unwrap();
+            fs::write(&b, "orig-a").unwrap();
+
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            fs::create_dir_all(&logger.log_dir).unwrap();
+            let log = if swap_b_first {
+                format!(
+                    "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                    b.display(),
+                    a.display(),
+                    a.display(),
+                    b.display(),
+                    a.display(),
+                    d.display(),
+                )
+            } else {
+                format!(
+                    "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                    a.display(),
+                    b.display(),
+                    b.display(),
+                    a.display(),
+                    a.display(),
+                    d.display(),
+                )
+            };
+            fs::write(&logger.history_path, log).unwrap();
+
+            let result = restore(&logger, true, None).unwrap();
+            assert!(result.failed.is_empty(), "{swap_b_first}: {result:?}");
+            assert_eq!(result.success.len(), 3, "{swap_b_first}: {result:?}");
+            assert_eq!(fs::read_to_string(&a).unwrap(), "orig-a");
+            assert_eq!(fs::read_to_string(&b).unwrap(), "orig-b");
+            assert!(!d.exists());
+            assert!(logger.snapshot(true).unwrap().entries().is_empty());
+        }
+
+        // 4. Cross-session duplicate `old` in legacy history restores cleanly without wedging undo.json.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let a = dir.path().join("a.txt");
+            let b = dir.path().join("b.txt");
+            let c = dir.path().join("c.txt");
+            fs::write(&b, "first-a").unwrap();
+            fs::write(&c, "second-a").unwrap();
+
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            fs::create_dir_all(&logger.log_dir).unwrap();
+            fs::write(
+                &logger.history_path,
+                format!(
+                    "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                    a.display(),
+                    b.display(),
+                    a.display(),
+                    c.display(),
+                ),
+            )
+            .unwrap();
+
+            let result = restore(&logger, true, None).unwrap();
+            assert!(result.failed.is_empty(), "{result:?}");
+            assert_eq!(result.success.len(), 2, "{result:?}");
+            assert_eq!(fs::read_to_string(&a).unwrap(), "second-a");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("a (1).txt")).unwrap(),
+                "first-a"
+            );
+            assert!(!b.exists() && !c.exists());
+            assert!(logger.snapshot(true).unwrap().entries().is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_last_missing_peer_cannot_reuse_a_just_restored_file() {
+        for (first, middle, last, use_renamer) in [
+            ("a.txt", "b.txt", "c.txt", false), // shift
+            ("b.txt", "a.txt", "b.txt", false), // swap
+            ("a.txt", "b.txt", "c.txt", true),
+            ("b.txt", "a.txt", "b.txt", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = if use_renamer {
+                let sub = dir.path().join("sub");
+                fs::create_dir(&sub).unwrap();
+                sub.join("..")
+            } else {
+                dir.path().to_owned()
+            };
+            let first = base.join(first);
+            let middle = base.join(middle);
+            let last = base.join(last);
+            fs::write(&last, "survivor").unwrap();
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            fs::create_dir(&logger.log_dir).unwrap();
+            fs::write(
+                &logger.last_path,
+                format!(
+                    "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                    first.display(),
+                    middle.display(),
+                    middle.display(),
+                    last.display()
+                ),
+            )
+            .unwrap();
+
+            let result = restore(&logger, false, None).unwrap();
+            assert_eq!(result.success, [(last.clone(), middle.clone())]);
+            assert_eq!(result.failed.len(), 1);
+            assert_eq!(result.failed[0].0, middle);
+            assert_eq!(result.failed[0].1, first);
+            assert_eq!(fs::read_to_string(&middle).unwrap(), "survivor");
+            assert!(!last.exists() && !first.exists());
+            assert_eq!(
+                logger.snapshot(false).unwrap().entries(),
+                &[(first, middle)]
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_duplicate_source_does_not_replay_a_missing_shift_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c, x, y, z] = ["a", "b", "c", "x", "y", "z"].map(|name| dir.path().join(name));
+        fs::write(&c, "survivor").unwrap();
+        fs::write(&z, "other").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir(&logger.log_dir).unwrap();
+        let entries = [(&a, &b), (&b, &c), (&x, &z), (&y, &z)];
+        let log: String = entries
+            .iter()
+            .map(|(from, to)| format!("{}{SEPARATOR}{}\n", from.display(), to.display()))
+            .collect();
+        fs::write(&logger.last_path, log).unwrap();
+        let result = restore(&logger, false, None).unwrap();
+        assert_eq!(result.success.len(), 2);
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(fs::read_to_string(&b).unwrap(), "survivor");
+        assert_eq!(fs::read_to_string(&y).unwrap(), "other");
+        assert!(!a.exists() && !c.exists() && !x.exists() && !z.exists());
+        assert_eq!(logger.snapshot(false).unwrap().entries(), &[(a, b), (x, z)]);
+    }
+
+    #[test]
+    fn restore_step_error_preserves_prior_progress_and_logs_only_the_failing_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        let operation = logger.lock_operation().unwrap();
+        let mut checked = logger.begin_restore_locked_session(operation).unwrap();
+        let mut result = RenameResult::default();
+        let phase = [pair(&dir.path().join("b"), &dir.path().join("a"))];
+        let error = || Err(PipelineError::Absolute("phase failed".into()));
+        assert!(merge_restore_step(&mut result, &mut checked, &phase, error()).is_err());
+        assert!(result.failed.is_empty());
+
+        let skipped = dir.path().join("unchanged");
+        result.skipped.push(skipped.clone());
+        assert!(!merge_restore_step(&mut result, &mut checked, &phase, error()).unwrap());
+        assert_eq!(result.skipped, [skipped]);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].0, phase[0].old);
+        assert_eq!(result.failed[0].1, phase[0].requested_new);
+        assert_eq!(
+            fs::read_to_string(&logger.error_path)
+                .unwrap()
+                .matches("phase failed")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn legacy_history_stops_before_older_phase_after_missing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let missing = dir.path().join("missing");
+        fs::write(&b, "older").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir(&logger.log_dir).unwrap();
+        fs::write(
+            &logger.history_path,
+            format!(
+                "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                a.display(),
+                b.display(),
+                a.display(),
+                missing.display()
+            ),
+        )
+        .unwrap();
+
+        let result = restore(&logger, true, None).unwrap();
+        assert!(result.success.is_empty());
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].0, missing);
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "older");
+        assert_eq!(
+            logger.snapshot(true).unwrap().entries(),
+            &[(a.clone(), b), (a, missing)]
+        );
+    }
+
+    #[test]
+    fn legacy_history_stops_at_intermediate_path_if_undo_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let c = dir.path().join("c");
+        fs::write(&c, "payload").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir(&logger.log_dir).unwrap();
+        fs::write(
+            &logger.history_path,
+            format!(
+                "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                a.display(),
+                b.display(),
+                b.display(),
+                c.display()
+            ),
+        )
+        .unwrap();
+        let snapshot = logger.snapshot(true).unwrap();
+        let operation = logger.lock_operation().unwrap();
+        let imported = snapshot.import_legacy_for_restore(&logger).unwrap();
+        let mut refs = snapshot.entry_refs(imported).unwrap();
+        refs.reverse();
+        let mut checked = logger.begin_restore_locked_session(operation).unwrap();
+        let saved = dir.path().join("saved-undo.json");
+        fs::rename(&logger.undo_path, &saved).unwrap();
+        fs::create_dir(&logger.undo_path).unwrap();
+
+        let result = restore_session(
+            &logger,
+            &mut checked,
+            &[pair(&c, &b), pair(&b, &a)],
+            vec![None; 2],
+            refs,
+            true,
+        )
+        .unwrap();
+        assert_eq!(result.success, [(c.clone(), b.clone())]);
+        assert_eq!(result.state_errors.len(), 1);
+        assert!(result.failed.is_empty() && result.log_errors.is_empty());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "payload");
+        assert!(!a.exists() && !c.exists());
+        assert!(logger.undo_path.is_dir());
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
+        assert_eq!(state["sessions"][0]["entries"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn legacy_last_duplicate_target_aborts_without_creating_undo_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let c = dir.path().join("c.txt");
+        fs::write(&b, "B").unwrap();
+        fs::write(&c, "C").unwrap();
+
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::write(
+            &logger.last_path,
+            format!(
+                "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                a.display(),
+                b.display(),
+                a.display(),
+                c.display(),
+            ),
+        )
+        .unwrap();
+
+        let err = restore(&logger, false, None).unwrap_err();
+        assert!(matches!(err, PipelineError::DuplicateTarget(_)), "{err:?}");
+        assert!(
+            !logger.undo_path.exists(),
+            "preflight failure must not persist undo.json"
+        );
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&c).unwrap(), "C");
+        assert!(!a.exists());
+    }
+
+    #[test]
+    fn multi_session_restore_preserves_earlier_session_progress_when_older_session_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let c = dir.path().join("c.txt");
+        let x = dir.path().join("x.txt");
+        let y = dir.path().join("y.txt");
+        fs::write(&b, "B").unwrap();
+        fs::write(&c, "C").unwrap();
+        fs::write(&y, "Y").unwrap();
+
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        let state = serde_json::json!({
+            "version": 1,
+            "next_session_id": 3,
+            "cursor": { "Session": 2 },
+            "sessions": [
+                {
+                    "id": 1,
+                    "entries": [
+                        { "id": 0, "old": a, "new": b, "identity": null, "legacy_identity": true },
+                        { "id": 1, "old": a, "new": c, "identity": null, "legacy_identity": true }
+                    ]
+                },
+                {
+                    "id": 2,
+                    "entries": [
+                        { "id": 0, "old": x, "new": y, "identity": null, "legacy_identity": true }
+                    ]
+                }
+            ]
+        });
+        fs::write(
+            &logger.undo_path,
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let result = restore(&logger, true, None).unwrap();
+        assert_eq!(result.success, [(y.clone(), x.clone())], "{result:?}");
+        assert_eq!(result.failed.len(), 2, "{result:?}");
+        assert_eq!(fs::read_to_string(&x).unwrap(), "Y");
+        assert!(!y.exists());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&c).unwrap(), "C");
+        assert_eq!(
+            logger.snapshot(true).unwrap().entries(),
+            &[(a.clone(), b.clone()), (a, c)]
+        );
+    }
+
+    #[test]
+    fn absolute_restore_moves_directory_before_incoming_file_at_either_location() {
+        for destination in ["sub", "old_sub"] {
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("sub");
+            let old_sub = dir.path().join("old_sub");
+            let outside = dir.path().join("outside.txt");
+            let target = dir.path().join(destination).join("a.txt");
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("existing"), "inside").unwrap();
+            fs::write(&outside, "incoming").unwrap();
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            fs::create_dir(&logger.log_dir).unwrap();
+            // The incoming file is encountered first in reverse log order.
+            fs::write(
+                &logger.last_path,
+                format!(
+                    "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                    old_sub.display(),
+                    sub.display(),
+                    target.display(),
+                    outside.display()
+                ),
+            )
+            .unwrap();
+
+            let result = restore(&logger, false, None).unwrap();
+            assert!(result.failed.is_empty(), "{result:?}");
+            assert_eq!(
+                result.success,
+                [
+                    (sub.clone(), old_sub.clone()),
+                    (outside.clone(), target.clone())
+                ]
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "incoming");
+            assert_eq!(
+                fs::read_to_string(old_sub.join("existing")).unwrap(),
+                "inside"
+            );
+            assert_eq!(sub.exists(), destination == "sub");
+            assert!(!outside.exists());
+            assert!(logger.snapshot(false).unwrap().entries().is_empty());
+        }
+    }
+
+    #[test]
+    fn absolute_restore_acyclic_component_fallback_sorts_chain_and_directory_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_sub = dir.path().join("old_sub");
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let a = sub.join("a.txt");
+        let b = sub.join("b.txt");
+        let c = sub.join("c.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        // Reverse order is: [sub -> old_sub, sub/a -> sub/b, sub/b -> sub/c].
+        // Combined MovePlan fails on directory dependency (`sub`), so fallback must run
+        // `sub/b -> sub/c` first, then `sub/a -> sub/b`, then `sub -> old_sub`.
+        fs::write(
+            &logger.last_path,
+            format!(
+                "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                c.display(),
+                b.display(),
+                b.display(),
+                a.display(),
+                old_sub.display(),
+                sub.display(),
+            ),
+        )
+        .unwrap();
+
+        let result = restore(&logger, false, None).unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        assert_eq!(result.success.len(), 3, "{result:?}");
+        assert!(!sub.exists());
+        assert_eq!(fs::read_to_string(old_sub.join("b.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(old_sub.join("c.txt")).unwrap(), "B");
+        assert!(!old_sub.join("b (1).txt").exists());
+        assert!(logger.snapshot(false).unwrap().entries().is_empty());
     }
 }
