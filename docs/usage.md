@@ -15,7 +15,7 @@
 
 `stem` 和 `ext` 以最后一个扩展名为界，填写扩展名时通常要带 `.`。用 `full` 改名并移动时，程序会按需创建目标目录
 
-`full` 模式还能直接移动文件：在行首写入相对目录，文件会移到该目录，目录不存在时自动创建。相对路径以 Onomedit 的当前工作目录为基准。加上 `--absolute` 后编辑器给出绝对路径，可以把文件移到任意位置
+`full` 模式还能直接移动文件：在行首写入相对目录，文件会移到该目录，目录不存在时自动创建。相对路径以 Onomedit 的当前工作目录为基准。使用 `--absolute` 会默认本次启用 `full` 并在编辑器中给出绝对路径，可以把文件移到任意位置
 
 用 `--path-type` 临时指定模式
 
@@ -187,9 +187,10 @@ onomedit rename "*.jpeg" --path-type ext
 
 ### `--absolute`
 
-本次运行使用 `full` 路径类型时，可以用 `--absolute` 将选中的文件和目录以绝对路径写入编辑器。配置已设为 `full` 时可省略 `--path-type full`。按原顺序在每行填写一个完整的目标路径
+将选中的文件和目录以绝对路径写入编辑器。未显式指定 `--path-type` 时，`--absolute` 默认本次启用 `full` 路径类型（即使配置为 `stem` 等其他模式也无需额外写 `--path-type full`）；显式传入 `--path-type full --absolute` 同样有效，但同时指定非 `full` 的 `--path-type` 会因冲突而被拒绝。按原顺序在每行填写一个完整的目标路径
 
 ```powershell
+onomedit rename --absolute --dry-run '.\照片\*.jpg'
 onomedit rename --path-type full --absolute --dry-run '.\照片\*.jpg'
 ```
 

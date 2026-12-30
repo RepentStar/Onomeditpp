@@ -91,7 +91,7 @@ onomedit config set-editor code -w  # VS Code，等待临时文件关闭
 | -------------- | --------------------------------------------------------------------- | --------------------------------- |
 | 编辑器批量改名 | 名字写进临时文件，记事本 / VS Code / Vim 的查找替换、多光标、宏随便用 | `onomedit rename "*.jpg"`         |
 | 四种编辑范围   | 只改主名、全名、扩展名，或是整条路径                                  | `--path-type ext`                 |
-| 改名顺带搬家   | `full` 模式写新目录就移过去，文件夹自动建；`--absolute` 能跨目录      | `--path-type full --absolute`     |
+| 改名顺带搬家   | `full` 模式写新目录就移过去，文件夹自动建；`--absolute` 可直接跨目录  | `--absolute`                      |
 | 模板占位符     | `${seq()}`、`${date()}`、`${upper()}` 等变量函数自由组合              | 编辑器里写 `旅行-${seq(width=3)}` |
 | 剪贴板 / 管道  | 资源管理器复制后改名，或者管道喂路径                                  | `onomedit rename`                 |
 | 通配符 & 递归  | glob 匹配，`-r` 或 `**` 一次搜遍各层子目录                            | `rename ".\照片\*.jpg" -r`        |
@@ -268,10 +268,10 @@ onomedit rename ".\照片\*.jpg" --path-type full --dry-run
 
 将编辑器中的一行从 `.\照片\原图.jpg` 改为 `.\归档\旅行\原图.jpg`，文件就会移动到目标目录，所需目录会自动创建
 
-需要跨目录填写完整目标路径时，使用 `--absolute`
+需要跨目录填写完整目标路径时，直接加上 `--absolute`（未显式指定 `--path-type` 时默认本次启用 `full`，无需再写 `--path-type full`；显式传入 `--path-type full --absolute` 同样有效，但不能与非 `full` 的 `--path-type` 混用）
 
 ```powershell
-onomedit rename ".\照片\*.jpg" --path-type full --absolute --dry-run
+onomedit rename ".\照片\*.jpg" --absolute --dry-run
 ```
 
 例如把 `C:\素材\照片\原图.jpg` 改为 `C:\素材\归档\旅行\原图.jpg`。普通 `full` 模式允许相对路径，使用模板时需要填写完整的绝对路径。绝对路径的校验规则见 [路径与输入](docs/usage.md#--absolute)

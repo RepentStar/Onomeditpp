@@ -220,7 +220,7 @@ struct RenameArgs {
     no_gitignore: bool,
     #[arg(long, value_parser = PathType::ALL, help = "覆盖路径类型")]
     path_type: Option<String>,
-    #[arg(long, help = "本次使用绝对路径编辑（仅适用于 full）")]
+    #[arg(long, help = "本次使用绝对路径编辑（默认启用 full 路径类型）")]
     absolute: bool,
     #[arg(long, help = "多标签编辑器：直接轮询等保存")]
     multi_tab: bool,
@@ -1338,7 +1338,7 @@ options:
   --no-gitignore        包含 Git 忽略的路径（仅本次运行）
   --path-type {full,name,stem,ext}
                         覆盖路径类型
-  --absolute            本次使用绝对路径编辑（仅适用于 full）
+  --absolute            本次使用绝对路径编辑（默认启用 full 路径类型）
   --multi-tab           多标签编辑器：直接轮询等保存
   --timeout TIMEOUT     编辑器等待超时（秒）
   --sort-by KEY         临时重命名顺序：default 原顺序、name 名称、path 路径、mtime 修改时间、ctime
@@ -1357,7 +1357,7 @@ options:
 示例:
   onomedit rename a.txt b.txt
   onomedit rename *.jpg --dry-run
-  onomedit rename --path-type full --absolute --dry-run *.jpg
+  onomedit rename --absolute --dry-run *.jpg
   onomedit rename "照片/*.jpg" -r --dry-run  递归匹配子目录
   onomedit rename --no-editor --path-type name  仅应用规则不拉起编辑器
   onomedit rename *.txt --exclude h d --dry-run  临时排除隐藏文件与目录
@@ -1843,7 +1843,7 @@ options:
   --no-editor    Apply rules without opening the editor
   --no-gitignore Include Git-ignored paths for this invocation
   --path-type    Override the path type
-  --absolute     Edit absolute paths for this run (requires full)
+  --absolute     Edit absolute paths for this run (defaults to full)
   --multi-tab    Poll a multi-tab editor for saves
   --timeout      Editor wait timeout in seconds
   --sort-by      Temporary rename order: default, name, path, mtime, ctime, size
@@ -1861,6 +1861,7 @@ options:
 Examples:
   onomedit rename a.txt b.txt
   onomedit rename *.jpg --dry-run
+  onomedit rename --absolute --dry-run *.jpg
   onomedit rename "photos/*.jpg" -r --dry-run
   onomedit rename --no-editor --path-type name
   onomedit rename *.txt --exclude h d --dry-run
@@ -2272,18 +2273,21 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
     if let Some(path_type) = args.path_type {
         settings.path_type = path_type.parse::<PathType>().expect("validated path type");
         settings.legacy_values.remove("path_type");
-    }
-    if args.absolute && settings.path_type != PathType::Full {
-        onomedit_core::debug_warn!(
-            "cli.rename",
-            "rejected --absolute with path_type={}",
-            settings.path_type
-        );
-        localized_error(&match current() {
-            Language::ZhCn => "--absolute 仅适用于 full 路径类型",
-            Language::EnUs => "--absolute requires the full path type",
-        });
-        return 2;
+        if args.absolute && settings.path_type != PathType::Full {
+            onomedit_core::debug_warn!(
+                "cli.rename",
+                "rejected --absolute with path_type={}",
+                settings.path_type
+            );
+            localized_error(&match current() {
+                Language::ZhCn => "--absolute 仅适用于 full 路径类型",
+                Language::EnUs => "--absolute requires the full path type",
+            });
+            return 2;
+        }
+    } else if args.absolute {
+        settings.path_type = PathType::Full;
+        settings.legacy_values.remove("path_type");
     }
     if args.multi_tab {
         settings.multi_tab = true;

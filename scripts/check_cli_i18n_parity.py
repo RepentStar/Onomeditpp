@@ -67,7 +67,7 @@ CASES = [
     Case("config-set", ("config", "set", "preview.diff", "true"), 0, "preview.diff = true", "preview.diff = true", "stdout", exact=True),
     Case("config-set-editor", ("config", "set-editor", "nvim"), 0, "编辑器已设置为: nvim", "Editor set to: nvim", "stdout", exact=True),
     Case("config-reset", ("config", "reset"), 0, "配置已重置为默认值", "Configuration reset to defaults", "stdout", exact=True),
-    Case("absolute-with-stem", ("rename", "a.txt", "--absolute"), 2, "--absolute 仅适用于 full 路径类型", "--absolute requires the full path type", exact=True),
+    Case("absolute-with-stem", ("rename", "a.txt", "--absolute", "--path-type", "stem"), 2, "--absolute 仅适用于 full 路径类型", "--absolute requires the full path type", exact=True),
     Case("empty-pipe", ("rename", "--no-editor"), 1, "管道未提供任何路径", "stdin did not provide any paths", exact=True),
     Case("no-files", ("rename", "missing.txt", "--no-editor"), 1, "没有可处理的文件", "No files to process", exact=True),
     Case("pipe-missing-file", ("rename", "--no-editor"), 1, "提示:", "Tip:", stdin="missing.txt\n"),

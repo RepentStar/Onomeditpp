@@ -4035,6 +4035,101 @@ foreach ($case in $cases) {
 }
 
 #[test]
+fn absolute_cli_defaults_to_full_when_path_type_omitted_and_rejects_explicit_non_full() {
+    for (language, expected_err, expected_help) in [
+        (
+            "zh-CN",
+            "--absolute 仅适用于 full 路径类型",
+            "本次使用绝对路径编辑（默认启用 full 路径类型）",
+        ),
+        (
+            "en-US",
+            "--absolute requires the full path type",
+            "Edit absolute paths for this run (defaults to full)",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("work");
+        let config_root = dir.path().join("config");
+        let config_dir = localized_config(
+            &config_root,
+            language,
+            serde_json::json!({
+                "path_type": "stem",
+                "expand_subdirs": false,
+                "exclude": {"hidden": false, "system": false, "symlinks": false}
+            }),
+        );
+        let config_path = config_dir.join("config.json");
+        let config_before = fs::read(&config_path).unwrap();
+        fs::create_dir(&origin).unwrap();
+        let source = origin.join("sample.txt");
+        fs::write(&source, "payload").unwrap();
+
+        let cli = |args: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_onomedit-cli"));
+            command
+                .current_dir(&origin)
+                .args(args)
+                .env("APPDATA", &config_root)
+                .env("XDG_CONFIG_HOME", &config_root)
+                .env("HOME", &config_root);
+            run_command(&mut command, None)
+        };
+
+        // 1. Omitting `--path-type` with `--absolute` defaults to `full` even when config has `stem`.
+        let preview = cli(&[
+            "rename",
+            "--absolute",
+            "--no-editor",
+            "--dry-run",
+            "sample.txt",
+        ]);
+        let stdout = String::from_utf8_lossy(&preview.stdout);
+        let stderr = String::from_utf8_lossy(&preview.stderr);
+        assert!(preview.status.success(), "{language}: {stderr}");
+        assert!(stderr.is_empty(), "{language}: {stderr}");
+        assert!(
+            stdout.contains(source.to_str().unwrap()),
+            "{language} should preview absolute path: {stdout}"
+        );
+        assert_eq!(
+            fs::read(&config_path).unwrap(),
+            config_before,
+            "{language}: --absolute must not mutate config.json"
+        );
+
+        // 2. Explicit non-full `--path-type` with `--absolute` still fails with exit code 2.
+        for path_type in ["stem", "name", "ext"] {
+            let invalid = cli(&[
+                "rename",
+                "--absolute",
+                "--path-type",
+                path_type,
+                "--no-editor",
+                "--dry-run",
+                "sample.txt",
+            ]);
+            let err = String::from_utf8_lossy(&invalid.stderr);
+            assert_eq!(
+                invalid.status.code(),
+                Some(2),
+                "{language} {path_type}: {err}"
+            );
+            assert!(err.contains(expected_err), "{language} {path_type}: {err}");
+        }
+
+        // 3. Help text reflects the updated default-to-full contract.
+        let help = cli(&["help", "rename"]);
+        assert!(help.status.success());
+        assert!(
+            String::from_utf8_lossy(&help.stdout).contains(expected_help),
+            "{language} help missing {expected_help:?}"
+        );
+    }
+}
+
+#[test]
 fn config_set_non_finite_timeout_and_rename_inline_flag_errors_localize_properly() {
     let root = tempfile::tempdir().unwrap();
     localized_config(root.path(), "zh-CN", serde_json::json!({}));

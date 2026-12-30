@@ -200,10 +200,10 @@
     {
       "name": "help_rename",
       "args": ["help", "rename"],
-      "stdout_len": 3107,
-      "stdout_fnv1a64": "23453d1bec10efb7",
-      "stdout_windows_len": 3155,
-      "stdout_windows_fnv1a64": "f1cb900fb98fe66b"
+      "stdout_len": 3103,
+      "stdout_fnv1a64": "6baae1e4e1f2404b",
+      "stdout_windows_len": 3151,
+      "stdout_windows_fnv1a64": "6697cab10cad362b"
     },
     {
       "name": "help_restore",
