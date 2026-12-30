@@ -24,17 +24,17 @@
 | Windows 下载 | 适用场景 | 启动方式 |
 | --- | --- | --- |
 | [onomedit.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit.exe) | **推荐**，命令行和图形界面 | `.\onomedit.exe version`，无参数打开 GUI，附带控制台 |
-| [onomedit-cli.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli.exe) | 命令行和脚本，无 GUI 依赖 | `.\onomedit-cli.exe version` |
+| [onomedit-cli.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli.exe) | 仅命令行和脚本使用 | `.\onomedit-cli.exe version` |
 | [onomedit-gui.exe](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-gui.exe) | 只用图形界面 | 双击启动，无控制台 |
 
 | Linux CLI 下载 | 适用场景 | 启动方式 |
 | --- | --- | --- |
-| [onomedit-cli-linux-x86_64.tar.gz](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli-linux-x86_64.tar.gz) | Linux x86_64 静态纯 CLI，无 glibc 依赖 | `tar -xzf onomedit-cli-linux-x86_64.tar.gz && ./onomedit-cli version` |
-| [onomedit-cli-linux-aarch64.tar.gz](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli-linux-aarch64.tar.gz) | Linux ARM64 静态纯 CLI，无 glibc 依赖 | `tar -xzf onomedit-cli-linux-aarch64.tar.gz && ./onomedit-cli version` |
+| [onomedit-cli-linux-x86_64.tar.gz](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli-linux-x86_64.tar.gz) | Linux x86_64 纯命令行版（开箱即用） | `tar -xzf onomedit-cli-linux-x86_64.tar.gz && ./onomedit-cli version` |
+| [onomedit-cli-linux-aarch64.tar.gz](https://github.com/RepentStar/Onomeditpp/releases/latest/download/onomedit-cli-linux-aarch64.tar.gz) | Linux ARM64 纯命令行版（开箱即用） | `tar -xzf onomedit-cli-linux-aarch64.tar.gz && ./onomedit-cli version` |
 
-Windows 三个文件任选一个，无需改名、配置 `PATH` 或安装 Python。若提示缺少 `VCRUNTIME140.dll`，请安装微软官方的 [Visual C++ v14 x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe)。图形界面还需要支持 OpenGL 2.0 或更高版本的显卡驱动
+Windows 三个文件任选一个即可直接运行，无需安装或配置环境变量。若提示缺少 `VCRUNTIME140.dll`，请安装微软官方的 [Visual C++ v14 x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe)；使用图形界面需要显卡驱动支持 OpenGL 2.0 或更高版本
 
-Linux 提供 musl 静态链接的纯 CLI 归档（无 glibc 依赖），解压后保留可执行权限并附带 `LICENSE`，不包含 `gui` 子命令；如需在 Linux 上使用图形界面，请参见[开发与打包](docs/development.md)从源码构建
+Linux 发行包为独立静态构建的纯命令行版本，不依赖系统运行库，解压即可运行（不含图形界面）。如需在 Linux 上使用图形界面，请参见[开发与打包](docs/development.md)从源码构建
 
 ## 快速上手
 
@@ -58,7 +58,7 @@ New-Item -ItemType File -Path photo-a.jpg, photo-b.jpg, photo-c.jpg
 
 ### 2. 执行并核对
 
-确认预览无误后，去掉 `--dry-run` 再运行一次，重复刚才的替换。**普通批次保存并关闭编辑器后可能直接执行**
+确认预览无误后，去掉 `--dry-run` 再运行一次，重复刚才的替换。**普通批次在保存并关闭编辑器后会直接执行重命名**
 
 ```powershell
 .\onomedit.exe rename "photo-*.jpg" --sort-by name
@@ -98,17 +98,17 @@ onomedit config set-editor code -w  # VS Code，等待临时文件关闭
 | 目录展开       | `--depth` 控制展开几层，`0` 就是改目录本身                            | `--depth 2`                       |
 | 历史 & 撤销    | 看记录、逐级恢复，`--partial` 还能挑着恢复                            | `onomedit restore`                |
 | 排序 & 编号    | 按名称 / 时间 / 大小排序，`--reverse` 反转，编号顺序跟着走            | `--sort-by mtime`                 |
-| Git 忽略过滤   | 默认按 Git 忽略规则过滤，Git 缺失或检查失败时保留候选项               | `--no-gitignore` 可关             |
+| Git 忽略过滤   | 默认跳过 `.gitignore` 忽略的文件，未安装 Git 也能正常使用             | `--no-gitignore` 可关             |
 | 排除项         | 默认跳过隐藏 / 系统 / 符号链接，还能追加文件、目录、只读              | `--exclude h s`                   |
 | 自动规则与预设 | 常用替换 / 正则 / 大小写 / 插入存成规则或预设，支持收藏与导入导出   | `onomedit preset` / `--no-editor` |
-| 预览试跑       | `--dry-run` 只看计划不动文件，还能显示差异和编辑距离                  | `--dry-run`                       |
-| 冲突安全       | 重名整批中止、被占用自动编号、交换 / 链用临时名两阶段搞定             | 自动处理，不用操心                |
+| 预览试跑       | `--dry-run` 只看计划不动文件，可选显示文本差异                        | `--dry-run`                       |
+| 冲突安全       | 重名自动中止、目标被占用自动编号，支持直接互换文件名                  | 自动处理，不用操心                |
 | 名称清理       | 非法字符、保留名、尾随点空格自动收拾干净                              | 默认开启                          |
-| GUI            | 拖拽添加、预览确认、逐项勾选、恢复上次                                | `onomedit gui`                    |
-| 编辑器适配     | 自动探测编辑器，支持 `code -w`、多标签轮询、超时控制                  | `config set-editor code -w`       |
-| 配置 & 语言    | 查看 / 修改 / 重置配置，中英文切换，与 Python 版共用配置目录          | `onomedit config`                 |
+| GUI            | 拖拽添加、内置编辑、预览确认、逐项勾选、恢复上次                      | `onomedit gui`                    |
+| 编辑器适配     | 自动探测编辑器，支持 VS Code 等多标签编辑器和超时保护                 | `config set-editor code -w`       |
+| 配置 & 语言    | 支持中英文界面，可按需自定义默认行为                                  | `onomedit config`                 |
 | Shell 补全     | bash / zsh / fish / pwsh / psc 补全脚本                               | `onomedit completion pwsh`        |
-| 调试日志       | `--debug` 记录收集、编辑器等待、移动与恢复细节                        | `onomedit rename *.jpg --debug`   |
+| 调试日志       | 遇到问题时可用 `--debug` 记录排查日志                                 | `onomedit rename *.jpg --debug`   |
 | 三种发行版     | 完整版、纯 CLI、纯 GUI，按需下载                                      | 见[安装](#安装)                   |
 
 ## 使用 GUI
@@ -122,7 +122,7 @@ onomedit
 
 1. 通过“添加文件”“添加文件夹”“从剪贴板”或拖拽加入路径
 2. 选择路径类型；处理目录内容时，勾选“展开子文件夹”并设置层级
-3. 点击“开始”打开编辑器，保存并关闭后执行重命名
+3. 点击“开始”打开外部编辑器，保存并关闭后执行重命名；也可以点击“内置编辑”直接在软件内批量修改
 4. 点击“预览”可先查看只读计划；“直接应用规则”会跳过编辑器
 
 普通批次默认在编辑后直接执行，模板批次始终显示确认窗口。逐项确认、执行后保留窗口等设置见 [GUI 使用说明](docs/gui.md)
@@ -215,7 +215,7 @@ onomedit rename "*.jpg" --sort-by mtime --dry-run
 
 保存后，模板按编辑器中的行顺序生成 `旅行-001.jpg`、`旅行-002.jpg`、`旅行-003.jpg`。`mtime` 指文件修改时间，与照片的 EXIF 拍摄时间可能不同。加上 `--reverse` 可反转顺序
 
-要把拍摄时间写进文件名，可在编辑器中填写 `${date(taken_at, "yyyyMMdd-HHmmss")}-${stem}`。例如 `IMG_001.jpg` 会变成 `20240501-233025-IMG_001.jpg`。JPEG 和 TIFF 使用相机当地时间，无法读取拍摄时间时回退到 `mtime`。详见[照片拍摄时间](docs/templates.md#照片拍摄时间)
+要把拍摄时间写进文件名，可在编辑器中填写 `${date(taken_at, "yyyyMMdd-HHmmss")}-${stem}`。例如 `IMG_001.jpg` 会变成 `20240501-233025-IMG_001.jpg`。JPEG 和 TIFF 会保留相机当地时间，无法读取拍摄时间时自动改用文件修改时间（`mtime`）。详见[照片拍摄时间](docs/templates.md#照片拍摄时间)
 
 也可以跳过编辑器，直接预览两种 [EXIF 自动规则](docs/auto-rules.md#按-exif-拍摄时间整理照片)
 
@@ -274,7 +274,7 @@ onomedit rename ".\照片\*.jpg" --path-type full --dry-run
 onomedit rename ".\照片\*.jpg" --path-type full --absolute --dry-run
 ```
 
-例如把 `C:\素材\照片\原图.jpg` 改为 `C:\素材\归档\旅行\原图.jpg`。普通 `full` 允许相对路径，含模板的 `full` 计划要求绝对目标。绝对路径的校验规则见 [路径与输入](docs/usage.md#--absolute)
+例如把 `C:\素材\照片\原图.jpg` 改为 `C:\素材\归档\旅行\原图.jpg`。普通 `full` 模式允许相对路径，使用模板时需要填写完整的绝对路径。绝对路径的校验规则见 [路径与输入](docs/usage.md#--absolute)
 
 ![移动文件：相对目录与 absolute 模式](demos/move-paths.gif)
 
@@ -284,7 +284,7 @@ onomedit rename ".\照片\*.jpg" --path-type full --absolute --dry-run
 onomedit rename a.txt b.txt --path-type name --dry-run
 ```
 
-在编辑器中把 `a.txt` 改为 `b.txt`，同时把 `b.txt` 改为 `a.txt`。程序会使用内部临时名称完成交换。重名预检、占用目标编号和重命名链的处理见 [安全与恢复](docs/safety.md#冲突处理)
+在编辑器中把 `a.txt` 改为 `b.txt`，同时把 `b.txt` 改为 `a.txt`。程序会自动安全地完成互换，无需手动中转。重名预检、占用目标编号和循环改名的处理见 [安全与恢复](docs/safety.md#冲突处理)
 
 ![冲突处理：重名目标整批中止，占用目标自动编号](demos/conflict-safety.gif)
 

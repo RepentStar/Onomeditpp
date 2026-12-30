@@ -37,13 +37,13 @@ onomedit rename "*.jpg" "*.tif" --preset taken_at_daily_seq --sort-by name --no-
 
 同一天的照片在本批次共用一个计数器，即使来自不同文件夹或不在相邻行。编号跟随行序，所以上表中早上拍的 `c.jpg` 排到 `002`。新批次会重新计数
 
-两种预设都使用 [`taken_at`](templates.md#照片拍摄时间)，读取 JPEG 和经典 TIFF 的 EXIF `DateTimeOriginal`，保留相机当地时间。缺少有效拍摄时间或格式不支持时，会用该文件的**修改时间**。混合目录中请用通配符限定照片范围，其他文件也会按修改时间改名
+两种预设都使用 [`taken_at`](templates.md#照片拍摄时间)，读取 JPEG 和 TIFF 的 EXIF 拍摄时间，保留相机当地时间。缺少有效拍摄时间或格式不支持时，会改用该文件的**修改时间**。混合目录中请用通配符限定照片范围，避免其他文件也被按修改时间改名
 
 ### 自定义连拍照片的命名
 
 要区分同一秒内连拍的照片，可以加上毫秒并保留原名。例如 `IMG_0042.JPG` 变成 `20240501-233025-123-IMG_0042.JPG`。如果 EXIF 只记录到秒，毫秒位为 `000`
 
-将下面的内容保存为 UTF-8 文件 `burst.json`。条件只匹配 `IMG_` 加数字的主文件名，已加过前缀的照片会跳过
+将下面的内容保存为 `burst.json`。条件只匹配 `IMG_` 加数字的主文件名，已加过前缀的照片会自动跳过
 
 ```json
 {
@@ -87,7 +87,7 @@ onomedit config set auto_rules '[{"scope":"stem","kind":"replace","find":"old","
 # 忽略大小写替换：IMG、Img、img → photo
 onomedit config set auto_rules '[{"scope":"stem","kind":"replace_icase","find":"img","replace":"photo"}]'
 
-# 正则替换：img12 → photo-12；反向引用使用 Python re 语法
+# 正则替换：img12 → photo-12；反向引用使用 \1、\2 等写法
 onomedit config set auto_rules '[{"scope":"stem","kind":"regex","find":"^img(\\d+)$","replace":"photo-\\1"}]'
 
 # 转为小写
@@ -166,27 +166,26 @@ onomedit config set auto_rules '[]'           # 清空规则
 
 ### 存储方式与兼容性
 
-- 预设库与收藏状态保存在配置目录的侧车文件 `rule_presets.json` 中（详见[配置文件位置](configuration.md#配置文件位置)），采用原子写入、文件锁与外部修改检测，兼容 UTF-8 BOM 并保留未知顶层字段
-- `config.json` 保持 `version = 1` 格式不变，仍与 Python 版及旧版 Rust 版兼容；执行 `onomedit config reset` 只重置 `config.json`，不会清空 `rule_presets.json`
-- 尚未保存任何自定义预设或收藏时不会创建 `rule_presets.json`；若该文件 JSON 损坏，加载时会先备份为 `rule_presets.json.bak` 并恢复干净的默认状态
+- 自定义预设与收藏独立保存在配置目录的 `rule_presets.json` 中（详见[配置文件位置](configuration.md#配置文件位置)），只有在保存自定义预设或收藏后才会创建
+- 执行 `onomedit config reset` 只会重置常规配置，不会清空已保存的预设和收藏
+- 若预设文件损坏，程序会先备份为 `rule_presets.json.bak` 并恢复默认状态
 
 ### 保存、套用、收藏与导入导出
 
-- **单次临时套用**：`onomedit rename ... --preset PRESET` 仅在本次运行覆盖 `auto_rules`，不写入 `config.json`（受 `apply_rules` 总开关控制）
+- **单次临时套用**：`onomedit rename ... --preset PRESET` 仅在本次运行使用该预设，不修改已保存的配置（受 `apply_rules` 总开关控制）
 - **应用到配置**：`onomedit preset apply PRESET` 默认将预设规则**追加**到当前 `auto_rules` 末尾；传入 `--replace` 可**替换**当前规则
-- **保存自定义预设**：`onomedit preset save NAME` 保存当前 `config.json` 中的 `auto_rules`（可加 `--enabled-only` 仅保存已启用规则、`--favorite` 加入收藏）；重名时默认自动另存为副本（如 `名称 (2)`），显式传入 `--overwrite` 才覆盖同名自定义预设
-- **收藏**：内置预设与自定义预设均可收藏（`onomedit preset favorite PRESET`，加 `--off` 取消），便于筛选与置顶展示
-- **导入（3 种 JSON 格式，上限 1 MiB）**：`onomedit preset import FILE` 支持 UTF-8（可选 BOM），整批校验通过后才写入，不会覆盖已有自定义预设，重名自动另存为 `名称 (2)`、`名称 (3)` 副本（冲突或内置 ID 会自动重新分配 `user.<uuid>`）；规则内若含无效正则会保留并输出提示
+- **保存自定义预设**：`onomedit preset save NAME` 保存当前配置中的 `auto_rules`（可加 `--enabled-only` 仅保存已启用规则、`--favorite` 加入收藏）；重名时默认另存为副本（如 `名称 (2)`），显式传入 `--overwrite` 才会覆盖同名预设
+- **收藏**：内置预设与自定义预设均可收藏（`onomedit preset favorite PRESET`，加 `--off` 取消），方便筛选与置顶查看
+- **导入**：`onomedit preset import FILE` 不会覆盖已有自定义预设，重名会自动另存为 `名称 (2)`、`名称 (3)` 副本；支持三种 JSON 格式：
   1. 预设包对象：`{"version": 1, "presets": [...]}`（与 `preset export` 导出格式一致）
-  2. 单个预设对象：`{"name": "...", "description": "...", "favorite": false, "rules": [...]}`（未提供 `name` 时取导入文件名主干）
-  3. 裸 `auto_rules` 规则数组：`[{"scope": "stem", "kind": "replace", ...}]`（可直接导入 `config.json` 中的 `auto_rules` 片段，预设名取文件名主干）
+  2. 单个预设对象：`{"name": "...", "description": "...", "favorite": false, "rules": [...]}`（未提供 `name` 时取导入文件名）
+  3. 裸 `auto_rules` 规则数组：`[{"scope": "stem", "kind": "replace", ...}]`（可直接导入 `config.json` 中的 `auto_rules` 片段，预设名取文件名）
 - **导出**：`onomedit preset export FILE` 默认导出全部自定义预设，传入 `--preset PRESET` 可导出单个指定预设（包括内置预设）
 
 ### 分层回退
 
-1. **GUI 草稿撤销**：在 GUI 中点击预设的“追加”“替换”或“清空”“恢复初始”仅修改内存草稿，可通过“撤销套用”（最多 20 步）或“恢复初始”回退；点击“保存规则”前不会修改 `config.json`
-2. **预设库备份回退**：在覆盖同名预设、删除自定义预设或导入预设前，程序会自动将改动前的 `rule_presets.json` 原子备份为 `rule_presets.json.prev`。运行 `onomedit preset rollback`（或在 GUI 点击“恢复上次预设库”）确认后即可恢复；再次回退会与 `.prev` 互换
-3. **版本回退安全**：因 `config.json` 维持 v1 且预设独立存于 `rule_presets.json`，回退到旧版 Rust 或 Python 版 Onomedit 时无需迁移配置
+1. **GUI 草稿撤销**：在 GUI 中点击预设的“追加”“替换”或“清空”“恢复初始”仅修改当前编辑草稿，可随时通过“撤销套用”或“恢复初始”撤回；点击“保存规则”前不会改动配置
+2. **预设库备份回退**：在覆盖同名预设、删除自定义预设或导入预设前，程序会自动备份改动前的预设库。运行 `onomedit preset rollback`（或在 GUI 点击“恢复上次预设库”）确认后即可恢复；再次回退可切回之前的版本
 
 ### 常用 CLI 示例
 

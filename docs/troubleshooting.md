@@ -31,29 +31,25 @@ onomedit config set exclude.hidden false
 
 ## GUI 无法启动或无法拖拽
 
-确认使用的是完整版 `onomedit.exe` 或纯 GUI 版 `onomedit-gui.exe`，而不是 `onomedit-cli.exe`。从源码运行时不要关闭默认 feature：
+确认使用的是完整版 `onomedit.exe` 或纯 GUI 版 `onomedit-gui.exe`，而不是纯命令行版 `onomedit-cli.exe`（从源码运行时请参见[开发与打包](development.md)）
 
-```powershell
-cargo run -p onomedit --bin onomedit -- gui
-```
-
-若程序可以启动但原生文件对话框、拖拽或编辑器聚焦异常，请记录 Windows 版本、编辑器命令和复现步骤。剪贴板及“添加文件/文件夹”按钮可作为输入替代方式
+若程序可以启动但文件选择框、拖拽或编辑器切换异常，可以先改用“从剪贴板”或“添加文件/文件夹”按钮添加文件，并记录系统和编辑器信息以便反馈
 
 ## Linux 与 WSL 常见问题
 
-- **WSL2 下操作 `/mnt/c` 等 Windows 挂载目录失败**：WSL2 的 `/mnt/c`（9p/drvfs）不支持 Linux 的 `renameat2(RENAME_NOREPLACE)` 无覆盖重命名，程序会安全中止以避免覆盖风险。处理 WSL 内文件请在原生 Linux 文件系统（如 `~/`）中操作；处理 Windows 盘文件请直接使用 Windows 版 `onomedit.exe`
+- **WSL2 下操作 `/mnt/c` 等 Windows 盘目录失败**：WSL2 的跨系统挂载目录不支持安全无覆盖重命名，程序会主动中止以防止意外覆盖文件。处理 WSL 内的文件请在 Linux 目录（如 `~/`）中操作；处理 Windows 磁盘上的文件请直接使用 Windows 版 `onomedit.exe`
 - **Linux 源码运行 GUI 的环境要求**：
-  - 需要支持 OpenGL 2.0 及以上的图形驱动（如 Mesa）以及 X11 或 Wayland 运行库
-  - 中文字体优先通过 `fontconfig`（`fc-list` / `fc-match`）匹配，TTC 字体集合使用匹配到的字面索引（face index）。缺少索引时默认使用第 0 项，索引无效或越界时继续尝试其他候选和常见字体路径。若界面中文显示为方块，请安装 Noto Sans CJK 或文泉驿等中文字体
-  - 原生文件选择框依赖 D-Bus 会话（`DBUS_SESSION_BUS_ADDRESS`）和 `xdg-desktop-portal`；环境缺失时仍可通过拖拽或“从剪贴板”添加路径
-  - 无终端启动的 GUI 模式不能直接运行 `nano`、`vi`、普通 `vim`、`nvim` 等终端编辑器。支持图形界面的 Vim 可用 `vim -g -f`。也可在设置中配置其他图形编辑器（如 `code -w`、`kate`、`gedit`，可用“自动探测”），或直接使用“内置编辑”
+  - 需要支持 OpenGL 2.0 及以上的图形驱动以及桌面环境支持
+  - 若界面中文显示为方块，请安装常见中文字体（如 Noto Sans CJK 或文泉驿）
+  - 原生文件选择框依赖桌面门户服务（如 `xdg-desktop-portal`）；若点击添加按钮无反应，仍可直接拖拽或使用“从剪贴板”添加路径
+  - 无终端启动的 GUI 模式无法直接运行 `nano`、`vi`、普通 `vim`、`nvim` 等终端编辑器。可在设置中改用图形编辑器（如 `code -w`、`kate`、`gedit`、`vim -g -f`，也可点“自动探测”），或直接使用软件的“内置编辑”
 
 ## 收集调试日志（`--debug`）
 
 遇到编辑器未触发保存、文件收集结果不符、移动或恢复失败等问题时，可在命令中添加 `--debug` 复现：
 
 ```powershell
-# CLI 复现（日志输出到 stderr 并追加到配置目录 debug.log）
+# CLI 复现（同时打印到终端并写入 debug.log）
 onomedit rename *.jpg --dry-run --debug
 
 # GUI 复现
@@ -62,4 +58,4 @@ onomedit gui --debug
 onomedit-gui --debug
 ```
 
-调试日志文件位于配置目录下的 `debug.log`（Windows 为 `%APPDATA%\Onomedit\debug.log`，macOS 为 `~/Library/Application Support/Onomedit/debug.log`，Linux 为 `${XDG_CONFIG_HOME:-~/.config}/Onomedit/debug.log`）。文件按会话追加并实时落盘，反馈问题前请先检查并脱敏其中包含的本地文件路径
+调试日志保存在配置目录下的 `debug.log`（Windows 为 `%APPDATA%\Onomedit\debug.log`，macOS 为 `~/Library/Application Support/Onomedit/debug.log`，Linux 为 `${XDG_CONFIG_HOME:-~/.config}/Onomedit/debug.log`）。反馈问题前请先检查并隐藏其中敏感的本地文件路径
