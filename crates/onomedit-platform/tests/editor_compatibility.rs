@@ -97,6 +97,17 @@ fn test_editor() -> &'static Path {
         .executable
 }
 
+fn named_test_editor(directory: &Path, name: &str) -> PathBuf {
+    let executable = directory.join(name);
+    // A parallel spawn can inherit a copy's write handle until exec, causing
+    // ETXTBSY on Linux. Give the compiled binary another name without writing it.
+    #[cfg(unix)]
+    fs::hard_link(test_editor(), &executable).expect("link fake editor");
+    #[cfg(not(unix))]
+    fs::copy(test_editor(), &executable).expect("copy fake editor");
+    executable
+}
+
 fn command_arg(value: &str) -> String {
     if value.chars().any(char::is_whitespace) {
         format!("\"{}\"", value.replace('"', "\\\""))
@@ -161,8 +172,7 @@ fn launcher_and_save_polling_share_the_original_timeout() {
 #[test]
 fn graphical_vim_stays_in_foreground_and_waits_past_first_save() {
     let root = tempfile::tempdir().unwrap();
-    let executable = root.path().join("vim.exe");
-    fs::copy(test_editor(), &executable).unwrap();
+    let executable = named_test_editor(root.path(), "vim.exe");
     let edit_path = root.path().join("edit.txt");
     for flags in ["-g", "-g -f"] {
         fs::write(&edit_path, "original").unwrap();
@@ -183,8 +193,7 @@ fn graphical_vim_stays_in_foreground_and_waits_past_first_save() {
 #[test]
 fn vim_and_neovim_use_process_exit_even_after_quick_exit() {
     let root = tempfile::tempdir().unwrap();
-    let executable = root.path().join("Nvim.EXE");
-    fs::copy(test_editor(), &executable).expect("copy fake editor as Neovim");
+    let executable = named_test_editor(root.path(), "Nvim.EXE");
 
     for (mode, multi_tab, expected_content) in [
         ("exit", false, "original"),
@@ -462,10 +471,8 @@ fn known_single_instance_editor_waits_after_a_slow_launcher_exit() {
 #[test]
 fn explicit_wait_flag_uses_process_exit_unless_multi_tab_is_requested() {
     let root = tempfile::tempdir().unwrap();
-    let executable = root
-        .path()
-        .join(if cfg!(windows) { "code.exe" } else { "code" });
-    fs::copy(test_editor(), &executable).expect("copy fake editor as code");
+    let executable =
+        named_test_editor(root.path(), if cfg!(windows) { "code.exe" } else { "code" });
 
     // code -w without multi_tab waits for process exit even when exiting quickly with no edits.
     let unchanged_path = root.path().join("unchanged.txt");
@@ -908,10 +915,7 @@ fn poll_save_waits_for_truncate_then_write_save_to_settle() {
 #[test]
 fn foreground_terminal_editor_is_terminated_on_timeout() {
     let root = tempfile::tempdir().unwrap();
-    let nvim_exe = root
-        .path()
-        .join(if cfg!(windows) { "nvim.exe" } else { "nvim" });
-    fs::copy(test_editor(), &nvim_exe).expect("copy fake editor as nvim");
+    let nvim_exe = named_test_editor(root.path(), if cfg!(windows) { "nvim.exe" } else { "nvim" });
 
     let edit_path = root.path().join("edit.txt");
     fs::write(&edit_path, "original\n").unwrap();
