@@ -48,10 +48,10 @@ ${date(mtime, "yyyyMMdd")}-${upper(stem)}
 示例：
 
 ```text
-${parent}-${lower(stem)}${ext}
+${parent}-${lower(stem)}
 ```
 
-对 `C:\photos\IMG-001.jpg`，`stem` 模式下主文件名变为 `photos-img-001`，最终文件为 `photos-img-001.jpg`
+对 `C:\photos\IMG-001.jpg`，`stem` 模式下主文件名变为 `photos-img-001`，原扩展名 `.jpg` 自动保留，最终文件为 `photos-img-001.jpg`；若在 `name` 模式下希望保留原扩展名，则需显式写 `${parent}-${lower(stem)}${ext}`
 
 ```text
 edited-${value}

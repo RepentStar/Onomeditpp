@@ -555,16 +555,7 @@ impl RenamePipeline {
                 let operation = (|| {
                     absolute_path::target(&full, false)?;
                     for rule in &compiled_rules {
-                        let current = PathItem::with_directory_hint(&full, item.is_dir());
-                        let value = rule.apply(&current.field(rule.scope()));
-                        if rule.scope() != PathType::Full {
-                            absolute_path::check_name_segment(&value)?;
-                            if cfg!(windows) && value.contains(':') {
-                                return Err(io::Error::other("路径包含 Windows 备用数据流分隔符"));
-                            }
-                        }
-                        full = current.with_field(rule.scope(), &value);
-                        absolute_path::target(&full, false)?;
+                        apply_absolute_rule(&mut full, item.is_dir(), rule, false)?;
                     }
                     let current = PathItem::with_directory_hint(&full, item.is_dir());
                     let mut name = current.name();
@@ -934,19 +925,128 @@ struct EditedRow {
     display_edited: String,
 }
 
-fn split_name_parts(name: &str, is_dir: bool) -> (String, String) {
+fn has_template_syntax(text: &str) -> bool {
+    text.contains("${") || text.contains("$$")
+}
+
+// Mask expression bytes so literal dots and separators retain their original offsets.
+// The strict compiler handles malformed expressions and reports their row and column.
+fn strip_template_expressions(text: &str) -> String {
+    let mut literals = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut depth = 0;
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        if !quoted && ch == '$' && chars.peek() == Some(&'{') {
+            chars.next();
+            depth += 1;
+            literals.push_str("__");
+        } else if depth == 0 {
+            literals.push(ch);
+            if ch == '$' && chars.next_if_eq(&'$').is_some() {
+                literals.push('$');
+            }
+        } else {
+            literals.extend(std::iter::repeat_n('_', ch.len_utf8()));
+            match ch {
+                '\\' if quoted => {
+                    if let Some(escaped) = chars.next() {
+                        literals.extend(std::iter::repeat_n('_', escaped.len_utf8()));
+                    }
+                }
+                '"' => quoted = !quoted,
+                '}' if !quoted => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    literals
+}
+
+fn split_name_parts_preserving_templates(name: &str, is_dir: bool) -> (String, String) {
     if is_dir || name.is_empty() {
         return (name.to_owned(), String::new());
     }
-    if let Some(dot) = name.rfind('.') {
-        let after_sep = name
-            .rfind(std::path::is_separator)
-            .map_or(0, |index| index + 1);
-        if dot > after_sep {
-            return (name[..dot].to_owned(), name[dot..].to_owned());
-        }
+    let literals = name
+        .contains("${")
+        .then(|| strip_template_expressions(name));
+    if let Some(dot) = literals.as_deref().unwrap_or(name).rfind('.')
+        && dot > 0
+    {
+        return (name[..dot].to_owned(), name[dot..].to_owned());
     }
     (name.to_owned(), String::new())
+}
+
+fn split_template_path(text: &str) -> (&str, &str) {
+    let literals = has_template_syntax(text).then(|| strip_template_expressions(text));
+    let start = literals
+        .as_deref()
+        .unwrap_or(text)
+        .rfind(std::path::is_separator)
+        .map_or(0, |index| index + 1);
+    text.split_at(start)
+}
+
+fn apply_leaf_rule(name: &str, is_dir: bool, rule: &rules::CompiledRule) -> String {
+    if rule.scope() == PathType::Name {
+        return rule.apply(name);
+    }
+    let (stem, ext) = split_name_parts_preserving_templates(name, is_dir);
+    match rule.scope() {
+        PathType::Stem => format!("{}{ext}", rule.apply(&stem)),
+        PathType::Ext => format!("{stem}{}", rule.apply(&ext)),
+        _ => unreachable!("expected a stem or extension rule"),
+    }
+}
+
+fn validate_absolute_intermediate(path: &Path, allow_templates: bool) -> io::Result<()> {
+    if !allow_templates || !has_template_syntax(&path.to_string_lossy()) {
+        absolute_path::target(path, false)?;
+    }
+    Ok(())
+}
+
+fn check_absolute_leaf(name: &str) -> io::Result<()> {
+    if matches!(name, "" | "." | "..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "目标文件名不能为空或指向目录",
+        ));
+    }
+    Ok(())
+}
+
+fn apply_absolute_rule(
+    full: &mut PathBuf,
+    is_dir: bool,
+    rule: &rules::CompiledRule,
+    allow_templates: bool,
+) -> io::Result<()> {
+    let text = full.to_string_lossy();
+    *full = if rule.scope() == PathType::Full {
+        PathBuf::from(rule.apply(&text))
+    } else {
+        let (parent, name) = split_template_path(&text);
+        check_absolute_leaf(name)?;
+        let new_name = apply_leaf_rule(name, is_dir, rule);
+        check_absolute_leaf(&new_name)?;
+        let literals = (allow_templates && has_template_syntax(&new_name))
+            .then(|| strip_template_expressions(&new_name));
+        let literal_name = literals.as_deref().unwrap_or(&new_name);
+        absolute_path::check_name_segment(literal_name)?;
+        if literals.is_some() && literal_name.contains('\\') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "名称段包含路径分隔符",
+            ));
+        }
+        if cfg!(windows) && literal_name.contains(':') {
+            return Err(io::Error::other("路径包含 Windows 备用数据流分隔符"));
+        }
+        PathBuf::from(format!("{parent}{new_name}"))
+    };
+    validate_absolute_intermediate(full, allow_templates)
 }
 
 fn build_edited_rows(
@@ -977,6 +1077,43 @@ fn build_edited_rows(
             .collect());
     }
 
+    if absolute {
+        return items
+            .iter()
+            .zip(lines)
+            .enumerate()
+            .map(
+                |(index, (item, line))| -> Result<EditedRow, PipelineError> {
+                    let mut full = PathBuf::from(line);
+                    let operation = (|| -> io::Result<()> {
+                        validate_absolute_intermediate(&full, true)?;
+                        for rule in enabled_rules {
+                            apply_absolute_rule(&mut full, item.is_dir(), rule, true)?;
+                        }
+                        Ok(())
+                    })();
+                    operation.map_err(|error| {
+                        PipelineError::Absolute(absolute_path::row_error(
+                            index + 1,
+                            item.full(),
+                            &full,
+                            error,
+                        ))
+                    })?;
+                    let text = full.to_string_lossy().into_owned();
+                    Ok(EditedRow {
+                        dir: item.directory().to_owned(),
+                        stem: item.stem(),
+                        ext: item.ext(),
+                        eval_mode: RowEvalMode::Full,
+                        compile_text: text.clone(),
+                        display_edited: text,
+                    })
+                },
+            )
+            .collect();
+    }
+
     if enabled_rules.iter().all(|rule| rule.scope() == path_type) {
         let eval_mode = match path_type {
             PathType::Full => RowEvalMode::Full,
@@ -1004,51 +1141,6 @@ fn build_edited_rows(
             .collect());
     }
 
-    if absolute {
-        return items
-            .iter()
-            .zip(lines)
-            .enumerate()
-            .map(
-                |(index, (item, line))| -> Result<EditedRow, PipelineError> {
-                    let mut full = PathBuf::from(line);
-                    for rule in enabled_rules {
-                        let current = PathItem::with_directory_hint(&full, item.is_dir());
-                        let value = rule.apply(&current.field(rule.scope()));
-                        if rule.scope() != PathType::Full {
-                            absolute_path::check_name_segment(&value).map_err(|error| {
-                                PipelineError::Absolute(absolute_path::row_error(
-                                    index + 1,
-                                    item.full(),
-                                    &full,
-                                    error,
-                                ))
-                            })?;
-                            if cfg!(windows) && value.contains(':') {
-                                return Err(PipelineError::Absolute(absolute_path::row_error(
-                                    index + 1,
-                                    item.full(),
-                                    &full,
-                                    io::Error::other("路径包含 Windows 备用数据流分隔符"),
-                                )));
-                            }
-                        }
-                        full = current.with_field(rule.scope(), &value);
-                    }
-                    let text = full.to_string_lossy().into_owned();
-                    Ok(EditedRow {
-                        dir: item.directory().to_owned(),
-                        stem: item.stem(),
-                        ext: item.ext(),
-                        eval_mode: RowEvalMode::Full,
-                        compile_text: text.clone(),
-                        display_edited: text,
-                    })
-                },
-            )
-            .collect();
-    }
-
     items
         .iter()
         .zip(lines)
@@ -1061,7 +1153,7 @@ fn build_edited_rows(
             };
             let (mut stem, mut ext) = match path_type {
                 PathType::Full => (item.stem(), item.ext()),
-                PathType::Name => split_name_parts(line, is_dir),
+                PathType::Name => split_name_parts_preserving_templates(line, is_dir),
                 PathType::Stem => (line.clone(), item.ext()),
                 PathType::Ext => (item.stem(), line.clone()),
             };
@@ -1069,54 +1161,48 @@ fn build_edited_rows(
             let mut ext_touched = matches!(path_type, PathType::Ext | PathType::Name);
 
             for rule in enabled_rules {
+                if let Some(full) = &mut full_override {
+                    let text = full.to_string_lossy();
+                    *full = if rule.scope() == PathType::Full {
+                        PathBuf::from(rule.apply(&text))
+                    } else if has_template_syntax(&text) {
+                        let (parent, name) = split_template_path(&text);
+                        let updated = apply_leaf_rule(name, is_dir, rule);
+                        PathBuf::from(format!("{parent}{updated}"))
+                    } else {
+                        let current = PathItem::with_directory_hint(&full, is_dir);
+                        let updated = rule.apply(&current.field(rule.scope()));
+                        current.with_field(rule.scope(), &updated)
+                    };
+                    continue;
+                }
                 match rule.scope() {
                     PathType::Full => {
-                        if let Some(full) = &mut full_override {
-                            let updated = rule.apply(&full.to_string_lossy());
-                            *full = PathBuf::from(updated);
-                        } else {
-                            let current_full = dir.join(format!("{stem}{ext}"));
-                            let current_text = current_full.to_string_lossy();
-                            let updated = rule.apply(&current_text);
-                            if updated != current_text {
-                                full_override = Some(PathBuf::from(updated));
-                            }
+                        let current_full = dir.join(format!("{stem}{ext}"));
+                        let current_text = current_full.to_string_lossy();
+                        let updated = rule.apply(&current_text);
+                        if updated != current_text {
+                            full_override = Some(PathBuf::from(updated));
                         }
                     }
                     PathType::Name => {
-                        if let Some(full) = &mut full_override {
-                            let current = PathItem::with_directory_hint(&full, is_dir);
-                            let updated = rule.apply(&current.name());
-                            *full = current.with_field(PathType::Name, &updated);
-                        } else {
-                            let combined = format!("{stem}{ext}");
-                            let updated = rule.apply(&combined);
-                            if updated != combined {
-                                stem_touched = true;
-                                ext_touched = true;
-                                (stem, ext) = split_name_parts(&updated, is_dir);
-                            }
+                        let combined = format!("{stem}{ext}");
+                        let updated = rule.apply(&combined);
+                        if updated != combined {
+                            stem_touched = true;
+                            ext_touched = true;
+                            (stem, ext) = split_name_parts_preserving_templates(&updated, is_dir);
                         }
                     }
                     PathType::Stem => {
-                        if let Some(full) = &mut full_override {
-                            let current = PathItem::with_directory_hint(&full, is_dir);
-                            let updated = rule.apply(&current.stem());
-                            *full = current.with_field(PathType::Stem, &updated);
-                        } else {
-                            let updated = rule.apply(&stem);
-                            if updated != stem {
-                                stem_touched = true;
-                                stem = updated;
-                            }
+                        let updated = rule.apply(&stem);
+                        if updated != stem {
+                            stem_touched = true;
+                            stem = updated;
                         }
                     }
                     PathType::Ext => {
-                        if let Some(full) = &mut full_override {
-                            let current = PathItem::with_directory_hint(&full, is_dir);
-                            let updated = rule.apply(&current.ext());
-                            *full = current.with_field(PathType::Ext, &updated);
-                        } else if !is_dir {
+                        if !is_dir {
                             let updated = rule.apply(&ext);
                             if updated != ext {
                                 ext_touched = true;
@@ -1143,14 +1229,14 @@ fn build_edited_rows(
                 PathType::Full => unreachable!("full path_type sets full_override"),
                 PathType::Name => (RowEvalMode::Name, format!("{stem}{ext}")),
                 PathType::Stem => {
-                    if ext_touched && (ext.contains("${") || ext.contains("$$")) {
+                    if ext_touched && has_template_syntax(&ext) {
                         (RowEvalMode::Name, format!("{stem}{ext}"))
                     } else {
                         (RowEvalMode::Stem, stem.clone())
                     }
                 }
                 PathType::Ext => {
-                    if stem_touched && (stem.contains("${") || stem.contains("$$")) {
+                    if stem_touched && has_template_syntax(&stem) {
                         (RowEvalMode::Name, format!("{stem}{ext}"))
                     } else {
                         (RowEvalMode::Ext, ext.clone())
@@ -1314,6 +1400,24 @@ fn template_targets(
     {
         let target = if row.eval_mode == RowEvalMode::Full {
             let raw = PathBuf::from(result);
+            // On Windows target_structure rejects ADS before normal sanitization. Clean
+            // generated leaf colons (e.g. HH:mm) without altering roots or literal ADS.
+            #[cfg(windows)]
+            let raw = if session.absolute_sources.is_some()
+                && pipeline.config.safety.sanitize
+                && let Some((_, leaf)) = result.rsplit_once(std::path::is_separator)
+                && leaf.contains(':')
+                && has_template_expression(&row.compile_text)
+                && !strip_template_expressions(&row.compile_text)
+                    .rsplit(std::path::is_separator)
+                    .next()
+                    .is_some_and(|name| name.contains(':'))
+            {
+                let prefix = &result[..result.len() - leaf.len()];
+                PathBuf::from(format!("{prefix}{}", leaf.replace(':', "_")))
+            } else {
+                raw
+            };
             absolute_path::target_structure(&raw).map_err(|error| {
                 PipelineError::Absolute(absolute_path::row_error(
                     index + 1,
@@ -7033,6 +7137,404 @@ mod tests {
             assert_eq!(
                 win_pairs[0].requested_new,
                 PathBuf::from(r"C:\_CON\sub\bad_\a_.txt")
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_mode_validates_before_and_after_each_rule_without_breaking_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let makefile = dir.path().join("Makefile");
+        let note = dir.path().join("note.txt");
+        fs::write(&makefile, "all:\n").unwrap();
+        fs::write(&note, "hello").unwrap();
+
+        // 1. Stem rule emptying extensionless file must abort before next rule rewrites parent.
+        let parent_name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: true,
+            path_type: PathType::Full,
+            expand_subdirs: false,
+            auto_rules: vec![
+                Rule {
+                    scope: PathType::Stem,
+                    find: "Makefile".into(),
+                    replace: String::new(),
+                    ..Rule::default()
+                },
+                Rule {
+                    scope: PathType::Stem,
+                    find: parent_name,
+                    replace: "hijacked".into(),
+                    ..Rule::default()
+                },
+            ],
+            ..Config::default()
+        })
+        .with_absolute(true);
+        let session = pipeline
+            .prepare(&[makefile.to_string_lossy().into_owned()])
+            .unwrap();
+        assert!(matches!(
+            pipeline.finish_plan_outcome(&session),
+            Err(PipelineError::Absolute(_))
+        ));
+
+        // 2. Name rule producing "." or ".." aborts immediately.
+        for dot in [".", ".."] {
+            let dot_pipeline = RenamePipeline::new(Config {
+                open_editor: true,
+                path_type: PathType::Full,
+                expand_subdirs: false,
+                auto_rules: vec![Rule {
+                    scope: PathType::Name,
+                    find: "note.txt".into(),
+                    replace: dot.into(),
+                    ..Rule::default()
+                }],
+                ..Config::default()
+            })
+            .with_absolute(true);
+            let session = dot_pipeline
+                .prepare(&[note.to_string_lossy().into_owned()])
+                .unwrap();
+            assert!(
+                matches!(
+                    dot_pipeline.finish_plan_outcome(&session),
+                    Err(PipelineError::Absolute(_))
+                ),
+                "dot={dot:?}"
+            );
+        }
+
+        // 3. All-Full rules validate both before rules and after each rule.
+        let full_rules_pipeline = RenamePipeline::new(Config {
+            open_editor: true,
+            path_type: PathType::Full,
+            expand_subdirs: false,
+            auto_rules: vec![
+                Rule {
+                    scope: PathType::Full,
+                    find: note.to_string_lossy().into_owned(),
+                    replace: "relative/broken.txt".into(),
+                    ..Rule::default()
+                },
+                Rule {
+                    scope: PathType::Full,
+                    find: "relative/broken.txt".into(),
+                    replace: dir
+                        .path()
+                        .join("repaired.txt")
+                        .to_string_lossy()
+                        .into_owned(),
+                    ..Rule::default()
+                },
+            ],
+            ..Config::default()
+        })
+        .with_absolute(true);
+        let session = full_rules_pipeline
+            .prepare(&[note.to_string_lossy().into_owned()])
+            .unwrap();
+        assert!(matches!(
+            full_rules_pipeline.finish_plan_outcome(&session),
+            Err(PipelineError::Absolute(_))
+        ));
+
+        // Invalid initial line must fail before a Full rule can repair it.
+        let repair_pipeline = RenamePipeline::new(Config {
+            open_editor: true,
+            path_type: PathType::Full,
+            expand_subdirs: false,
+            auto_rules: vec![Rule {
+                scope: PathType::Full,
+                find: "relative/only.txt".into(),
+                replace: dir
+                    .path()
+                    .join("repaired.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        })
+        .with_absolute(true);
+        let session = repair_pipeline
+            .prepare(&[note.to_string_lossy().into_owned()])
+            .unwrap();
+        fs::write(session.edit_path(), "relative/only.txt\n").unwrap();
+        assert!(matches!(
+            repair_pipeline.finish_plan_outcome(&session),
+            Err(PipelineError::Absolute(_))
+        ));
+
+        // 4. Valid template expression in Stem rule and extension removal in Ext rule still succeed.
+        let template_rule_pipeline = RenamePipeline::new(Config {
+            open_editor: true,
+            path_type: PathType::Full,
+            expand_subdirs: false,
+            auto_rules: vec![
+                Rule {
+                    scope: PathType::Stem,
+                    kind: "insert".into(),
+                    insert: r#"${date(mtime, "yyyyMMdd")}-"#.into(),
+                    ..Rule::default()
+                },
+                Rule {
+                    scope: PathType::Ext,
+                    find: ".txt".into(),
+                    replace: String::new(),
+                    ..Rule::default()
+                },
+            ],
+            ..Config::default()
+        })
+        .with_absolute(true);
+        let session = template_rule_pipeline
+            .prepare(&[note.to_string_lossy().into_owned()])
+            .unwrap();
+        let expected_date = session.metadata[0].0.format("%Y%m%d").to_string();
+        let PlanOutcome::Template(plan) = template_rule_pipeline
+            .finish_plan_outcome(&session)
+            .unwrap()
+        else {
+            panic!("expected template plan");
+        };
+        assert_eq!(
+            plan.pairs[0].requested_new,
+            dir.path().join(format!("{expected_date}-note"))
+        );
+    }
+
+    #[test]
+    fn absolute_rules_defer_template_path_checks_until_evaluation() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("old.txt");
+        fs::write(&source, "hello").unwrap();
+        let original = source.to_string_lossy();
+        let mut pipeline = RenamePipeline::new(Config {
+            open_editor: true,
+            path_type: PathType::Full,
+            expand_subdirs: false,
+            ..Config::default()
+        })
+        .with_absolute(true);
+        let session = pipeline.prepare(&[original.to_string()]).unwrap();
+        let expression = r#"${replace(value, "old", "new")}"#;
+        let renamed = PathBuf::from(original.replace("old", "new"));
+        let time = session.metadata[0].0.format("%H_%M");
+        for (line, rule, expected) in [
+            (
+                expression,
+                Rule {
+                    scope: PathType::Ext,
+                    find: ".txt".into(),
+                    replace: ".md".into(),
+                    ..Rule::default()
+                },
+                renamed.clone(),
+            ),
+            (
+                original.as_ref(),
+                Rule {
+                    scope: PathType::Full,
+                    find: original.to_string(),
+                    replace: expression.into(),
+                    ..Rule::default()
+                },
+                renamed,
+            ),
+            (
+                original.as_ref(),
+                Rule {
+                    scope: PathType::Stem,
+                    kind: "insert".into(),
+                    insert: r#"${date(mtime, "HH:mm")}-"#.into(),
+                    ..Rule::default()
+                },
+                dir.path().join(format!("{time}-old.txt")),
+            ),
+        ] {
+            fs::write(session.edit_path(), line).unwrap();
+            pipeline.config.auto_rules = vec![rule];
+            let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap()
+            else {
+                panic!("expected template plan for {line}");
+            };
+            assert_eq!(plan.pairs[0].requested_new, expected);
+        }
+        #[cfg(windows)]
+        {
+            pipeline.config.auto_rules.clear();
+            pipeline.config.safety.sanitize = false;
+            let date = dir.path().join(r#"${date(mtime, "HH:mm")}.txt"#);
+            fs::write(session.edit_path(), date.to_string_lossy().as_bytes()).unwrap();
+            assert!(matches!(
+                pipeline.finish_plan_outcome(&session),
+                Err(PipelineError::Absolute(_))
+            ));
+            pipeline.config.safety.sanitize = true;
+            let ads = dir.path().join("${stem}:stream");
+            fs::write(session.edit_path(), ads.to_string_lossy().as_bytes()).unwrap();
+            assert!(matches!(
+                pipeline.finish_plan_outcome(&session),
+                Err(PipelineError::Absolute(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn absolute_name_rules_distinguish_literal_separators_from_quoted_arguments() {
+        let source = std::env::current_dir().unwrap().join("old.txt");
+        let item = PathItem::with_directory_hint(&source, false);
+        let build = |line: &str, replacement: &str| {
+            let rules = rules::compile_rules(&[Rule {
+                scope: PathType::Name,
+                find: "old.txt".into(),
+                replace: replacement.into(),
+                ..Rule::default()
+            }]);
+            build_edited_rows(
+                std::slice::from_ref(&item),
+                &[line.to_owned()],
+                PathType::Full,
+                true,
+                &rules,
+            )
+        };
+        let original = source.to_string_lossy();
+        let quoted = r#"${replace(stem, "a/b", "c")}.txt"#;
+        assert!(
+            build(&original, quoted).unwrap()[0]
+                .compile_text
+                .ends_with(quoted)
+        );
+        assert!(build(&original, &format!("nested/{quoted}")).is_err());
+        assert!(build(&original, &format!("nested\\{quoted}")).is_err());
+        #[cfg(windows)]
+        assert!(build(&original, &format!("{quoted}:stream")).is_err());
+        for suffix in ["/", "/.", "/.."] {
+            assert!(build(&format!("${{value}}{suffix}"), "new.txt").is_err());
+        }
+    }
+
+    #[test]
+    fn template_name_split_handles_quoted_braces_dotfiles_and_unicode() {
+        let stem = r#".${replace(name, "文\"}.jpg", ".png")}"#;
+        assert_eq!(
+            split_name_parts_preserving_templates(stem, false),
+            (stem.to_owned(), String::new())
+        );
+        let name = format!("{stem}.txt");
+        assert_eq!(
+            split_name_parts_preserving_templates(&name, false),
+            (stem.to_owned(), ".txt".into())
+        );
+        assert_eq!(
+            split_name_parts_preserving_templates(&name, true),
+            (name, String::new())
+        );
+    }
+
+    #[test]
+    fn name_rule_preserves_dots_in_expressions_for_subsequent_stem_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.jpg");
+        fs::write(&photo, "img").unwrap();
+        let mut config = Config {
+            open_editor: false,
+            path_type: PathType::Stem,
+            auto_rules: vec![
+                Rule {
+                    scope: PathType::Name,
+                    find: "photo.jpg".into(),
+                    replace: r#"${replace(name, ".jpg", ".png")}"#.into(),
+                    ..Rule::default()
+                },
+                Rule {
+                    scope: PathType::Stem,
+                    kind: "insert".into(),
+                    insert_at: "end".into(),
+                    insert: "_v2".into(),
+                    ..Rule::default()
+                },
+            ],
+            ..Config::default()
+        };
+        for path_type in [PathType::Stem, PathType::Full] {
+            config.path_type = path_type;
+            let pipeline = RenamePipeline::new(config.clone());
+            let session = pipeline
+                .prepare(&[photo.to_string_lossy().into_owned()])
+                .unwrap();
+            let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap()
+            else {
+                panic!("expected template plan for {path_type:?}");
+            };
+            assert_eq!(plan.pairs[0].requested_new, dir.path().join("photo.png_v2"));
+        }
+    }
+
+    #[test]
+    fn literal_ext_rule_keeps_stem_template_sanitization() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.JPG");
+        fs::write(&source, "img").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            path_type: PathType::Stem,
+            auto_rules: vec![Rule {
+                scope: PathType::Ext,
+                find: ".JPG".into(),
+                replace: ".jpg".into(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+        fs::write(session.edit_path(), r#"${upper("foo.")}"#).unwrap();
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!("expected template plan");
+        };
+        assert_eq!(plan.pairs[0].requested_new, dir.path().join("FOO.jpg"));
+    }
+
+    #[test]
+    fn stem_and_ext_modes_with_name_rule_containing_dot_inside_template_expression() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.jpg");
+        fs::write(&photo, "img").unwrap();
+
+        for path_type in [PathType::Stem, PathType::Ext] {
+            let pipeline = RenamePipeline::new(Config {
+                open_editor: false,
+                path_type,
+                expand_subdirs: false,
+                auto_rules: vec![Rule {
+                    scope: PathType::Name,
+                    find: "photo.jpg".into(),
+                    replace: r#"${replace(name, ".jpg", ".png")}"#.into(),
+                    ..Rule::default()
+                }],
+                ..Config::default()
+            });
+            let session = pipeline
+                .prepare(&[photo.to_string_lossy().into_owned()])
+                .unwrap();
+            let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap()
+            else {
+                panic!("expected template plan for {path_type:?}");
+            };
+            assert_eq!(
+                plan.pairs[0].requested_new,
+                dir.path().join("photo.png"),
+                "{path_type:?}"
             );
         }
     }
