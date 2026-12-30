@@ -516,7 +516,7 @@ impl RenamePipeline {
                 .zip(&ordinary_lines)
                 .map(|((item, row), value)| {
                     let target =
-                        materialize_ordinary_target(item, row, value, self.config.safety.sanitize)?;
+                        materialize_ordinary_target(row, value, self.config.safety.sanitize)?;
                     if item.full() != target {
                         check_source_log_safety(item.full())?;
                         check_target_log_safety(&target)?;
@@ -613,9 +613,15 @@ impl RenamePipeline {
                 }
                 if self.config.safety.sanitize {
                     if self.config.path_type == PathType::Full {
-                        let current = PathItem::with_directory_hint(&full, is_dir);
-                        let name = sanitize_non_empty(&current.name(), "_");
-                        full = current.directory().join(name);
+                        if let Ok(sanitized) =
+                            crate::path::sanitize_full_target(&full.to_string_lossy())
+                        {
+                            full = sanitized;
+                        } else {
+                            let current = PathItem::with_directory_hint(&full, is_dir);
+                            let name = sanitize_non_empty(&current.name(), "_");
+                            full = current.directory().join(name);
+                        }
                     } else if full == item.directory() {
                         full = item.directory().join("_");
                     } else if full.parent() == Some(item.directory()) {
@@ -1165,26 +1171,14 @@ fn build_edited_rows(
 }
 
 fn materialize_ordinary_target(
-    item: &PathItem,
     row: &EditedRow,
     value: &str,
     sanitize: bool,
 ) -> Result<PathBuf, PipelineError> {
     match row.eval_mode {
         RowEvalMode::Full => {
-            if value.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "目标路径不能为空").into());
-            }
             if sanitize {
-                let full = PathBuf::from(value);
-                let current = PathItem::with_directory_hint(&full, item.is_dir());
-                if current.name().is_empty() {
-                    return Err(
-                        io::Error::new(io::ErrorKind::InvalidInput, "目标路径缺少文件名").into(),
-                    );
-                }
-                let name = sanitize_non_empty(&current.name(), "_");
-                Ok(current.directory().join(name))
+                Ok(crate::path::sanitize_full_target(value)?)
             } else {
                 Ok(crate::path::validate_unsanitized_target(value)?)
             }
@@ -1364,8 +1358,7 @@ fn template_targets(
             }
             target
         } else {
-            let target =
-                materialize_ordinary_target(item, row, result, pipeline.config.safety.sanitize)?;
+            let target = materialize_ordinary_target(row, result, pipeline.config.safety.sanitize)?;
             if item.full() != target {
                 check_source_log_safety(item.full())?;
                 check_target_log_safety(&target)?;
@@ -6989,6 +6982,59 @@ mod tests {
         assert_eq!(fs::read_to_string(old_sub.join("c.txt")).unwrap(), "B");
         assert!(!old_sub.join("b (1).txt").exists());
         assert!(logger.snapshot(false).unwrap().entries().is_empty());
+    }
+
+    #[test]
+    fn ordinary_full_sanitize_rejects_directory_targets_and_sanitizes_parent_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.txt");
+        fs::write(&source, "payload").unwrap();
+
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Full,
+            expand_subdirs: false,
+            apply_rules: false,
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+
+        let mut bad_targets = vec!["", ".", "..", "/", "sub/", "sub/.", "sub/.."];
+        if cfg!(windows) {
+            bad_targets.extend([r"C:\", "C:/", "C:", r"sub\", r"sub\.", r"sub\.."]);
+        }
+        for bad in bad_targets {
+            fs::write(session.edit_path(), format!("{bad}\n")).unwrap();
+            let err = pipeline.finish_plan_outcome(&session).err().unwrap();
+            assert!(
+                err.to_string().contains("目标文件名不能为空或指向目录"),
+                "target={bad:?}: {err}"
+            );
+        }
+
+        fs::write(session.edit_path(), "../CON/sub./bad?/a*.txt\n").unwrap();
+        let PlanOutcome::Ordinary(pairs) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!("expected ordinary plan");
+        };
+        assert_eq!(
+            pairs[0].requested_new,
+            PathBuf::from("../_CON/sub/bad_/a_.txt")
+        );
+
+        #[cfg(windows)]
+        {
+            fs::write(session.edit_path(), "C:\\CON\\sub.\\bad?\\a*.txt\n").unwrap();
+            let PlanOutcome::Ordinary(win_pairs) = pipeline.finish_plan_outcome(&session).unwrap()
+            else {
+                panic!("expected ordinary plan");
+            };
+            assert_eq!(
+                win_pairs[0].requested_new,
+                PathBuf::from(r"C:\_CON\sub\bad_\a_.txt")
+            );
+        }
     }
 
     #[test]

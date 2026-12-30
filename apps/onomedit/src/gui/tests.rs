@@ -4791,3 +4791,106 @@ fn quick_edit_preserves_standalone_carriage_return_while_normalizing_crlf() {
     state.apply_prefix_suffix();
     assert_eq!(state.buffer, "pre-Icon\r\npre-second");
 }
+
+#[test]
+fn apply_rules_preview_preserves_template_syntax_and_sanitizes_full_mode_consistent_with_core() {
+    use super::rules_view::apply_rules_preview;
+    use onomedit_core::rules::compile_rules;
+
+    // 1. Non-Full rule introducing template syntax must NOT mangle quotes via sanitize_name.
+    let template_rules = compile_rules(&[Rule {
+        scope: PathType::Stem,
+        kind: "insert".into(),
+        insert: r#"${date(mtime, "yyyyMMdd-HHmmss")}-"#.into(),
+        insert_at: "start".into(),
+        ..Rule::default()
+    }]);
+    let (orig, result) =
+        apply_rules_preview(Path::new("My Photo 01.JPG"), false, &template_rules, true);
+    assert_eq!(orig, "My Photo 01.JPG");
+    assert_eq!(
+        result,
+        r#"${date(mtime, "yyyyMMdd-HHmmss")}-My Photo 01.JPG"#
+    );
+
+    // 2. Non-Full rule introducing `$$` template escape also skips sanitize_name.
+    let escape_rules = compile_rules(&[Rule {
+        scope: PathType::Stem,
+        kind: "insert".into(),
+        insert: "$$:".into(),
+        insert_at: "start".into(),
+        ..Rule::default()
+    }]);
+    let (_, result) = apply_rules_preview(Path::new("photo.jpg"), false, &escape_rules, true);
+    assert_eq!(result, "$$:photo.jpg");
+
+    // 3. Non-Full rule without template syntax still sanitizes illegal characters.
+    let illegal_rules = compile_rules(&[Rule {
+        scope: PathType::Stem,
+        kind: "replace".into(),
+        find: "Photo".into(),
+        replace: "Photo:01".into(),
+        ..Rule::default()
+    }]);
+    let (_, result) = apply_rules_preview(Path::new("My Photo.JPG"), false, &illegal_rules, true);
+    assert_eq!(result, "My Photo_01.JPG");
+
+    // 4. Full-scope rule without template syntax sanitizes the filename when sanitize == true.
+    let full_illegal = compile_rules(&[Rule {
+        scope: PathType::Full,
+        kind: "replace".into(),
+        find: "Photo".into(),
+        replace: "Photo:01".into(),
+        ..Rule::default()
+    }]);
+    let sample_full = Path::new("dir").join("My Photo.JPG");
+    let (orig_full, result_full) = apply_rules_preview(&sample_full, false, &full_illegal, true);
+    assert_eq!(orig_full, sample_full.to_string_lossy().as_ref());
+    assert_eq!(
+        result_full,
+        Path::new("dir")
+            .join("My Photo_01.JPG")
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    // 5. Full-scope rule with sanitize == false keeps raw characters.
+    let (_, raw_full) = apply_rules_preview(&sample_full, false, &full_illegal, false);
+    assert_eq!(
+        raw_full,
+        Path::new("dir")
+            .join("My Photo:01.JPG")
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    let parent_and_leaf = compile_rules(&[Rule {
+        scope: PathType::Full,
+        find: "bad".into(),
+        replace: "bad?".into(),
+        ..Rule::default()
+    }]);
+    let sample = Path::new("baddir").join("badfile.txt");
+    let (_, sanitized) = apply_rules_preview(&sample, false, &parent_and_leaf, true);
+    assert_eq!(
+        sanitized,
+        Path::new("bad_dir").join("bad_file.txt").to_string_lossy()
+    );
+
+    // 6. Full-scope rule containing template syntax does NOT sanitize quotes.
+    let full_template = compile_rules(&[Rule {
+        scope: PathType::Full,
+        kind: "replace".into(),
+        find: "Photo".into(),
+        replace: r#"${date(mtime, "yyyyMMdd")}"#.into(),
+        ..Rule::default()
+    }]);
+    let (_, tpl_full) = apply_rules_preview(&sample_full, false, &full_template, true);
+    assert_eq!(
+        tpl_full,
+        Path::new("dir")
+            .join(r#"My ${date(mtime, "yyyyMMdd")}.JPG"#)
+            .to_string_lossy()
+            .as_ref()
+    );
+}

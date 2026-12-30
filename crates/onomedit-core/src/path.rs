@@ -138,7 +138,7 @@ impl<T: Into<PathBuf>> From<T> for PathItem {
     }
 }
 
-pub(crate) fn validate_unsanitized_target(raw: &str) -> std::io::Result<PathBuf> {
+fn validate_target_structure(raw: &str) -> std::io::Result<&Path> {
     if raw.is_empty() || raw.ends_with(std::path::is_separator) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -164,6 +164,11 @@ pub(crate) fn validate_unsanitized_target(raw: &str) -> std::io::Result<PathBuf>
             "目标文件名不能为空或指向目录",
         ));
     }
+    Ok(path)
+}
+
+pub(crate) fn validate_unsanitized_target(raw: &str) -> std::io::Result<PathBuf> {
+    let path = validate_target_structure(raw)?;
     #[cfg(windows)]
     {
         for component in path.components() {
@@ -175,6 +180,27 @@ pub(crate) fn validate_unsanitized_target(raw: &str) -> std::io::Result<PathBuf>
         }
     }
     Ok(path.to_path_buf())
+}
+
+/// Validate the target shape and sanitize every normal component of a full path.
+pub fn sanitize_full_target(raw: &str) -> std::io::Result<PathBuf> {
+    let path = validate_target_structure(raw)?;
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => clean.push(prefix.as_os_str()),
+            std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => clean.push(component.as_os_str()),
+            std::path::Component::Normal(part) => {
+                clean.push(crate::safe_name::sanitize_non_empty(
+                    &part.to_string_lossy(),
+                    "_",
+                ));
+            }
+        }
+    }
+    Ok(clean)
 }
 
 pub(crate) fn join_name_target(dir: &Path, name: &str, sanitize: bool) -> std::io::Result<PathBuf> {
@@ -229,5 +255,41 @@ mod tests {
             item.with_field(PathType::Stem, "renamed.folder"),
             directory.path().join("renamed.folder")
         );
+    }
+
+    #[test]
+    fn sanitize_full_target_rejects_empty_and_directory_targets() {
+        let mut invalid = vec!["", ".", "..", "/", "sub/", "sub/.", "sub/.."];
+        if cfg!(windows) {
+            invalid.extend([r"C:\", "C:/", "C:", r"sub\", r"sub\.", r"sub\.."]);
+        }
+        for raw in invalid {
+            let error = sanitize_full_target(raw).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{raw:?}");
+            assert_eq!(error.to_string(), "目标文件名不能为空或指向目录", "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_full_target_sanitizes_parent_and_leaf_segments_while_keeping_relative_components() {
+        assert_eq!(
+            sanitize_full_target("../CON/sub./bad?/a*.txt").unwrap(),
+            PathBuf::from("../_CON/sub/bad_/a_.txt")
+        );
+        assert_eq!(
+            sanitize_full_target("./sub /file. ").unwrap(),
+            PathBuf::from("./sub/file")
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                sanitize_full_target(r"C:\CON\sub.\bad?\a*.txt").unwrap(),
+                PathBuf::from(r"C:\_CON\sub\bad_\a_.txt")
+            );
+            assert_eq!(
+                sanitize_full_target(r"..\archive\sub.\a?.txt").unwrap(),
+                PathBuf::from(r"..\archive\sub\a_.txt")
+            );
+        }
     }
 }

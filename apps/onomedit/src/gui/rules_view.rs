@@ -1410,7 +1410,11 @@ fn safe_export_stem(name: &str) -> String {
     }
 }
 
-fn apply_rules_preview(
+fn contains_template_syntax(text: &str) -> bool {
+    text.contains("${") || text.contains("$$")
+}
+
+pub(crate) fn apply_rules_preview(
     path: &Path,
     is_dir: bool,
     compiled: &[CompiledRule],
@@ -1432,10 +1436,14 @@ fn apply_rules_preview(
                 current = PathItem::with_directory_hint(next_path, is_dir);
             }
         }
-        return (
-            original.field(PathType::Full),
-            current.field(PathType::Full),
-        );
+        let mut result = current.field(PathType::Full);
+        if sanitize
+            && !contains_template_syntax(&result)
+            && let Ok(sanitized) = onomedit_core::path::sanitize_full_target(&result)
+        {
+            result = sanitized.to_string_lossy().into_owned();
+        }
+        return (original.field(PathType::Full), result);
     }
 
     // Keep stem and extension separated across non-Full rules, matching core pipeline semantics.
@@ -1462,7 +1470,7 @@ fn apply_rules_preview(
         }
     }
     let mut final_name = format!("{stem}{ext}");
-    if sanitize {
+    if sanitize && !contains_template_syntax(&final_name) {
         let sanitized = onomedit_core::safe_name::sanitize_name(&final_name, "_");
         final_name = if sanitized.is_empty() {
             "_".to_owned()
