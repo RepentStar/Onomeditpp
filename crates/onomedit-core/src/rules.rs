@@ -268,6 +268,19 @@ fn adapt_named_conditionals(pattern: &str) -> String {
             index = end;
             continue;
         }
+        if pattern[index..].starts_with("(?<") && !pattern[index + 3..].starts_with(['=', '!']) {
+            let Some(name_end) = pattern[index + 3..].find('>') else {
+                output.push_str(&pattern[index..]);
+                break;
+            };
+            capture_count += 1;
+            let end = index + 3 + name_end + 1;
+            names.insert(pattern[index + 3..end - 1].to_owned(), capture_count);
+            verbose_stack.push(verbose_mode);
+            output.push_str(&pattern[index..end]);
+            index = end;
+            continue;
+        }
         if pattern[index..].starts_with("(?P=") {
             let Some(backref_end) = pattern[index + 4..].find(')') else {
                 output.push_str(&pattern[index..]);
@@ -304,6 +317,17 @@ fn adapt_named_conditionals(pattern: &str) -> String {
             }
             output.push_str(&pattern[index..body_start]);
             index = body_start;
+            continue;
+        }
+        if let Some((flags_end, flags)) = inline_flags(pattern, index) {
+            let (enabled, disabled) = flags.split_once('-').unwrap_or((flags, ""));
+            if enabled.contains('x') {
+                verbose_mode = true;
+            } else if disabled.contains('x') {
+                verbose_mode = false;
+            }
+            output.push_str(&pattern[index..flags_end]);
+            index = flags_end;
             continue;
         }
         if !pattern[index..].starts_with("(?") {
@@ -425,6 +449,18 @@ fn adapt_fragment(
                 index = header_end;
                 continue;
             }
+            if pattern[index..].starts_with("(?<") && !pattern[index + 3..].starts_with(['=', '!'])
+            {
+                let Some(name_end) = pattern[index + 3..].find('>') else {
+                    output.push_str(&pattern[index..]);
+                    break;
+                };
+                let header_end = index + 3 + name_end + 1;
+                output.push_str(&pattern[index..header_end]);
+                flag_stack.push((ascii_mode, ignore_case, verbose_mode));
+                index = header_end;
+                continue;
+            }
             if pattern[index..].starts_with("(?P=") {
                 let Some(backref_end) = pattern[index + 4..].find(')') else {
                     output.push_str(&pattern[index..]);
@@ -436,33 +472,8 @@ fn adapt_fragment(
                 continue;
             }
             if let Some((body_start, flags)) = scoped_flags(pattern, index) {
-                let (enabled, disabled) = flags.split_once('-').unwrap_or((flags, ""));
-                let invalid = flags.matches('-').count() > 1
-                    || invalid_python_flags(enabled)
-                    || disabled.chars().any(|flag| matches!(flag, 'a' | 'u' | 'L'));
-                let inner_ascii = if invalid {
-                    ascii_mode
-                } else if enabled.contains('a') {
-                    true
-                } else if enabled.contains('u') {
-                    false
-                } else {
-                    ascii_mode
-                };
-                let inner_verbose = if enabled.contains('x') {
-                    true
-                } else if disabled.contains('x') {
-                    false
-                } else {
-                    verbose_mode
-                };
-                let inner_ignore_case = if enabled.contains('i') {
-                    true
-                } else if disabled.contains('i') {
-                    false
-                } else {
-                    ignore_case
-                };
+                let (inner_ascii, inner_ignore_case, inner_verbose, invalid) =
+                    apply_flag_changes(flags, ascii_mode, ignore_case, verbose_mode);
                 output.push_str("(?");
                 if invalid {
                     output.push_str(flags);
@@ -477,6 +488,30 @@ fn adapt_fragment(
                 ignore_case = inner_ignore_case;
                 verbose_mode = inner_verbose;
                 index = body_start;
+                continue;
+            }
+            if let Some((flags_end, flags)) = inline_flags(pattern, index) {
+                let (next_ascii, next_ignore_case, next_verbose, invalid) =
+                    apply_flag_changes(flags, ascii_mode, ignore_case, verbose_mode);
+                if invalid {
+                    output.push_str("(?");
+                    output.push_str(flags);
+                    output.push(')');
+                } else {
+                    let rust_flags: String = flags
+                        .chars()
+                        .filter(|flag| !matches!(flag, 'a' | 'u'))
+                        .collect();
+                    if !rust_flags.is_empty() {
+                        output.push_str("(?");
+                        output.push_str(&rust_flags);
+                        output.push(')');
+                    }
+                }
+                ascii_mode = next_ascii;
+                ignore_case = next_ignore_case;
+                verbose_mode = next_verbose;
+                index = flags_end;
                 continue;
             }
             flag_stack.push((ascii_mode, ignore_case, verbose_mode));
@@ -500,6 +535,34 @@ fn adapt_fragment(
                 output.push(ch);
                 break;
             };
+            let after = escaped_start + escaped.len_utf8();
+            if matches!(escaped, 'p' | 'P') {
+                let end = if pattern[after..].starts_with('{') {
+                    let Some(close_offset) = pattern[after + 1..].find('}') else {
+                        output.push_str(&pattern[index..]);
+                        break;
+                    };
+                    after + 1 + close_offset + 1
+                } else if let Some(prop) = pattern[after..].chars().next() {
+                    after + prop.len_utf8()
+                } else {
+                    output.push_str(&pattern[index..]);
+                    break;
+                };
+                output.push_str(&pattern[index..end]);
+                index = end;
+                continue;
+            }
+            if escaped == 'k' && pattern[after..].starts_with('<') {
+                let Some(close_offset) = pattern[after + 1..].find('>') else {
+                    output.push_str(&pattern[index..]);
+                    break;
+                };
+                let end = after + 1 + close_offset + 1;
+                output.push_str(&pattern[index..end]);
+                index = end;
+                continue;
+            }
             let replacement = if ascii_mode {
                 match escaped {
                     'w' => Some("(?-i:[A-Za-z0-9_])"),
@@ -547,14 +610,58 @@ fn adapt_fragment(
     }
 }
 
+fn apply_flag_changes(
+    flags: &str,
+    ascii_mode: bool,
+    ignore_case: bool,
+    verbose_mode: bool,
+) -> (bool, bool, bool, bool) {
+    let (enabled, disabled) = flags.split_once('-').unwrap_or((flags, ""));
+    let invalid = flags.matches('-').count() > 1
+        || invalid_python_flags(enabled)
+        || disabled.chars().any(|flag| matches!(flag, 'a' | 'u' | 'L'));
+    let next_ascii = if invalid {
+        ascii_mode
+    } else if enabled.contains('a') {
+        true
+    } else if enabled.contains('u') {
+        false
+    } else {
+        ascii_mode
+    };
+    let next_verbose = if enabled.contains('x') {
+        true
+    } else if disabled.contains('x') {
+        false
+    } else {
+        verbose_mode
+    };
+    let next_ignore_case = if enabled.contains('i') {
+        true
+    } else if disabled.contains('i') {
+        false
+    } else {
+        ignore_case
+    };
+    (next_ascii, next_ignore_case, next_verbose, invalid)
+}
+
 fn scoped_flags(pattern: &str, start: usize) -> Option<(usize, &str)> {
+    parse_flag_group(pattern, start, ':')
+}
+
+fn inline_flags(pattern: &str, start: usize) -> Option<(usize, &str)> {
+    parse_flag_group(pattern, start, ')')
+}
+
+fn parse_flag_group(pattern: &str, start: usize, terminator: char) -> Option<(usize, &str)> {
     if !pattern[start..].starts_with("(?") {
         return None;
     }
     let flags_start = start + 2;
     let mut saw_flag = false;
     for (offset, ch) in pattern[flags_start..].char_indices() {
-        if ch == ':' {
+        if ch == terminator {
             return saw_flag.then_some((
                 flags_start + offset + 1,
                 &pattern[flags_start..flags_start + offset],
@@ -739,7 +846,19 @@ fn class_mentions_any(class: &str, targets: &[char]) -> bool {
     let mut previous = None;
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            chars.next();
+            if let Some(escaped) = chars.next()
+                && matches!(escaped, 'p' | 'P')
+            {
+                if chars.peek() == Some(&'{') {
+                    for member in chars.by_ref() {
+                        if member == '}' {
+                            break;
+                        }
+                    }
+                } else {
+                    chars.next();
+                }
+            }
             previous = None;
             continue;
         }
@@ -1156,5 +1275,76 @@ mod tests {
 
         let adapted = adapt_python_pattern(&deep);
         assert_eq!(adapted.len(), deep.len());
+    }
+
+    #[test]
+    fn inline_flags_and_named_syntax_are_preserved_under_ignore_case() {
+        let cases = [
+            (r"(?i)foo(?-i)BAR", "X", "FOOBAR FOObar", "X FOObar"),
+            (r"(?i)is(?-i)is", "X", "İſis İſIS İſİſ", "X İſIS İſİſ"),
+            (r"(?i)((?-i)is)is", "X", "isİſ ISİſ", "X ISİſ"),
+            (r"(?i)(?s)a.b", "X", "A\nB", "X"),
+            (r"(?i)\p{Latin}+", "X", "abc123", "X123"),
+            (r"(?i)\pS+", "X", "$+a", "Xa"),
+            (r"(?i)\P{ASCII}+", "X", "aéçb", "aXb"),
+            (r"(?i)[\p{Greek}]+", "X", "αβk", "Xk"),
+            (r"(?i)(?<id>\d+)", r"[\g<id>]", "id123", "id[123]"),
+            (r"(?i)(?<=ab)c", "X", "ABc abc xyc", "ABX abX xyc"),
+            (r"(?i)(?<!ab)c", "X", "ABc xyc", "ABc xyX"),
+            (r"(?i)(?P<is>a)\k<is>", "X", "aA Aa ab", "X X ab"),
+            (r"(?ai)(?s)t.st", "X", "T\nST T\nſT", "X T\nſT"),
+            (r"(?i)(?a)s+", "X", "sSſ", "Xſ"),
+            (r"(?ai)s(?u)s", "X", "sſ Sſ ſs", "X X ſs"),
+            (
+                r"(?x)(?-x)#(?P<a>a)?b(?(a)c|d)\b",
+                "X",
+                "#abc #bd #abd #bc",
+                "X X #abd #bc",
+            ),
+            (
+                "foo(?x) # comment (\n(?P<a>a)?b(?(a)c|d)\\b",
+                "X",
+                "fooabc foobd fooabd foobc",
+                "X X fooabd foobc",
+            ),
+            (
+                "(?x)((?-x:#)) # comment (\n(?P<a>a)?b(?(a)c|d)\\b",
+                "X",
+                "#abc #bd #abd #bc",
+                "X X #abd #bc",
+            ),
+            (
+                r"\b(?<is>a)?b(?(is)c|d)\b",
+                "X",
+                "abc bd abd bc",
+                "X X abd bc",
+            ),
+        ];
+        for (find, replace, input, expected) in cases {
+            assert!(is_valid_regex(find), "should compile: {find}");
+            let rule = Rule {
+                kind: "regex".into(),
+                find: find.into(),
+                replace: replace.into(),
+                ..Rule::default()
+            };
+            assert_eq!(apply(input, &rule), expected, "{find} on {input}");
+        }
+
+        // Filtering out `a`/`u` from `(?a)` must not emit an empty `()` capturing group.
+        assert_eq!(adapt_python_pattern("(?i)(?a)s"), "(?i)(?:(?!(?-i:ſ))s)");
+        // Lookbehinds are not named groups, so their contents remain adapted.
+        assert_eq!(
+            adapt_python_pattern("(?i)(?<=is)a"),
+            "(?i)(?<=[iIİı][sSſ])a"
+        );
+        assert_eq!(
+            adapt_python_pattern("(?i)(?<!is)a"),
+            "(?i)(?<![iIİı][sSſ])a"
+        );
+        assert!(!is_valid_regex("(?i)(?L)a"));
+        assert!(!is_valid_regex("(?i)(?au)a"));
+        assert!(!is_valid_regex("(?i)(?-a)a"));
+        assert!(!is_valid_regex("(?i)(?i-m-s)a"));
     }
 }
