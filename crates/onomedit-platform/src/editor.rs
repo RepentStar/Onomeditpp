@@ -1067,33 +1067,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_graphical_vim_without_edits_returns_on_process_exit() {
-        let root = tempfile::tempdir().unwrap();
-        let editor = root
-            .path()
-            .join(if cfg!(windows) { "gvim.cmd" } else { "gvim" });
-        #[cfg(windows)]
-        std::fs::write(&editor, "@exit /b 0\r\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&editor, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let file = root.path().join("edit.txt");
-        std::fs::write(&file, "unchanged").unwrap();
-        launch_and_wait(
-            &format!(r#""{}""#, editor.display()),
-            &file,
-            signature(&file).unwrap(),
-            false,
-            Duration::from_secs(5),
-            |status| panic!("unexpected polling or timeout: {status}"),
-        )
-        .unwrap();
-    }
-
-    #[test]
     fn local_graphical_vim_quick_exit_does_not_require_a_save() {
         for (command, blocking) in [
             ("gvim", true),

@@ -170,6 +170,26 @@ fn launcher_and_save_polling_share_the_original_timeout() {
 }
 
 #[test]
+fn closing_graphical_vim_without_edits_returns_on_process_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let editor = named_test_editor(root.path(), if cfg!(windows) { "gvim.exe" } else { "gvim" });
+    let file = root.path().join("edit.txt");
+    fs::write(&file, "unchanged").unwrap();
+
+    // With only the injected -f flag, the fake editor exits without saving.
+    onomedit_platform::editor::launch_and_wait(
+        &command_arg(&editor.to_string_lossy()),
+        &file,
+        onomedit_core::edit_file::signature(&file).unwrap(),
+        false,
+        Duration::from_secs(5),
+        |status| panic!("unexpected polling or timeout: {status}"),
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged");
+}
+
+#[test]
 fn graphical_vim_stays_in_foreground_and_waits_past_first_save() {
     let root = tempfile::tempdir().unwrap();
     let executable = named_test_editor(root.path(), "vim.exe");
