@@ -40,6 +40,7 @@ pub struct ProjectContext {
     parent: String,
     mtime: DateTime<FixedOffset>,
     ctime: DateTime<FixedOffset>,
+    taken_at: DateTime<FixedOffset>,
     size: i64,
     index: i64,
     count: i64,
@@ -68,10 +69,17 @@ impl ProjectContext {
             parent: parent.into(),
             mtime,
             ctime,
+            taken_at: mtime,
             size,
             index,
             count,
         }
+    }
+
+    /// Supply the camera's local capture time. Without it, taken_at uses mtime.
+    pub fn with_taken_at(mut self, taken_at: DateTime<FixedOffset>) -> Self {
+        self.taken_at = taken_at;
+        self
     }
 }
 #[derive(Clone)]
@@ -149,6 +157,20 @@ impl CompiledBatch {
     pub fn has_expressions(&self) -> bool {
         self.has_expressions
     }
+
+    pub(crate) fn uses_taken_at(&self, index: usize) -> bool {
+        fn uses_capture_time(expr: &Expr) -> bool {
+            match expr {
+                Expr::Var(name) => name == "taken_at",
+                Expr::Call(_, args) => args.iter().any(|(_, arg)| uses_capture_time(arg)),
+                _ => false,
+            }
+        }
+        self.rows[index]
+            .iter()
+            .any(|part| matches!(part, Part::Expr(expr, ..) if uses_capture_time(expr)))
+    }
+
     pub fn evaluate(
         &self,
         projects: &[ProjectContext],
@@ -558,7 +580,7 @@ fn validate(e: &Expr, row: usize) -> Result<Ty, TemplateError> {
         Expr::Var(v) => match v.as_str() {
             "value" | "stem" | "name" | "ext" | "path" | "parent" => Ok(Ty::Str),
             "size" | "index" | "count" => Ok(Ty::Int),
-            "now" | "mtime" | "ctime" => Ok(Ty::Date),
+            "now" | "mtime" | "ctime" | "taken_at" => Ok(Ty::Date),
             _ => Err(TemplateError::new(
                 row,
                 1,
@@ -827,6 +849,7 @@ fn value(
             "now" => Val::D(b.now),
             "mtime" => Val::D(p.mtime),
             "ctime" => Val::D(p.ctime),
+            "taken_at" => Val::D(p.taken_at),
             _ => return Err(fail()),
         },
         Expr::Call(f, args) => evaluate_call(f, args, p, b, r, seqs, row)?,

@@ -19,7 +19,8 @@ use crate::path::{PathItem, PathType};
 use crate::rules;
 use crate::safe_name::{numbered_path_for, sanitize_name, sanitize_non_empty};
 use crate::template::{
-    BatchContext, ProjectContext, RandomSource, compile_batch, has_template_expression,
+    BatchContext, CompiledBatch, ProjectContext, RandomSource, compile_batch,
+    has_template_expression, photo,
 };
 use chrono::{DateTime, FixedOffset, Local};
 
@@ -416,7 +417,12 @@ impl RenamePipeline {
                 .iter()
                 .map(|item| item.serialize(path_type))
                 .collect();
-            let projects = template_projects(&session.items, &original_values, &session.metadata)?;
+            let projects = template_projects(
+                &session.items,
+                &original_values,
+                &session.metadata,
+                &compiled,
+            )?;
             let batch = if let Some(text) = session.clipboard_text.clone() {
                 BatchContext::new(session.batch_now, Some(text))
             } else if let Some(loader) = session.clipboard_loader.clone() {
@@ -1246,6 +1252,7 @@ fn template_projects(
     items: &[PathItem],
     values: &[String],
     metadata: &[(DateTime<FixedOffset>, DateTime<FixedOffset>, i64)],
+    compiled: &CompiledBatch,
 ) -> Result<Vec<ProjectContext>, PipelineError> {
     let cwd = std::env::current_dir()?;
     let count = items.len() as i64;
@@ -1266,7 +1273,7 @@ fn template_projects(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            Ok(ProjectContext::new(
+            let project = ProjectContext::new(
                 value.clone(),
                 item.stem(),
                 item.name(),
@@ -1278,7 +1285,14 @@ fn template_projects(
                 *size,
                 index as i64 + 1,
                 count,
-            ))
+            );
+            // Resolve only actual variable references, once for both preflight and evaluation.
+            if compiled.uses_taken_at(index)
+                && let Some(date) = photo::capture_time(item.full())
+            {
+                return Ok(project.with_taken_at(date));
+            }
+            Ok(project)
         })
         .collect()
 }
@@ -3385,6 +3399,135 @@ mod tests {
                 .to_string_lossy()
                 .contains("captured")
         );
+    }
+
+    #[test]
+    fn photo_lookup_only_for_rows_with_capture_time_variables() {
+        let compiled = compile_batch(&[
+            r#"$${date(taken_at, "yyyy")}"#.into(),
+            r#"${"taken_at"}-${date(mtime, "yyyy")}"#.into(),
+            r#"${upper(date(format="yyyy", value=taken_at))}"#.into(),
+        ])
+        .unwrap();
+        assert!(!compiled.uses_taken_at(0));
+        assert!(!compiled.uses_taken_at(1));
+        assert!(compiled.uses_taken_at(2));
+    }
+
+    #[test]
+    fn photo_template_freezes_rule_generated_dates_and_numbered_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.tif");
+        fs::write(&source, b"before editing").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        let pipeline = RenamePipeline::new(Config {
+            path_type: PathType::Stem,
+            auto_rules: vec![Rule {
+                scope: PathType::Stem,
+                kind: "insert".into(),
+                insert: r#"${date(taken_at, "yyyyMMdd")}-${date(taken_at, "HHmmss-fff")}-"#.into(),
+                ..Rule::default()
+            }],
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+        let mtime = session.metadata[0].0.format("%Y%m%d").to_string();
+        fs::write(session.edit_path(), "${date(mtime, \"yyyyMMdd\")}\n").unwrap();
+        let photo = |date| photo::tests::tiff(&[(exif::Tag::DateTimeOriginal, date)], true);
+        fs::write(&source, photo("2024:05:01 23:30:25")).unwrap();
+        let stem = format!("20240501-233025-000-{mtime}");
+        let requested = dir.path().join(format!("{stem}.tif"));
+        let actual = dir.path().join(format!("{stem} (1).tif"));
+        fs::write(&requested, b"occupied").unwrap();
+        let outcome = pipeline
+            .complete(session, false, Some(logger.clone()))
+            .unwrap();
+        let plan = outcome.pending_template.unwrap();
+        assert_eq!(plan.results, [stem]);
+        assert_eq!(plan.rows[0].actual_target, actual);
+        assert!(source.exists() && !actual.exists());
+        assert!(logger.read_last().is_empty());
+
+        // In-place edits keep the source identity. Neither EXIF nor numbering is recomputed.
+        let changed = photo("2025:03:02 12:00:00");
+        fs::write(&source, &changed).unwrap();
+        fs::remove_file(&requested).unwrap();
+        let result = pipeline
+            .execute_template_plan(&plan, &[0], Some(logger.clone()))
+            .unwrap();
+        assert_eq!(result.success, [(source.clone(), actual.clone())]);
+        assert_eq!(logger.read_last(), result.success);
+        assert_eq!(fs::read(actual).unwrap(), changed);
+        assert!(!source.exists() && !requested.exists());
+    }
+
+    #[test]
+    fn photo_template_fallback_uses_pre_edit_mtime_and_preserves_batch_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["broken.jpg", "missing.tiff", "other.txt"].map(|name| dir.path().join(name));
+        for path in &paths {
+            fs::write(path, b"").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        let pipeline = RenamePipeline::new(Config {
+            path_type: PathType::Stem,
+            sort_by: "name".into(),
+            ..Config::default()
+        });
+        let session = pipeline
+            .prepare(&paths.each_ref().map(|p| p.to_string_lossy().into_owned()))
+            .unwrap();
+        let expected = session.metadata[0].0.format("%Y%m%d-%H%M%S").to_string();
+        fs::write(&paths[0], b"\xff\xd8\xff\xe1\x00\x80Exif\0\0").unwrap();
+        fs::write(
+            &paths[1],
+            photo::tests::tiff(&[(exif::Tag::DateTime, "2020:01:02 03:04:05")], false),
+        )
+        .unwrap();
+        fs::write(&paths[2], b"plain").unwrap();
+        let line = "${date(value=taken_at,format=\"yyyyMMdd-HHmmss\")}-${stem}\n";
+        fs::write(
+            session.edit_path(),
+            format!("{line}{line}${{date(taken_at,\"YYYY\")}}\n"),
+        )
+        .unwrap();
+        assert!(
+            matches!(pipeline.finish_plan_outcome(&session), Err(PipelineError::Template(message)) if message.contains("row 3"))
+        );
+        fs::write(session.edit_path(), line.repeat(3)).unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        let plan = pipeline
+            .complete(session, true, Some(logger.clone()))
+            .unwrap()
+            .pending_template
+            .unwrap();
+        for (row, path) in plan.rows.iter().zip(&paths) {
+            assert_eq!(
+                row.actual_target,
+                dir.path().join(format!(
+                    "{expected}-{}",
+                    path.file_name().unwrap().to_string_lossy()
+                ))
+            );
+            assert!(path.exists() && !row.actual_target.exists());
+        }
+        fs::write(&plan.rows[2].actual_target, b"occupied").unwrap();
+        assert!(
+            pipeline
+                .execute_template_plan(&plan, &[0, 1, 2], Some(logger.clone()))
+                .is_err()
+        );
+        assert!(paths.iter().all(|path| path.exists()));
+        assert!(!plan.rows[0].actual_target.exists());
+        assert_eq!(fs::read(&plan.rows[2].actual_target).unwrap(), b"occupied");
+        assert!(logger.read_last().is_empty());
     }
 
     #[test]

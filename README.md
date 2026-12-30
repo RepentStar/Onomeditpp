@@ -215,6 +215,8 @@ onomedit rename "*.jpg" --sort-by mtime --dry-run
 
 保存后，模板按编辑器中的行顺序生成 `旅行-001.jpg`、`旅行-002.jpg`、`旅行-003.jpg`。`mtime` 指文件修改时间，与照片的 EXIF 拍摄时间可能不同。加上 `--reverse` 可反转顺序
 
+要把拍摄时间写进文件名，可在编辑器中填写 `${date(taken_at, "yyyyMMdd-HHmmss")}-${stem}`。例如 `IMG_001.jpg` 会变成 `20240501-233025-IMG_001.jpg`。JPEG 和 TIFF 使用相机当地时间，无法读取拍摄时间时回退到 `mtime`。详见[照片拍摄时间](docs/templates.md#照片拍摄时间)
+
 需要自定义起始值和步长时，可以写：
 
 ```text

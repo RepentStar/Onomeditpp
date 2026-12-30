@@ -79,6 +79,7 @@ If the program directory is on `PATH`, use `onomedit` as shown below. Otherwise 
 ## Examples
 
 - **Number photos** with `onomedit rename "*.jpg" --sort-by mtime --dry-run`. Enter `旅行-${seq(width=3)}` on each line to get `旅行-001.jpg`, `旅行-002.jpg` and so on. Numbers follow line order. Modification time may differ from the EXIF capture time. Applying a template requires interactive confirmation
+- **Add the capture time** with `${date(taken_at, "yyyyMMdd-HHmmss")}-${stem}` to get `20240501-233025-IMG_001.jpg`. For JPEG and TIFF, `taken_at` preserves the camera's local time. If the EXIF capture time is unavailable, it uses the file modification time (`mtime`). See [photo templates](docs/templates.md#照片拍摄时间)
 - **Rename episodes or source files** with `onomedit rename "*.txt" --dry-run`. Use a regular expression or a Vim macro to replace a common prefix. Git filtering is enabled by default. Tracked files remain eligible, and candidates are kept if Git is unavailable or a check fails. Review the preview
 - **Move files** with `onomedit rename "*.jpg" --path-type full --dry-run`. Change a path to `.\archive\photo-a.jpg` relative to the working directory. Add `--absolute` to edit absolute paths. Templates in `full` mode require absolute targets
 - **Undo part of a batch** after checking `onomedit history`. Run `onomedit restore --partial` and keep only the complete, unchanged lines you want to undo. Saving and closing confirms the selection. The remaining entries stay available

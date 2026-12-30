@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use chrono::{DateTime, Datelike, Local, Timelike};
 use rand::Rng;
 
+pub(crate) mod photo;
 mod strict;
 pub use strict::{
     BatchContext, CompiledBatch, ProjectContext, RandomSource, TemplateError, compile_batch,

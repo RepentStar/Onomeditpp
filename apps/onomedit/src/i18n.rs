@@ -235,6 +235,9 @@ impl Language {
             "用修改日期加原主文件名替换全部行" => {
                 "Replace all lines with modification date plus original stem"
             }
+            "用拍摄日期加原主文件名替换全部行。无法读取 EXIF 拍摄时间时使用修改日期" => {
+                "Replace all lines with the capture date and original stem. Use the modification date if the EXIF capture time is unavailable."
+            }
             "将全部行设为大写主文件名模板" => {
                 "Set all lines to uppercase stem template"
             }

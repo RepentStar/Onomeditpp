@@ -705,6 +705,9 @@ fn english_help_retains_examples_sort_choices_exclusion_and_restore_details() {
             vec![
                 "mtime",
                 "ctime",
+                r#"${date(taken_at, "yyyyMMdd")}-${stem}"#,
+                r#"${date(mtime, "yyyyMMdd")}-${stem}"#,
+                "taken_at falls back to mtime",
                 "readonly",
                 "exclude.*",
                 "Examples:",

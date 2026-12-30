@@ -2274,6 +2274,57 @@ fn remove_raw_path_updates_shown_list_and_status() {
 }
 
 #[test]
+fn quick_edit_date_buttons_apply_distinct_templates_to_all_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    app.busy = false;
+    app.view = View::QuickEdit(QuickEditState::new(
+        vec![root.path().join("a.jpg"), root.path().join("b.tif")],
+        PathType::Stem,
+    ));
+    let context = egui::Context::default();
+    let palette = app.palette();
+    let render = |app: &mut OnomeditApp, events| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        context.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_quick_edit(ctx, ui, &palette);
+            });
+        })
+    };
+    for label in [
+        r#"${date(taken_at, "yyyyMMdd")}"#,
+        r#"${date(mtime, "yyyyMMdd")}"#,
+    ] {
+        let output = render(&mut app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("date template button");
+        for pressed in [true, false] {
+            render(
+                &mut app,
+                vec![egui::Event::PointerMoved(pos), rule_pointer(pos, pressed)],
+            );
+        }
+        let View::QuickEdit(state) = &app.view else {
+            panic!("expected quick edit");
+        };
+        let row = format!("{label}-${{stem}}");
+        assert_eq!(state.buffer, format!("{row}\n{row}"));
+    }
+}
+
+#[test]
 fn quick_edit_find_replace_and_template_plan_requires_confirmation() {
     let root = tempfile::tempdir().unwrap();
     let a = root.path().join("photo-1.jpg");

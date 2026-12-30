@@ -30,7 +30,7 @@
 - **SHOULD** 优先复用 workspace 依赖、`Path` / `PathBuf`、`PathItem`、`RenamePair` 和现有错误类型。用 `Result` 传递可恢复错误。
 - **SHOULD** 将必要的原生调用限制在对应平台分支，给 `unsafe` 块写明 `SAFETY` 前提。GUI 耗时操作沿用后台线程及消息通道。
 
-最低 Rust 版本声明为 1.85。当前 `collection.rs`、`journal.rs` 等使用 1.88 才稳定的 let chains。
+最低 Rust 版本声明为 1.88，见 [Cargo.toml](Cargo.toml) 的 `workspace.package.rust-version`。
 CI 使用 stable。**MUST** 区分声明与实测结果，未经验证不得承诺最低兼容版本或自行调整声明。
 
 ## 行为与数据安全

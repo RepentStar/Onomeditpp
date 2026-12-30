@@ -113,6 +113,9 @@
       "exit_code": 0,
       "stdout_contains": [
         "文件/目录路径",
+        "${date(taken_at, \"yyyyMMdd\")}-${stem}",
+        "${date(mtime, \"yyyyMMdd\")}-${stem}",
+        "taken_at 回退到 mtime",
         "--dry-run",
         "--no-editor",
         "--path-type",
@@ -197,10 +200,10 @@
     {
       "name": "help_rename",
       "args": ["help", "rename"],
-      "stdout_len": 2828,
-      "stdout_fnv1a64": "0ff52b48a0c883a8",
-      "stdout_windows_len": 2871,
-      "stdout_windows_fnv1a64": "41a3da8e6ce73467"
+      "stdout_len": 3107,
+      "stdout_fnv1a64": "23453d1bec10efb7",
+      "stdout_windows_len": 3155,
+      "stdout_windows_fnv1a64": "f1cb900fb98fe66b"
     },
     {
       "name": "help_restore",

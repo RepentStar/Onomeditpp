@@ -180,6 +180,14 @@ impl OnomeditApp {
                 {
                     state.apply_template_to_all("${date(mtime, \"yyyyMMdd\")}-${stem}");
                 }
+                if template_chip(ui, palette, "${date(taken_at, \"yyyyMMdd\")}")
+                    .on_hover_text(language.text(
+                        "用拍摄日期加原主文件名替换全部行。无法读取 EXIF 拍摄时间时使用修改日期",
+                    ))
+                    .clicked()
+                {
+                    state.apply_template_to_all("${date(taken_at, \"yyyyMMdd\")}-${stem}");
+                }
                 if template_chip(ui, palette, "${upper(stem)}")
                     .on_hover_text(language.text("将全部行设为大写主文件名模板"))
                     .clicked()

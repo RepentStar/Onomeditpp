@@ -1301,6 +1301,11 @@ positional arguments:
 路径可含通配符。* 匹配单个路径段内的名称，独立的 ** 匹配零层或任意多层目录。
 省略路径时从剪贴板或 stdin 管道读取。
 
+在编辑器中可用以下模板添加日期。
+  ${date(taken_at, "yyyyMMdd")}-${stem}  JPEG/TIFF 的 EXIF 拍摄日期，按相机当地时间显示
+  ${date(mtime, "yyyyMMdd")}-${stem}     文件修改日期
+  无法读取有效拍摄时间时，taken_at 回退到 mtime。
+
 positional arguments:
   paths                 文件/目录路径（可含通配符）；缺省读剪贴板或 stdin 管道
 
@@ -1798,6 +1803,11 @@ Examples:
 Write names to an edit file, open it in your editor, then apply the saved names.
 In globs, * matches within one path segment and a standalone ** matches zero or more directory levels.
 Input defaults to the clipboard or piped stdin.
+
+Use these templates in the editor to add a date.
+  ${date(taken_at, "yyyyMMdd")}-${stem}  JPEG/TIFF EXIF capture date in the camera's local time
+  ${date(mtime, "yyyyMMdd")}-${stem}     File modification date
+  If no valid capture time is available, taken_at falls back to mtime.
 
 options:
   --dry-run      Preview without applying

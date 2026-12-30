@@ -20,6 +20,7 @@ ${date(mtime, "yyyyMMdd")}-${upper(stem)}
 | `${replace(stem, " ", "-")}`                | 将主文件名中的空格替换为 `-`        |
 | `${upper(replace(stem, "-", "_"))}`         | 嵌套使用函数：替换 `-` 后转为大写   |
 | `${date(ctime, "yyyy-MM-dd")}-${stem}`      | 添加文件创建日期                    |
+| `${date(taken_at, "yyyyMMdd-HHmmss")}-${stem}` | 添加照片拍摄时间，缺失时用修改时间 |
 | `${clipboard()}-${random_digits(length=6)}` | 添加剪贴板文本和 6 位随机数字       |
 
 可使用 `stem`、`name`、`ext`、`parent`、`index`、`count`、`now`、`mtime` 等变量，以及 `seq`、`date`、`lower`、`upper`、`replace`、`pad`、`random_digits`、`uuid`、`clipboard` 等函数。编号按编辑器行顺序分配，可用 [`--sort-by`](usage.md#--sort-by-键) 调整顺序
@@ -42,6 +43,7 @@ ${date(mtime, "yyyyMMdd")}-${upper(stem)}
 | `now`    | 日期   | 生成计划时的当前时间，整批固定为同一个值           | 需传给 `date` 使用                                               |
 | `mtime`  | 日期   | 文件修改时间                                       | 需传给 `date` 使用                                               |
 | `ctime`  | 日期   | 文件创建时间，系统不支持时回退为修改时间           | 需传给 `date` 使用                                               |
+| `taken_at` | 日期 | [照片拍摄时间](#照片拍摄时间)，读取失败时回退到 `mtime` | 需传给 `date` 使用 |
 
 示例：
 
@@ -86,7 +88,7 @@ ${pad(index, width=count)}:${size}
 
 ### `date(value, format)`
 
-把日期变量格式化为字符串。`value` 必须是日期变量（`now`、`mtime` 或 `ctime`），`format` 为必填字符串
+把日期变量格式化为字符串。`value` 必须是日期变量（`now`、`mtime`、`ctime` 或 `taken_at`），`format` 为必填字符串
 
 | token      | 含义                | 示例（假设时间为 2026-12-14 13:05:09.123） |
 | ---------- | ------------------- | ------------------------------------------ |
@@ -112,6 +114,28 @@ ${date(ctime, "yyyy-MM-dd")}-${stem}
 ${date(value=mtime, format="yyyy")}  → 命名参数写法
 ${date(now, lower("YYYY"))}         → 2026（嵌套调用，先转为 yyyy）
 ```
+
+#### 照片拍摄时间
+
+例如 `IMG_001.jpg` 于 2024 年 5 月 1 日 23:30:25 拍摄，2026 年 12 月 30 日修改。在默认 `stem` 模式下，两种模板会生成不同的文件名
+
+| 编辑器中的模板 | 最终文件名 |
+| --- | --- |
+| `${date(taken_at, "yyyyMMdd-HHmmss")}-${stem}` | `20240501-233025-IMG_001.jpg` |
+| `${date(mtime, "yyyyMMdd")}-${stem}` | `20261230-IMG_001.jpg` |
+
+`taken_at` 读取 JPEG（`.jpg`、`.jpeg`）和经典 TIFF（`.tif`、`.tiff`）原文件主图的 EXIF `DateTimeOriginal`。扩展名不区分大小写，必须与文件格式匹配
+
+- **时区**　保留相机当地时间。例如上图的 `OffsetTimeOriginal` 为 `-07:00`，即使电脑位于东八区，文件名仍保留 5 月 1 日 23 点 30 分。偏移量缺失或无效时也保留相机记录的时间，不推测时区
+- **毫秒**　`fff` 取 `SubSecTimeOriginal` 的前三位，不足三位右补零，缺失或无效时为 `000`
+
+以下情况自动使用同一行的 `mtime`，不会改用 EXIF `DateTime` 或 `DateTimeDigitized`，也不会因缺少照片信息中止整批
+
+- 没有 EXIF、缺少拍摄时间、日期无效、元数据损坏或文件内容无法读取
+- 目录、符号链接、扩展名与格式不匹配的文件，以及其他格式的文件（包括 PNG、WebP、HEIC、HEIF、AVIF 和 RAW）
+- 无法从文件的前 4 MiB 解析 EXIF。程序只读取这个范围内的数据，以限制内存和读取量
+
+也可以写 `${date(value=taken_at, format="yyyyMMdd")}`。直接输出 `${taken_at}` 或写错日期格式仍会中止整批。`--sort-by mtime` 始终按文件修改时间排序，`taken_at` 不改变编号顺序
 
 ### `replace(value, find, replacement, ignore_case=false)`
 
@@ -262,5 +286,7 @@ $${date(now, "yyyy")} → 字面输出 ${date(now, "yyyy")}
 - `apply_rules` 为 `false` 时关闭模板解析与 `$$` 反转义：所有 `${...}`（含非法或未闭合写法）和 `$$` 均按纯字面量保留，不触发模板报错，整批按普通重命名流程处理
 - 只要任意一行包含未转义的 `${...}`，该批次就按模板批次处理并进入确认流程；只有 `$$` 转义的批次走普通流程
 - 自动规则（`auto_rules`）在模板解析前应用，规则可以插入 `${...}` 表达式，这类批次同样进入模板确认流程；`${value}` 仍取原字段值
-- 计划中的 `now`、`mtime`、`ctime`、`size` 在开始编辑前捕获；`${clipboard()}` 在生成计划首次求值时按需读取并在整批内冻结（不使用 `${clipboard()}` 的普通重命名不会访问系统剪贴板）；随机值、编号和展开结果在生成计划时冻结
+- `now`、`mtime`、`ctime`、`size` 在准备会话时捕获，外部编辑器打开前就已固定。GUI 内置编辑在提交内容生成计划时准备会话
+- 生成计划时，仅对实际引用 `taken_at` 的行按需读取一次原文件。回退时使用会话已保存的 `mtime`。确认后仍复核源身份和目标，沿用预览中的文件名，不再读取 EXIF 或重新编号
+- `${clipboard()}` 在生成计划首次求值时按需读取并在整批内冻结。未使用该函数的模板不会读取剪贴板。随机值、编号和展开结果在生成计划时冻结
 - 模板行的目标若已被占用，计划会生成带编号的替代目标（如 `TARGET (1).txt`，预览状态为 `numbered conflict target`）；多行产生重复目标或目标目录存在依赖冲突时会报错
