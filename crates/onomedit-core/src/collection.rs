@@ -77,11 +77,7 @@ pub(crate) fn collect(
                     .components()
                     .any(|part| part.as_os_str() == "**")
             {
-                let name_start = pattern
-                    .trim_end_matches(std::path::is_separator)
-                    .rfind(std::path::is_separator)
-                    .map_or(0, |index| index + 1);
-                pattern.insert_str(name_start, "**/");
+                pattern = rewrite_recursive_glob(&pattern);
                 recursive_rewrites += 1;
                 crate::debug_event!(
                     "core.collection",
@@ -133,6 +129,27 @@ pub(crate) fn collect(
 
 fn has_magic(path: &str) -> bool {
     path.contains(['*', '?', '['])
+}
+
+fn rewrite_recursive_glob(pattern: &str) -> String {
+    rewrite_recursive_glob_with_platform(pattern, cfg!(windows))
+}
+
+fn rewrite_recursive_glob_with_platform(pattern: &str, windows_drive_prefix: bool) -> String {
+    let mut rewritten = pattern.to_owned();
+    let is_sep = |ch| std::path::is_separator(ch) || (windows_drive_prefix && ch == '\\');
+    let trimmed = rewritten.trim_end_matches(is_sep);
+    let mut name_start = trimmed.rfind(is_sep).map_or(0, |index| index + 1);
+    if name_start == 0 && windows_drive_prefix && has_windows_drive_prefix(trimmed) {
+        name_start = 2;
+    }
+    rewritten.insert_str(name_start, "**/");
+    rewritten
+}
+
+fn has_windows_drive_prefix(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn normalize_glob(pattern: &str) -> String {
@@ -736,21 +753,7 @@ fn git_working_tree(probe: &Path) -> Option<PathBuf> {
 }
 
 fn check_gitignored(root: &Path, candidates: &[(usize, PathBuf)]) -> Option<Vec<usize>> {
-    let mut input = Vec::new();
-    let mut by_path = HashMap::new();
-    let mut has_pathspec_magic = false;
-    for (index, path) in candidates {
-        // Never send a replacement spelling to Git. Unsupported native encodings
-        // leave the entire batch eligible, just like an unsuccessful Git check.
-        let path = path.to_str()?;
-        has_pathspec_magic |= has_pathspec_magic_path(path);
-        let key = git_path_key(path);
-        by_path.entry(key).or_insert_with(Vec::new).push(*index);
-        input.extend_from_slice(path.as_bytes());
-        input.push(0);
-    }
-
-    let run = |input: Vec<u8>, literal_pathspecs: bool| {
+    check_gitignored_with_runner(root, candidates, |input, literal_pathspecs| {
         let mut command = git_command();
         if literal_pathspecs {
             command.arg("--literal-pathspecs");
@@ -771,11 +774,32 @@ fn check_gitignored(root: &Path, candidates: &[(usize, PathBuf)]) -> Option<Vec<
             // and join the writer, including when Git exits early or a pipe fails.
             let writer = scope.spawn(move || stdin.write_all(&input));
             let output = child.wait_with_output().ok();
-            writer.join().ok()?.ok()?;
-            output
+            let write_result = writer.join().ok()?;
+            Some((output?, write_result))
         })
-    };
-    let mut output = run(input, has_pathspec_magic)?;
+    })
+}
+
+fn check_gitignored_with_runner(
+    root: &Path,
+    candidates: &[(usize, PathBuf)],
+    mut run: impl FnMut(Vec<u8>, bool) -> Option<(std::process::Output, io::Result<()>)>,
+) -> Option<Vec<usize>> {
+    let mut input = Vec::new();
+    let mut by_path = HashMap::new();
+    let mut has_pathspec_magic = false;
+    for (index, path) in candidates {
+        // Never send a replacement spelling to Git. Unsupported native encodings
+        // leave the entire batch eligible, just like an unsuccessful Git check.
+        let path = path.to_str()?;
+        has_pathspec_magic |= has_pathspec_magic_path(path);
+        let key = git_path_key(path);
+        by_path.entry(key).or_insert_with(Vec::new).push(*index);
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+
+    let (mut output, mut write_result) = run(input, has_pathspec_magic)?;
     let mut used_dot_slash_fallback = false;
     if has_pathspec_magic
         && !output.status.success()
@@ -799,15 +823,16 @@ fn check_gitignored(root: &Path, candidates: &[(usize, PathBuf)]) -> Option<Vec<
             fallback_input.extend_from_slice(path.to_str()?.as_bytes());
             fallback_input.push(0);
         }
-        output = run(fallback_input, false)?;
+        (output, write_result) = run(fallback_input, false)?;
     }
-    if !output.status.success() && output.status.code() != Some(1) {
+    if (!output.status.success() && output.status.code() != Some(1)) || write_result.is_err() {
         crate::debug_warn!(
             "core.collection",
-            "filter_gitignored git_exit_error root={:?} candidates={} status={}",
+            "filter_gitignored git_exit_error root={:?} candidates={} status={} stdin_ok={}",
             root.display(),
             candidates.len(),
-            output.status
+            output.status,
+            write_result.is_ok()
         );
         return None;
     }
@@ -2271,5 +2296,148 @@ mod tests {
             path_key_with_cwd(Path::new(r"c:sub\..\target.txt"), cwd),
             path_key_with_cwd(Path::new(r"C:\work\target.txt"), cwd)
         );
+    }
+
+    #[test]
+    fn recursive_glob_rewrite_preserves_windows_drive_relative_prefix() {
+        assert_eq!(
+            rewrite_recursive_glob_with_platform("C:*.txt", true),
+            "C:**/*.txt"
+        );
+        assert_eq!(
+            rewrite_recursive_glob_with_platform("c:*.txt", true),
+            "c:**/*.txt"
+        );
+        assert_eq!(
+            rewrite_recursive_glob_with_platform("C:d*r/", true),
+            "C:**/d*r/"
+        );
+        assert_eq!(
+            rewrite_recursive_glob_with_platform(r"C:\*.txt", true),
+            r"C:\**/*.txt"
+        );
+        assert_eq!(
+            rewrite_recursive_glob_with_platform(r"C:\dir\*.txt", true),
+            r"C:\dir\**/*.txt"
+        );
+        assert_eq!(
+            rewrite_recursive_glob_with_platform(r"C:sub\*.txt", true),
+            r"C:sub\**/*.txt"
+        );
+        assert_eq!(
+            rewrite_recursive_glob_with_platform("*.txt", true),
+            "**/*.txt"
+        );
+        assert_eq!(
+            rewrite_recursive_glob_with_platform("a:*.txt", false),
+            "**/a:*.txt"
+        );
+        assert_eq!(
+            rewrite_recursive_glob_with_platform("sub/*.txt", false),
+            "sub/**/*.txt"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    fn fake_exit_status(code: i32) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(u32::try_from(code).unwrap())
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn check_gitignored_falls_back_after_broken_pipe_and_rejects_truncated_stdin() {
+        let root = Path::new(".");
+        let candidates = vec![
+            (0, PathBuf::from(":(top)ignored.log")),
+            (1, PathBuf::from("keep.txt")),
+        ];
+
+        // Older Git rejects --literal-pathspecs immediately, causing BrokenPipe on stdin.
+        let mut calls = 0usize;
+        let result = check_gitignored_with_runner(root, &candidates, |input, literal| {
+            calls += 1;
+            if calls == 1 {
+                assert!(literal);
+                assert_eq!(input, b":(top)ignored.log\0keep.txt\0");
+                Some((
+                    std::process::Output {
+                        status: fake_exit_status(128),
+                        stdout: Vec::new(),
+                        stderr: b"fatal: pathspec magic not supported by this command: 'literal'\n"
+                            .to_vec(),
+                    },
+                    Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                ))
+            } else {
+                assert!(!literal);
+                assert_eq!(input, b"./:(top)ignored.log\0./keep.txt\0");
+                Some((
+                    std::process::Output {
+                        status: fake_exit_status(0),
+                        stdout: b"./:(top)ignored.log\0".to_vec(),
+                        stderr: Vec::new(),
+                    },
+                    Ok(()),
+                ))
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(result, Some(vec![0]));
+
+        // Truncated stdin must never return a partial ignore list, even with exit code 0 or 1.
+        for code in [0, 1] {
+            let truncated = check_gitignored_with_runner(
+                root,
+                &[(0, PathBuf::from("a.log"))],
+                |_input, _literal| {
+                    Some((
+                        std::process::Output {
+                            status: fake_exit_status(code),
+                            stdout: b"a.log\0".to_vec(),
+                            stderr: Vec::new(),
+                        },
+                        Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                    ))
+                },
+            );
+            assert_eq!(truncated, None, "exit code {code}");
+        }
+
+        // BrokenPipe during fallback retry must also return None.
+        let mut retry_calls = 0usize;
+        let retry_truncated = check_gitignored_with_runner(root, &candidates, |_input, literal| {
+            retry_calls += 1;
+            if literal {
+                Some((
+                    std::process::Output {
+                        status: fake_exit_status(128),
+                        stdout: Vec::new(),
+                        stderr: b"fatal: pathspec magic not supported by this command: 'literal'\n"
+                            .to_vec(),
+                    },
+                    Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                ))
+            } else {
+                Some((
+                    std::process::Output {
+                        status: fake_exit_status(0),
+                        stdout: b"./:(top)ignored.log\0".to_vec(),
+                        stderr: Vec::new(),
+                    },
+                    Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                ))
+            }
+        });
+        assert_eq!(retry_calls, 2);
+        assert_eq!(retry_truncated, None);
     }
 }
