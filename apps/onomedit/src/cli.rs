@@ -3426,10 +3426,12 @@ fn edit_restore_lines(
             PathBuf::from(&settings.temp_dir)
         })
         .map_err(|error| error.to_string())?;
+    let mut initial_contents = String::new();
     for (old, new) in pairs {
-        writeln!(file, "{}{SEPARATOR}{}", old.display(), new.display())
-            .map_err(|error| error.to_string())?;
+        initial_contents.push_str(&format!("{}{SEPARATOR}{}\n", old.display(), new.display()));
     }
+    file.write_all(initial_contents.as_bytes())
+        .map_err(|error| error.to_string())?;
     file.flush().map_err(|error| error.to_string())?;
     let path = file.into_temp_path();
     let signature =
@@ -3465,8 +3467,57 @@ fn edit_restore_lines(
     .map_err(|error| editor_error_text(&error))?;
     let contents =
         onomedit_core::edit_file::read_utf8_text(&path).map_err(|error| error.to_string())?;
-    let lines: Vec<String> = contents.lines().map(str::to_owned).collect();
+    let lines = parse_restore_lines(pairs, &initial_contents, &contents);
     validate_partial_restore_lines(pairs, &lines)
+}
+
+fn is_uniform_crlf(contents: &str) -> bool {
+    let bytes = contents.as_bytes();
+    let mut saw_lf = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            saw_lf = true;
+            if index == 0 || bytes[index - 1] != b'\r' {
+                return false;
+            }
+        }
+    }
+    saw_lf
+}
+
+fn parse_restore_lines(
+    original: &[(PathBuf, PathBuf)],
+    initial_contents: &str,
+    contents: &str,
+) -> Vec<String> {
+    let has_cr_originals = initial_contents.contains('\r');
+    if !has_cr_originals {
+        return contents.lines().map(str::to_owned).collect();
+    }
+    let lf_lines = || -> Vec<String> {
+        if contents.is_empty() {
+            Vec::new()
+        } else {
+            contents
+                .strip_suffix('\n')
+                .unwrap_or(contents)
+                .split('\n')
+                .map(str::to_owned)
+                .collect()
+        }
+    };
+    if initial_contents == contents || !is_uniform_crlf(contents) {
+        return lf_lines();
+    }
+    let crlf_lines: Vec<String> = contents.lines().map(str::to_owned).collect();
+    if partial_indexes(original, &crlf_lines).is_ok() {
+        return crlf_lines;
+    }
+    let preserved = lf_lines();
+    if partial_indexes(original, &preserved).is_ok() {
+        return preserved;
+    }
+    crlf_lines
 }
 
 fn validate_partial_restore_lines(
@@ -4394,5 +4445,72 @@ mod tests {
         ])
         .unwrap();
         assert!(extra.ends_with("unrecognized arguments: extra"), "{extra}");
+    }
+
+    #[test]
+    fn parse_restore_lines_preserves_literal_cr_in_filenames() {
+        let icon_pair = (PathBuf::from("/tmp/old"), PathBuf::from("/tmp/Icon\r"));
+        let normal_pair = (PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt"));
+        let single_pairs = vec![icon_pair.clone()];
+        let single_initial = format!("/tmp/old{SEPARATOR}/tmp/Icon\r\n");
+
+        // Single entry unchanged with literal trailing CR.
+        let parsed = parse_restore_lines(&single_pairs, &single_initial, &single_initial);
+        assert_eq!(parsed, [format!("/tmp/old{SEPARATOR}/tmp/Icon\r")]);
+        assert!(validate_partial_restore_lines(&single_pairs, &parsed).is_ok());
+
+        // Multi-entry batch where user keeps both or deletes either row in LF or CRLF editor.
+        let multi_pairs = vec![icon_pair, normal_pair];
+        let multi_initial =
+            format!("/tmp/old{SEPARATOR}/tmp/Icon\r\n/tmp/a.txt{SEPARATOR}/tmp/b.txt\n");
+        let parsed_all = parse_restore_lines(&multi_pairs, &multi_initial, &multi_initial);
+        assert_eq!(
+            parsed_all,
+            [
+                format!("/tmp/old{SEPARATOR}/tmp/Icon\r"),
+                format!("/tmp/a.txt{SEPARATOR}/tmp/b.txt"),
+            ]
+        );
+        assert!(validate_partial_restore_lines(&multi_pairs, &parsed_all).is_ok());
+
+        // Deleting the non-CR row in an LF editor leaves only the CR-ending row (`...\r\n`).
+        let only_icon_lf = format!("/tmp/old{SEPARATOR}/tmp/Icon\r\n");
+        let parsed_only_icon = parse_restore_lines(&multi_pairs, &multi_initial, &only_icon_lf);
+        assert_eq!(
+            parsed_only_icon,
+            [format!("/tmp/old{SEPARATOR}/tmp/Icon\r")]
+        );
+        assert!(validate_partial_restore_lines(&multi_pairs, &parsed_only_icon).is_ok());
+
+        // CRLF editor saving the non-CR row or double-CR icon row still parses cleanly.
+        let only_normal_crlf = format!("/tmp/a.txt{SEPARATOR}/tmp/b.txt\r\n");
+        let parsed_normal_crlf =
+            parse_restore_lines(&multi_pairs, &multi_initial, &only_normal_crlf);
+        assert_eq!(
+            parsed_normal_crlf,
+            [format!("/tmp/a.txt{SEPARATOR}/tmp/b.txt")]
+        );
+        assert!(validate_partial_restore_lines(&multi_pairs, &parsed_normal_crlf).is_ok());
+
+        let both_crlf =
+            format!("/tmp/old{SEPARATOR}/tmp/Icon\r\r\n/tmp/a.txt{SEPARATOR}/tmp/b.txt\r\n");
+        let parsed_both_crlf = parse_restore_lines(&multi_pairs, &multi_initial, &both_crlf);
+        assert_eq!(
+            parsed_both_crlf,
+            [
+                format!("/tmp/old{SEPARATOR}/tmp/Icon\r"),
+                format!("/tmp/a.txt{SEPARATOR}/tmp/b.txt"),
+            ]
+        );
+        assert!(validate_partial_restore_lines(&multi_pairs, &parsed_both_crlf).is_ok());
+
+        // Empty file returns empty list; altered line is rejected.
+        assert!(parse_restore_lines(&multi_pairs, &multi_initial, "").is_empty());
+        let altered = parse_restore_lines(
+            &multi_pairs,
+            &multi_initial,
+            &format!("/tmp/old{SEPARATOR}/tmp/edited\r\n"),
+        );
+        assert!(validate_partial_restore_lines(&multi_pairs, &altered).is_err());
     }
 }

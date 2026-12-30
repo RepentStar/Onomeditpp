@@ -271,7 +271,31 @@ impl QuickEditState {
     }
 
     pub(crate) fn normalized_buffer(&self) -> String {
-        self.buffer.replace("\r\n", "\n").replace('\r', "")
+        Self::normalize_line_endings(&self.buffer, &self.originals)
+    }
+
+    pub(crate) fn normalize_line_endings(buffer: &str, originals: &[String]) -> String {
+        if !originals.iter().any(|line| line.ends_with('\r')) {
+            return buffer.replace("\r\n", "\n");
+        }
+        // Joining the original rows with LF can itself create a CRLF sequence.
+        // Only an extra CR on such a row belongs to a pasted line ending.
+        let mut normalized = String::with_capacity(buffer.len());
+        for (index, line) in buffer.split_inclusive('\n').enumerate() {
+            if let Some(body) = line.strip_suffix("\r\n") {
+                normalized.push_str(body);
+                if index + 1 < originals.len()
+                    && originals[index].ends_with('\r')
+                    && !body.ends_with('\r')
+                {
+                    normalized.push('\r');
+                }
+                normalized.push('\n');
+            } else {
+                normalized.push_str(line);
+            }
+        }
+        normalized
     }
 
     pub(crate) fn line_count(&self) -> usize {

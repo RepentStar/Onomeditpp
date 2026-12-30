@@ -600,7 +600,16 @@ impl OnomeditApp {
             {
                 return Err(language.text("源目录项与编辑计划不匹配").to_owned());
             }
-            let mut content = edited_buffer.replace("\r\n", "\n").replace('\r', "");
+            let mut content = if edited_buffer.contains("\r\n") {
+                let originals: Vec<_> = session
+                    .items
+                    .iter()
+                    .map(|item| item.serialize(path_type))
+                    .collect();
+                QuickEditState::normalize_line_endings(&edited_buffer, &originals)
+            } else {
+                edited_buffer
+            };
             if !content.is_empty() {
                 // Quick Edit stores N lines separated by '\n' with no trailing terminator.
                 // Always append one '\n' so an empty final line (e.g. Ext on extensionless files)

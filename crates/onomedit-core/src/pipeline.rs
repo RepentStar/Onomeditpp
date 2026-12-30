@@ -11,8 +11,8 @@ use crate::config::Config;
 use crate::diff::{diff_text, levenshtein};
 use crate::edit_file::{EditFile, EditFileError};
 use crate::journal::{
-    CheckedSession, RenameLogger, RestoreEntryRef, RestoreSnapshot, check_target_log_safety,
-    partial_indexes,
+    CheckedSession, RenameLogger, RestoreEntryRef, RestoreSnapshot, check_source_log_safety,
+    check_target_log_safety, partial_indexes,
 };
 use crate::native_move::{Identity, entry_identity, occupied, rename_no_replace};
 use crate::path::{PathItem, PathType};
@@ -517,7 +517,10 @@ impl RenamePipeline {
                 .map(|((item, row), value)| {
                     let target =
                         materialize_ordinary_target(item, row, value, self.config.safety.sanitize)?;
-                    check_target_log_safety(&target)?;
+                    if item.full() != target {
+                        check_source_log_safety(item.full())?;
+                        check_target_log_safety(&target)?;
+                    }
                     Ok(RenamePair::new(item.full(), target))
                 })
                 .collect::<Result<Vec<_>, PipelineError>>()?;
@@ -571,7 +574,11 @@ impl RenamePipeline {
                         return Err(io::Error::other("路径包含 Windows 备用数据流分隔符"));
                     }
                     full = current.directory().join(name);
-                    absolute_path::target(&full, true)
+                    let target = absolute_path::target(&full, true)?;
+                    if item.full() != target {
+                        check_source_log_safety(item.full())?;
+                    }
+                    Ok(target)
                 })();
                 operation
                     .map(|new| RenamePair::new(item.full(), new))
@@ -1352,11 +1359,17 @@ fn template_targets(
                     error,
                 ))
             })?;
+            if item.full() != target {
+                check_source_log_safety(item.full())?;
+            }
             target
         } else {
             let target =
                 materialize_ordinary_target(item, row, result, pipeline.config.safety.sanitize)?;
-            check_target_log_safety(&target)?;
+            if item.full() != target {
+                check_source_log_safety(item.full())?;
+                check_target_log_safety(&target)?;
+            }
             target
         };
         requested.push(target);
@@ -2404,6 +2417,14 @@ impl Renamer {
         logger: Option<RenameLogger>,
     ) -> Result<RenameResult, PipelineError> {
         check_duplicate_targets(pairs)?;
+        if logger.is_some() {
+            for pair in pairs {
+                if pair.old != pair.requested_new {
+                    check_source_log_safety(&pair.old)?;
+                    check_target_log_safety(&pair.requested_new)?;
+                }
+            }
+        }
         let checked = logger
             .as_ref()
             .map(|log| log.begin_checked_session(true))
@@ -2417,6 +2438,14 @@ impl Renamer {
         snapshot: IdentitySnapshot,
     ) -> Result<RenameResult, PipelineError> {
         check_duplicate_targets(pairs)?;
+        if logger.is_some() {
+            for pair in pairs {
+                if pair.old != pair.requested_new {
+                    check_source_log_safety(&pair.old)?;
+                    check_target_log_safety(&pair.requested_new)?;
+                }
+            }
+        }
         let checked = logger
             .as_ref()
             .map(|log| log.begin_checked_session(true))
@@ -6960,5 +6989,111 @@ mod tests {
         assert_eq!(fs::read_to_string(old_sub.join("c.txt")).unwrap(), "B");
         assert!(!old_sub.join("b (1).txt").exists());
         assert!(logger.snapshot(false).unwrap().entries().is_empty());
+    }
+
+    #[test]
+    fn run_checked_preflight_rejects_unsafe_source_only_when_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        let unsafe_source = dir.path().join("Icon\r");
+        let target = dir.path().join("clean.txt");
+
+        let err = Renamer::run_checked(&[pair(&unsafe_source, &target)], Some(logger.clone()))
+            .unwrap_err();
+        assert!(err.to_string().contains("源路径包含换行符或 NUL"), "{err}");
+        assert!(!logger.last_path.exists());
+
+        let unchanged =
+            Renamer::run_checked(&[pair(&unsafe_source, &unsafe_source)], Some(logger)).unwrap();
+        assert!(unchanged.failed.is_empty(), "{unchanged:?}");
+        assert_eq!(unchanged.skipped, [unsafe_source]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_path_log_safety_preflight_rejects_cr_sources_before_moving_and_allows_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let icon = dir.path().join("Icon\r");
+        let regular = dir.path().join("a.txt");
+        fs::write(&icon, "icon").unwrap();
+        fs::write(&regular, "A").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+
+        // 1. Unchanged CR source is allowed/skipped while sibling file renames cleanly.
+        let mut unchanged_cfg = Config {
+            open_editor: false,
+            path_type: PathType::Name,
+            expand_subdirs: false,
+            sort_by: "name".into(),
+            ..Config::default()
+        };
+        unchanged_cfg.safety.sanitize = false;
+        let pipeline = RenamePipeline::new(unchanged_cfg);
+        let session = pipeline
+            .prepare(&[
+                icon.to_string_lossy().into_owned(),
+                regular.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+        let lines: Vec<_> = session
+            .items
+            .iter()
+            .map(|item| {
+                if item.full() == regular {
+                    "b.txt".to_owned()
+                } else {
+                    item.name()
+                }
+            })
+            .collect();
+        fs::write(session.edit_path(), format!("{}\n", lines.join("\n"))).unwrap();
+        let outcome = pipeline
+            .complete(session, false, Some(logger.clone()))
+            .unwrap();
+        assert!(outcome.result.failed.is_empty(), "{:?}", outcome.result);
+        assert!(outcome.result.log_errors.is_empty(), "{:?}", outcome.result);
+        assert_eq!(outcome.result.skipped, [icon.clone()]);
+        assert_eq!(
+            outcome.result.success,
+            [(regular.clone(), dir.path().join("b.txt"))]
+        );
+        assert!(icon.exists());
+
+        // 2. Changing CR source is rejected during ordinary planning before moving on disk.
+        let mut rename_cfg = Config {
+            open_editor: false,
+            path_type: PathType::Name,
+            expand_subdirs: false,
+            ..Config::default()
+        };
+        rename_cfg.safety.sanitize = false;
+        let rename_pipeline = RenamePipeline::new(rename_cfg);
+        let session = rename_pipeline
+            .prepare(&[icon.to_string_lossy().into_owned()])
+            .unwrap();
+        fs::write(session.edit_path(), "clean.txt\n").unwrap();
+        let err = rename_pipeline
+            .complete(session, false, Some(logger.clone()))
+            .unwrap_err();
+        assert!(err.to_string().contains("源路径包含换行符或 NUL"), "{err}");
+        assert!(icon.exists());
+        assert!(!dir.path().join("clean.txt").exists());
+
+        // 3. Changing CR source via template is rejected during template planning before moving.
+        let session = rename_pipeline
+            .prepare(&[icon.to_string_lossy().into_owned()])
+            .unwrap();
+        fs::write(session.edit_path(), "${upper(\"clean\")}.txt\n").unwrap();
+        let err = rename_pipeline.finish_plan_outcome(&session).err().unwrap();
+        assert!(err.to_string().contains("源路径包含换行符或 NUL"), "{err}");
+        assert!(icon.exists());
+
+        // 4. Direct Renamer::run_checked with logger rejects CR source before moving.
+        let err =
+            Renamer::run_checked(&[pair(&icon, &dir.path().join("direct.txt"))], Some(logger))
+                .unwrap_err();
+        assert!(err.to_string().contains("源路径包含换行符或 NUL"), "{err}");
+        assert!(icon.exists());
+        assert!(!dir.path().join("direct.txt").exists());
     }
 }

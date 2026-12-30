@@ -1018,6 +1018,19 @@ fn open_log(path: &Path, append: bool) -> io::Result<File> {
     Ok(file)
 }
 
+pub(crate) fn check_source_log_safety(source: &Path) -> io::Result<()> {
+    let text = source
+        .to_str()
+        .ok_or_else(|| io::Error::other("路径无法编码为 UTF-8"))?;
+    if text.contains(['\0', '\r', '\n']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "源路径包含换行符或 NUL，无法安全写入日志",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_target_log_safety(target: &Path) -> io::Result<()> {
     let text = target
         .to_str()
@@ -1038,19 +1051,14 @@ pub(crate) fn check_target_log_safety(target: &Path) -> io::Result<()> {
 }
 
 fn record_line(old: &Path, new: &Path) -> io::Result<String> {
+    check_source_log_safety(old)?;
+    check_target_log_safety(new)?;
     let old = old
         .to_str()
         .ok_or_else(|| io::Error::other("路径无法编码为 UTF-8"))?;
-    check_target_log_safety(new)?;
     let new = new
         .to_str()
         .ok_or_else(|| io::Error::other("路径无法编码为 UTF-8"))?;
-    if old.contains(['\0', '\r', '\n']) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "源路径包含换行符或 NUL，无法安全写入日志",
-        ));
-    }
     Ok(format!("{old}{SEPARATOR}{new}\n"))
 }
 
@@ -1539,6 +1547,28 @@ mod tests {
             assert_eq!(snapshot.entries().len(), 3);
             assert!(snapshot.is_legacy_history_session(1, None));
             assert!(!snapshot.is_legacy_history_session(2, None));
+        }
+    }
+
+    #[test]
+    fn check_source_log_safety_rejects_newlines_and_nul_but_allows_separator() {
+        assert!(check_source_log_safety(Path::new("normal.txt")).is_ok());
+        assert!(check_source_log_safety(Path::new("old<-->.txt")).is_ok());
+        for bad in ["Icon\r", "bad\nname.txt", "bad\0name.txt"] {
+            let error = check_source_log_safety(Path::new(bad)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert_eq!(
+                error.to_string(),
+                "源路径包含换行符或 NUL，无法安全写入日志",
+                "{bad:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::OsStr::from_bytes(b"bad\xffname");
+            let error = check_source_log_safety(Path::new(raw)).unwrap_err();
+            assert_eq!(error.to_string(), "路径无法编码为 UTF-8");
         }
     }
 }

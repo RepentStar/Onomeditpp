@@ -4726,3 +4726,68 @@ fn exit_after_update_clears_close_at_once_and_suppresses_close_while_busy() {
         .count();
     assert_eq!(second_closes, 0);
 }
+
+#[test]
+fn quick_edit_preserves_a_literal_carriage_return_before_a_row_separator() {
+    let mut state = QuickEditState::new(vec!["Icon\r".into(), "second.txt".into()], PathType::Name);
+    assert_eq!(state.normalized_buffer(), "Icon\r\nsecond.txt");
+    state.prefix_text = "pre-".into();
+    state.apply_prefix_suffix();
+    assert_eq!(state.normalized_buffer(), "pre-Icon\r\npre-second.txt");
+    state.buffer = "Icon\r\r\nsecond.txt".into();
+    assert_eq!(state.normalized_buffer(), "Icon\r\nsecond.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn quick_edit_plan_keeps_unchanged_carriage_return_row_when_renaming_a_sibling() {
+    let root = tempfile::tempdir().unwrap();
+    let icon = root.path().join("Icon\r");
+    let second = root.path().join("second.txt");
+    fs::write(&icon, "icon").unwrap();
+    fs::write(&second, "second").unwrap();
+    let mut app = test_app();
+    app.busy = false;
+    app.config.safety.sanitize = false;
+    app.raw_paths = vec![icon, second];
+    app.start_quick_edit_plan(
+        &egui::Context::default(),
+        app.raw_paths.clone(),
+        PathType::Name,
+        "Icon\r\nrenamed.txt".into(),
+        true,
+    );
+    wait_for_worker(&mut app);
+    app.join_all_workers();
+    let View::Confirm(state) = &app.view else {
+        panic!("expected preview confirmation")
+    };
+    assert!(!state.rows[0].is_changed());
+    assert_eq!(
+        state.rows[1].pair.requested_new,
+        root.path().join("renamed.txt")
+    );
+}
+
+#[test]
+fn quick_edit_preserves_standalone_carriage_return_while_normalizing_crlf() {
+    let mut state = QuickEditState::new(vec![std::path::PathBuf::from("Icon\r")], PathType::Name);
+    assert_eq!(state.normalized_buffer(), "Icon\r");
+    assert_eq!(state.line_count(), 1);
+
+    state.buffer = "a\rb\nsecond".into();
+    assert_eq!(state.normalized_buffer(), "a\rb\nsecond");
+    assert_eq!(state.line_count(), 2);
+
+    state.buffer = "first\r\nsecond".into();
+    assert_eq!(state.normalized_buffer(), "first\nsecond");
+    assert_eq!(state.line_count(), 2);
+
+    state.buffer = "Icon\r\r\nsecond".into();
+    assert_eq!(state.normalized_buffer(), "Icon\r\nsecond");
+    assert_eq!(state.line_count(), 2);
+
+    state.prefix_text = "pre-".into();
+    state.apply_prefix_suffix();
+    assert_eq!(state.buffer, "pre-Icon\r\npre-second");
+}
