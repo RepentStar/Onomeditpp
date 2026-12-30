@@ -192,10 +192,10 @@
     {
       "name": "help_preset",
       "args": ["help", "preset"],
-      "stdout_len": 1225,
-      "stdout_fnv1a64": "512d31efad2e31db",
-      "stdout_windows_len": 1253,
-      "stdout_windows_fnv1a64": "6be044b4fb2ce633"
+      "stdout_len": 1389,
+      "stdout_fnv1a64": "0ed4f09df673a011",
+      "stdout_windows_len": 1419,
+      "stdout_windows_fnv1a64": "0649eed65241f9ef"
     },
     {
       "name": "help_rename",
@@ -234,32 +234,32 @@
     {
       "name": "completion_bash",
       "args": ["completion", "bash"],
-      "stdout_len": 5901,
-      "stdout_fnv1a64": "4af9a645597beaa5"
+      "stdout_len": 6306,
+      "stdout_fnv1a64": "c841ef7f4848f7a7"
     },
     {
       "name": "completion_zsh",
       "args": ["completion", "zsh"],
-      "stdout_len": 10150,
-      "stdout_fnv1a64": "0a65c577db74c129"
+      "stdout_len": 10636,
+      "stdout_fnv1a64": "7898792377724ba7"
     },
     {
       "name": "completion_pwsh",
       "args": ["completion", "pwsh"],
-      "stdout_len": 6833,
-      "stdout_fnv1a64": "02ba91a749a2be19"
+      "stdout_len": 7157,
+      "stdout_fnv1a64": "813fa3575d1b4481"
     },
     {
       "name": "completion_fish",
       "args": ["completion", "fish"],
-      "stdout_len": 7851,
-      "stdout_fnv1a64": "0b9cb5b3fcf55657"
+      "stdout_len": 8256,
+      "stdout_fnv1a64": "6868f3586f423235"
     },
     {
       "name": "completion_psc",
       "args": ["completion", "psc"],
-      "stdout_len": 12009,
-      "stdout_fnv1a64": "c636a4a0b470fd28"
+      "stdout_len": 12090,
+      "stdout_fnv1a64": "55e6635bb2d29c0c"
     }
   ],
   "error_snapshots": [

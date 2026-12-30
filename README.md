@@ -217,6 +217,18 @@ onomedit rename "*.jpg" --sort-by mtime --dry-run
 
 要把拍摄时间写进文件名，可在编辑器中填写 `${date(taken_at, "yyyyMMdd-HHmmss")}-${stem}`。例如 `IMG_001.jpg` 会变成 `20240501-233025-IMG_001.jpg`。JPEG 和 TIFF 使用相机当地时间，无法读取拍摄时间时回退到 `mtime`。详见[照片拍摄时间](docs/templates.md#照片拍摄时间)
 
+也可以跳过编辑器，直接预览两种 [EXIF 自动规则](docs/auto-rules.md#按-exif-拍摄时间整理照片)
+
+```powershell
+# 保留原名，添加拍摄时间前缀
+onomedit rename "*.jpg" --preset taken_at_prefix --no-editor --dry-run
+
+# 替换原名，每天从 001 开始编号，如 20240501-001.jpg、20240502-001.jpg
+onomedit rename "*.jpg" --preset taken_at_daily_seq --sort-by name --no-editor --dry-run
+```
+
+第二条命令按文件名顺序分配同一天的编号。两种预设去掉 `--dry-run` 后都需要在终端确认
+
 需要自定义起始值和步长时，可以写：
 
 ```text

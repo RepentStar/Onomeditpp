@@ -4,6 +4,69 @@
 
 一次性改名可以用编辑器的查找替换、多光标或宏。需要反复执行相同操作时，可把规则写入 `auto_rules`，再用 `--no-editor` 直接应用
 
+## 直接试用内置预设
+
+以下 `rename` 命令都只预览本次改名，保留原扩展名和已有的自动规则配置。GUI 中可以在“自动规则 → 预设库 → 常用预设”找到这些规则
+
+```powershell
+# 给各相册的封面加上目录名，文件留在原目录中
+# 春游\封面.jpg → 春游\春游-封面.jpg
+onomedit rename ".\相册\**\封面.jpg" --preset parent_prefix --no-editor --dry-run
+
+# 按文件名顺序给讲义编号，导读.pdf → 001-导读.pdf
+onomedit rename "*.pdf" --sort-by name --preset seq_prefix --no-editor --dry-run
+
+# 统一下载文件的分隔符，May__ - Final.v2.PDF → May-Final.v2.PDF
+onomedit rename "*.PDF" --preset normalize_separators --no-editor --dry-run
+```
+
+### 按 EXIF 拍摄时间整理照片
+
+要保留相机给的文件名，用 `taken_at_prefix`。要把不同相机的文件统一为“日期-序号”，用 `taken_at_daily_seq`，它会替换整个主文件名
+
+```powershell
+onomedit rename "*.jpg" "*.tif" --preset taken_at_prefix --sort-by name --no-editor --dry-run
+onomedit rename "*.jpg" "*.tif" --preset taken_at_daily_seq --sort-by name --no-editor --dry-run
+```
+
+| 输入顺序 | 相机当地拍摄时间 | `taken_at_prefix` | `taken_at_daily_seq` |
+| --- | --- | --- | --- |
+| `a.jpg` | 2024-05-01 23:30:25 | `20240501-233025-a.jpg` | `20240501-001.jpg` |
+| `b.tif` | 2024-05-02 00:00:01 | `20240502-000001-b.tif` | `20240502-001.tif` |
+| `c.jpg` | 2024-05-01 08:00:01 | `20240501-080001-c.jpg` | `20240501-002.jpg` |
+
+同一天的照片在本批次共用一个计数器，即使来自不同文件夹或不在相邻行。编号跟随行序，所以上表中早上拍的 `c.jpg` 排到 `002`。新批次会重新计数
+
+两种预设都使用 [`taken_at`](templates.md#照片拍摄时间)，读取 JPEG 和经典 TIFF 的 EXIF `DateTimeOriginal`，保留相机当地时间。缺少有效拍摄时间或格式不支持时，会用该文件的**修改时间**。混合目录中请用通配符限定照片范围，其他文件也会按修改时间改名
+
+### 自定义连拍照片的命名
+
+要区分同一秒内连拍的照片，可以加上毫秒并保留原名。例如 `IMG_0042.JPG` 变成 `20240501-233025-123-IMG_0042.JPG`。如果 EXIF 只记录到秒，毫秒位为 `000`
+
+将下面的内容保存为 UTF-8 文件 `burst.json`。条件只匹配 `IMG_` 加数字的主文件名，已加过前缀的照片会跳过
+
+```json
+{
+  "name": "连拍时间前缀",
+  "rules": [
+    {
+      "scope": "stem",
+      "kind": "insert",
+      "condition": "^IMG_[0-9]+$",
+      "insert_at": "start",
+      "insert": "${date(taken_at, \"yyyyMMdd-HHmmss-fff\")}-"
+    }
+  ]
+}
+```
+
+```powershell
+onomedit preset import burst.json
+onomedit rename "*.JPG" --preset "连拍时间前缀" --no-editor --dry-run
+```
+
+也可用 `onomedit preset show taken_at_daily_seq` 查看按天编号的完整规则。组合规则时，先清理名称，再插入模板，避免后续替换改动表达式里的字符
+
 ## 规则字段
 
 `auto_rules` 是 JSON 数组，规则按数组顺序执行
@@ -81,7 +144,7 @@ onomedit config set auto_rules '[]'           # 清空规则
 
 ### 内置常用预设
 
-内置预设共 7 个，均为只读（不可修改或删除），但可随时收藏、导出或套用。CLI 中可用完整 ID、省略 `builtin.` 的短名、中文名或英文名指定（不区分大小写）：
+内置预设共 12 个，均为只读（不可修改或删除），但可随时收藏、导出或套用。CLI 中可用完整 ID、省略 `builtin.` 的短名、中文名或英文名指定（不区分大小写）：
 
 | ID（短名） | 名称 | 效果说明 |
 | --- | --- | --- |
@@ -92,9 +155,14 @@ onomedit config set auto_rules '[]'           # 清空规则
 | `builtin.normalize_whitespace`（`normalize_whitespace`） | 清理多余空格 | 合并主文件名中的连续空白并去除首尾空格 |
 | `builtin.mtime_date_prefix`（`mtime_date_prefix`） | 添加修改日期前缀 | 在主文件名开头插入 `${date(mtime, "yyyyMMdd")}-` 修改日期模板 |
 | `builtin.seq_suffix`（`seq_suffix`） | 追加三位序号后缀 | 在主文件名末尾追加 `-${seq(width=3)}` 递增编号模板 |
+| `builtin.taken_at_prefix`（`taken_at_prefix`） | 添加 EXIF 拍摄时间前缀 | 在主文件名前插入 `${date(taken_at, "yyyyMMdd-HHmmss")}-` |
+| `builtin.taken_at_daily_seq`（`taken_at_daily_seq`） | 按 EXIF 拍摄日期编号 | 用 `${date(taken_at, "yyyyMMdd")}-${seq(name=date(taken_at, "yyyyMMdd"), width=3)}` 替换主文件名 |
+| `builtin.parent_prefix`（`parent_prefix`） | 添加父目录名前缀 | 在主文件名前插入 `${parent}-` |
+| `builtin.seq_prefix`（`seq_prefix`） | 添加三位序号前缀 | 在主文件名前插入 `${seq(width=3)}-` |
+| `builtin.normalize_separators`（`normalize_separators`） | 统一分隔符为连字符 | 把主文件名中连续的空白、下划线、连字符合并为一个 `-` |
 
 > [!NOTE]
-> `builtin.mtime_date_prefix` 与 `builtin.seq_suffix` 包含 `${...}` 模板表达式，套用或通过 `--preset` 执行时始终进入[模板预览与确认流程](templates.md#校验与确认)，不会跳过确认直接改名
+> 规则生成 `${...}` 模板表达式时，即使使用 `--no-editor`，执行前也会进入[模板预览与确认流程](templates.md#校验与确认)。去掉 `--dry-run` 执行模板批次时，需要在交互终端确认
 
 ### 存储方式与兼容性
 

@@ -1282,6 +1282,8 @@ positional arguments:
   onomedit preset
   onomedit preset list --favorites
   onomedit preset show space_to_hyphen_lower
+  onomedit rename "*.jpg" --preset taken_at_prefix --no-editor --dry-run
+  onomedit rename "*.jpg" --preset taken_at_daily_seq --sort-by name --no-editor --dry-run
   onomedit preset apply space_to_hyphen_lower
   onomedit preset apply space_to_hyphen_lower --replace
   onomedit preset save "我的规则" --enabled-only --favorite
@@ -1785,6 +1787,8 @@ Examples:
   onomedit preset
   onomedit preset list --favorites
   onomedit preset show space_to_hyphen_lower
+  onomedit rename "*.jpg" --preset taken_at_prefix --no-editor --dry-run
+  onomedit rename "*.jpg" --preset taken_at_daily_seq --sort-by name --no-editor --dry-run
   onomedit preset apply space_to_hyphen_lower
   onomedit preset apply space_to_hyphen_lower --replace
   onomedit preset save "My rules" --enabled-only --favorite

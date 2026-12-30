@@ -17,7 +17,7 @@ pub const MAX_IMPORT_BYTES: usize = 1024 * 1024;
 pub const BUILTIN_PREFIX: &str = "builtin.";
 pub const USER_PREFIX: &str = "user.";
 
-const BUILTIN_IDS: [&str; 7] = [
+const BUILTIN_IDS: &[&str] = &[
     "builtin.space_to_hyphen_lower",
     "builtin.lowercase_ext",
     "builtin.url_decode",
@@ -25,6 +25,11 @@ const BUILTIN_IDS: [&str; 7] = [
     "builtin.normalize_whitespace",
     "builtin.mtime_date_prefix",
     "builtin.seq_suffix",
+    "builtin.taken_at_prefix",
+    "builtin.taken_at_daily_seq",
+    "builtin.parent_prefix",
+    "builtin.seq_prefix",
+    "builtin.normalize_separators",
 ];
 
 const DEFAULT_IMPORT_FALLBACK_NAME: &str = "Imported preset";
@@ -155,8 +160,17 @@ struct BuiltinSpec {
     build_rules: fn() -> Vec<Rule>,
 }
 
+fn stem_prefix(text: &str) -> Vec<Rule> {
+    vec![Rule {
+        scope: PathType::Stem,
+        kind: "insert".into(),
+        insert: text.into(),
+        ..Rule::default()
+    }]
+}
+
 fn builtin_specs() -> &'static [BuiltinSpec] {
-    static SPECS: [BuiltinSpec; 7] = [
+    static SPECS: [BuiltinSpec; BUILTIN_IDS.len()] = [
         BuiltinSpec {
             id: "builtin.space_to_hyphen_lower",
             zh_name: "空格转连字符并小写",
@@ -264,16 +278,7 @@ fn builtin_specs() -> &'static [BuiltinSpec] {
             zh_description: "在主文件名开头插入 yyyyMMdd- 修改日期模板（执行前须确认）",
             en_name: "Add modified-date prefix",
             en_description: "Insert a yyyyMMdd- modified-date template before the stem (requires confirmation)",
-            build_rules: || {
-                vec![Rule {
-                    scope: PathType::Stem,
-                    kind: "insert".into(),
-                    insert: r#"${date(mtime, "yyyyMMdd")}-"#.into(),
-                    insert_at: "start".into(),
-                    enabled: true,
-                    ..Rule::default()
-                }]
-            },
+            build_rules: || stem_prefix(r#"${date(mtime, "yyyyMMdd")}-"#),
         },
         BuiltinSpec {
             id: "builtin.seq_suffix",
@@ -292,12 +297,68 @@ fn builtin_specs() -> &'static [BuiltinSpec] {
                 }]
             },
         },
+        BuiltinSpec {
+            id: "builtin.taken_at_prefix",
+            zh_name: "添加 EXIF 拍摄时间前缀",
+            zh_description: "在主文件名前加 yyyyMMdd-HHmmss-，缺少拍摄时间时用修改时间（执行前须确认）",
+            en_name: "Prefix EXIF capture time",
+            en_description: "Prefix the stem with yyyyMMdd-HHmmss- using capture time or, if unavailable, modification time (requires confirmation)",
+            build_rules: || stem_prefix(r#"${date(taken_at, "yyyyMMdd-HHmmss")}-"#),
+        },
+        BuiltinSpec {
+            id: "builtin.taken_at_daily_seq",
+            zh_name: "按 EXIF 拍摄日期编号",
+            zh_description: "主文件名改为 yyyyMMdd-001，每天从 001 开始，缺少拍摄日期时用修改日期（执行前须确认）",
+            en_name: "Number by EXIF date",
+            en_description: "Replace the stem with yyyyMMdd-001, counting separately for each capture date or, if unavailable, modification date (requires confirmation)",
+            build_rules: || {
+                vec![Rule {
+                    scope: PathType::Stem,
+                    kind: "regex".into(),
+                    find: "^.+$".into(),
+                    replace: r#"${date(taken_at, "yyyyMMdd")}-${seq(name=date(taken_at, "yyyyMMdd"), width=3)}"#.into(),
+                    ..Rule::default()
+                }]
+            },
+        },
+        BuiltinSpec {
+            id: "builtin.parent_prefix",
+            zh_name: "添加父目录名前缀",
+            zh_description: "在主文件名前加父目录名和连字符（执行前须确认）",
+            en_name: "Prefix parent folder",
+            en_description: "Prefix the stem with the parent folder name and a hyphen (requires confirmation)",
+            build_rules: || stem_prefix("${parent}-"),
+        },
+        BuiltinSpec {
+            id: "builtin.seq_prefix",
+            zh_name: "添加三位序号前缀",
+            zh_description: "在主文件名前加 001-、002- 等递增序号（执行前须确认）",
+            en_name: "Prefix 3-digit sequence",
+            en_description: "Prefix the stem with 001-, 002-, and so on (requires confirmation)",
+            build_rules: || stem_prefix("${seq(width=3)}-"),
+        },
+        BuiltinSpec {
+            id: "builtin.normalize_separators",
+            zh_name: "统一分隔符为连字符",
+            zh_description: "将主文件名中连续的空白、下划线和连字符合并为一个连字符",
+            en_name: "Normalize separators",
+            en_description: "Replace each run of whitespace, underscores and hyphens in the stem with one hyphen",
+            build_rules: || {
+                vec![Rule {
+                    scope: PathType::Stem,
+                    kind: "regex".into(),
+                    find: r"[\s_-]+".into(),
+                    replace: "-".into(),
+                    ..Rule::default()
+                }]
+            },
+        },
     ];
     &SPECS
 }
 
 pub fn builtin_preset_ids() -> &'static [&'static str] {
-    &BUILTIN_IDS
+    BUILTIN_IDS
 }
 
 pub fn builtin_presets(language: &str) -> Vec<RulePreset> {
@@ -1138,12 +1199,12 @@ mod tests {
 
     #[test]
     fn builtins_are_valid_localized_and_resolvable() {
-        assert_eq!(builtin_preset_ids().len(), 7);
+        assert_eq!(builtin_preset_ids().len(), 12);
 
         let zh = builtin_presets("zh-CN");
         let en = builtin_presets("en-US");
-        assert_eq!(zh.len(), 7);
-        assert_eq!(en.len(), 7);
+        assert_eq!(zh.len(), 12);
+        assert_eq!(en.len(), 12);
 
         for (index, (zh_preset, en_preset)) in zh.iter().zip(&en).enumerate() {
             assert_eq!(zh_preset.id, builtin_preset_ids()[index]);

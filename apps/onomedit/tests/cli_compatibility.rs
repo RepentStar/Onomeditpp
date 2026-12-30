@@ -3629,6 +3629,43 @@ fn rename_with_preset_transforms_without_mutating_config_and_enforces_safety_gat
 }
 
 #[test]
+fn practical_presets_preview_stems_without_changing_extensions_or_files() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("reports");
+    fs::create_dir(&folder).unwrap();
+    let sample = folder.join("May__ - Final.v2.PDF");
+    fs::write(&sample, "payload").unwrap();
+    localized_config(root.path(), "en-US", serde_json::json!({}));
+
+    for (preset, expected) in [
+        ("parent_prefix", "reports-May__ - Final.v2.PDF"),
+        ("seq_prefix", "001-May__ - Final.v2.PDF"),
+        ("normalize_separators", "May-Final.v2.PDF"),
+    ] {
+        let output = run(
+            &[
+                "rename",
+                sample.to_str().unwrap(),
+                "--preset",
+                preset,
+                "--no-editor",
+                "--dry-run",
+            ],
+            root.path(),
+            None,
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains(expected), "{preset}: {stdout}");
+        assert!(sample.exists() && !folder.join(expected).exists());
+    }
+}
+
+#[test]
 fn preset_and_rename_preset_appear_in_all_five_shell_completions_in_both_languages() {
     for language in ["zh-CN", "en-US"] {
         let root = tempfile::tempdir().unwrap();
@@ -3638,7 +3675,17 @@ fn preset_and_rename_preset_appear_in_all_five_shell_completions_in_both_languag
         assert!(help_preset.status.success() && help_preset.stderr.is_empty());
         let help_stdout = String::from_utf8_lossy(&help_preset.stdout);
         for word in [
-            "list", "show", "apply", "save", "favorite", "delete", "import", "export", "rollback",
+            "list",
+            "show",
+            "apply",
+            "save",
+            "favorite",
+            "delete",
+            "import",
+            "export",
+            "rollback",
+            "taken_at_prefix",
+            "taken_at_daily_seq",
         ] {
             assert!(
                 help_stdout.contains(word),
@@ -3664,6 +3711,11 @@ fn preset_and_rename_preset_appear_in_all_five_shell_completions_in_both_languag
                 "rollback",
                 "space_to_hyphen_lower",
                 "seq_suffix",
+                "taken_at_prefix",
+                "taken_at_daily_seq",
+                "parent_prefix",
+                "seq_prefix",
+                "normalize_separators",
             ] {
                 assert!(
                     script.contains(token),

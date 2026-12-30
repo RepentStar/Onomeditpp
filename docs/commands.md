@@ -114,7 +114,7 @@ onomedit config set respect_gitignore true   # 恢复默认过滤
 
 ## `preset`
 
-管理内置常用预设、自定义预设、收藏、导入导出与预设库回退。预设与收藏存储在配置目录的 `rule_presets.json` 中，不修改 `config.json` 格式；规则含义与 7 个内置预设清单见[自动规则预设](auto-rules.md#预设与收藏)。
+管理内置常用预设、自定义预设、收藏、导入导出与预设库回退。预设与收藏存储在配置目录的 `rule_presets.json` 中，不修改 `config.json` 格式。完整清单见[内置常用预设](auto-rules.md#内置常用预设)，照片整理示例见 [EXIF 自动规则](auto-rules.md#按-exif-拍摄时间整理照片)。
 
 指定 `<PRESET>` 时可使用完整 ID（如 `builtin.space_to_hyphen_lower`）、内置短名（如 `space_to_hyphen_lower`）或中英文名称（不区分大小写）。
 

@@ -3325,7 +3325,7 @@ fn rule_drag_scrolls_at_list_edge_in_both_layouts() {
 }
 
 #[test]
-fn open_rules_loads_seven_builtins_without_creating_presets_file() {
+fn open_rules_loads_all_builtins_without_creating_presets_file() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     let presets_path = dir.path().join("rule_presets.json");
@@ -3339,7 +3339,13 @@ fn open_rules_loads_seven_builtins_without_creating_presets_file() {
         panic!("expected rules view");
     };
     let entries = draft.preset_store.all_entries("zh-CN");
-    assert_eq!(entries.len(), 7);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.preset.id.as_str())
+            .collect::<Vec<_>>(),
+        presets::builtin_preset_ids()
+    );
     assert!(
         entries
             .iter()

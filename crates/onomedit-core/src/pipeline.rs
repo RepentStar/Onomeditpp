@@ -3415,6 +3415,59 @@ mod tests {
     }
 
     #[test]
+    fn photo_presets_use_camera_time_and_count_each_day_in_row_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [
+            ("a.tif", "2024:05:01 23:30:25"),
+            ("b.tif", "2024:05:02 00:00:01"),
+            ("c.tif", "2024:05:01 08:00:01"),
+        ]
+        .map(|(name, date)| {
+            let path = dir.path().join(name);
+            let data = photo::tests::tiff(
+                &[
+                    (exif::Tag::DateTimeOriginal, date),
+                    (exif::Tag::OffsetTimeOriginal, "-07:00"),
+                ],
+                true,
+            );
+            fs::write(&path, data).unwrap();
+            path.to_string_lossy().into_owned()
+        });
+        let store = crate::presets::PresetStore::default();
+        for (preset, expected) in [
+            (
+                "taken_at_prefix",
+                [
+                    "20240501-233025-a.tif",
+                    "20240502-000001-b.tif",
+                    "20240501-080001-c.tif",
+                ],
+            ),
+            (
+                "taken_at_daily_seq",
+                ["20240501-001.tif", "20240502-001.tif", "20240501-002.tif"],
+            ),
+        ] {
+            let pipeline = RenamePipeline::new(Config {
+                path_type: PathType::Stem,
+                sort_by: "name".into(),
+                auto_rules: store.resolve(preset, "zh-CN").unwrap().preset.rules,
+                ..Config::default()
+            });
+            let session = pipeline.prepare(&paths).unwrap();
+            let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap()
+            else {
+                panic!("{preset} must require template confirmation")
+            };
+            assert_eq!(plan.rows.len(), expected.len());
+            for (row, name) in plan.rows.iter().zip(expected) {
+                assert_eq!(row.actual_target, dir.path().join(name));
+            }
+        }
+    }
+
+    #[test]
     fn photo_template_freezes_rule_generated_dates_and_numbered_target() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("original.tif");

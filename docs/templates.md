@@ -137,6 +137,12 @@ ${date(now, lower("YYYY"))}         → 2026（嵌套调用，先转为 yyyy）
 
 也可以写 `${date(value=taken_at, format="yyyyMMdd")}`。直接输出 `${taken_at}` 或写错日期格式仍会中止整批。`--sort-by mtime` 始终按文件修改时间排序，`taken_at` 不改变编号顺序
 
+想让每个拍摄日期从 `001` 开始编号，可以把日期作为 `seq` 的计数器名称。在 `stem` 模式下将每行改为下面的模板，或直接使用 [`taken_at_daily_seq` 预设](auto-rules.md#按-exif-拍摄时间整理照片)
+
+```text
+${date(taken_at, "yyyyMMdd")}-${seq(name=date(taken_at, "yyyyMMdd"), width=3)}
+```
+
 ### `replace(value, find, replacement, ignore_case=false)`
 
 字面量替换（不是正则），替换所有出现位置。`value`、`find`、`replacement` 为必填字符串，`ignore_case` 为可选布尔值，默认 `false`。`find` 可以为空字符串，此时在每个字符边界插入替换内容。忽略大小写时按 Python Unicode 规则匹配（如 `İ`、`ı`、`ſ`、`K` 等有特殊折叠，`ß` 不等于 `ss`）
