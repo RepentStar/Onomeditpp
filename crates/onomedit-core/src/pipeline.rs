@@ -7600,7 +7600,7 @@ mod tests {
             .unwrap();
         assert!(outcome.result.failed.is_empty(), "{:?}", outcome.result);
         assert!(outcome.result.log_errors.is_empty(), "{:?}", outcome.result);
-        assert_eq!(outcome.result.skipped, [icon.clone()]);
+        assert_eq!(outcome.result.skipped, std::slice::from_ref(&icon));
         assert_eq!(
             outcome.result.success,
             [(regular.clone(), dir.path().join("b.txt"))]
