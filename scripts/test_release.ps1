@@ -226,5 +226,3 @@ try {
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force
 }
-
-& "$PSScriptRoot/test_winget.ps1"

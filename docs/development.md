@@ -59,8 +59,6 @@ pwsh -NoProfile -File scripts/e2e_release.ps1
 
 三个程序位于 `target\release\`。测试脚本使用临时目录、独立配置和模拟编辑器，检查改名、预览、冲突处理和恢复。纯 GUI 版只检查 Windows 子系统和程序资源，界面交互需要手动验证
 
-准备 Windows 完整版的社区分发时，按 [WinGet 清单与验收](winget.md) 核对公开发行文件、生成清单并在隔离环境验证升级和卸载
-
 ## 验证发布下载
 
 将同一版本的原始 `SHA256SUMS.txt` 和所选平台的全部文件下载到独立目录。按下载内容选择一条命令，勿加 `-WriteChecksums`，以免覆盖原始清单
