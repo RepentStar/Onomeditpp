@@ -1,5 +1,4 @@
 use std::env;
-#[cfg(any(not(windows), test))]
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -160,27 +159,61 @@ pub enum ConfigError {
 
 pub fn config_dir() -> PathBuf {
     if cfg!(windows) {
-        let base = env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
-        base.join("Onomedit")
+        let appdata = env::var_os("APPDATA");
+        let home = env::var_os("USERPROFILE");
+        config_dir_from(appdata.as_deref(), None, home.as_deref())
     } else if cfg!(target_os = "macos") {
-        home_dir()
-            .join("Library")
+        let home = env::var_os("HOME");
+        config_dir_from(None, None, home.as_deref())
+    } else {
+        let xdg = env::var_os("XDG_CONFIG_HOME");
+        let home = env::var_os("HOME");
+        config_dir_from(None, xdg.as_deref(), home.as_deref())
+    }
+}
+
+fn config_dir_from(
+    appdata: Option<&OsStr>,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> PathBuf {
+    config_dir_for_platform(
+        cfg!(windows),
+        cfg!(target_os = "macos"),
+        appdata,
+        xdg_config_home,
+        home,
+    )
+}
+
+fn config_dir_for_platform(
+    is_windows: bool,
+    is_macos: bool,
+    appdata: Option<&OsStr>,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> PathBuf {
+    let home = home_dir_from(home);
+    if is_windows {
+        let base = non_empty_path(appdata).unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        base.join("Onomedit")
+    } else if is_macos {
+        home.join("Library")
             .join("Application Support")
             .join("Onomedit")
     } else {
-        env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join(".config"))
+        non_empty_path(xdg_config_home)
+            .unwrap_or_else(|| home.join(".config"))
             .join("Onomedit")
     }
 }
 
-fn home_dir() -> PathBuf {
-    env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+fn non_empty_path(value: Option<&OsStr>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+fn home_dir_from(home: Option<&OsStr>) -> PathBuf {
+    non_empty_path(home).unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn config_path() -> PathBuf {
@@ -1199,5 +1232,79 @@ mod tests {
             non_exec.to_str().unwrap(),
             Some(path_var.as_os_str())
         ));
+    }
+
+    #[test]
+    fn config_dir_and_home_dir_ignore_empty_environment_values() {
+        let empty = Some(OsStr::new(""));
+        let win_home = Some(OsStr::new(r"C:\Users\alice"));
+        let win_appdata = Some(OsStr::new(r"C:\Custom\Roaming"));
+        let unix_home = Some(OsStr::new("/home/alice"));
+        let unix_xdg = Some(OsStr::new("/var/config"));
+
+        // Windows: empty APPDATA falls back to USERPROFILE, empty USERPROFILE falls back to ".".
+        assert_eq!(
+            config_dir_for_platform(true, false, win_appdata, None, win_home),
+            PathBuf::from(r"C:\Custom\Roaming").join("Onomedit")
+        );
+        assert_eq!(
+            config_dir_for_platform(true, false, empty, None, win_home),
+            PathBuf::from(r"C:\Users\alice")
+                .join("AppData")
+                .join("Roaming")
+                .join("Onomedit")
+        );
+        assert_eq!(
+            config_dir_for_platform(true, false, empty, None, empty),
+            PathBuf::from(".")
+                .join("AppData")
+                .join("Roaming")
+                .join("Onomedit")
+        );
+
+        // Linux: empty XDG_CONFIG_HOME falls back to HOME/.config, empty HOME falls back to ".".
+        assert_eq!(
+            config_dir_for_platform(false, false, None, unix_xdg, unix_home),
+            PathBuf::from("/var/config").join("Onomedit")
+        );
+        assert_eq!(
+            config_dir_for_platform(false, false, None, empty, unix_home),
+            PathBuf::from("/home/alice")
+                .join(".config")
+                .join("Onomedit")
+        );
+        assert_eq!(
+            config_dir_for_platform(false, false, None, empty, empty),
+            PathBuf::from(".").join(".config").join("Onomedit")
+        );
+
+        // macOS: empty HOME falls back to ".".
+        assert_eq!(
+            config_dir_for_platform(false, true, None, None, unix_home),
+            PathBuf::from("/home/alice")
+                .join("Library")
+                .join("Application Support")
+                .join("Onomedit")
+        );
+        assert_eq!(
+            config_dir_for_platform(false, true, None, None, empty),
+            PathBuf::from(".")
+                .join("Library")
+                .join("Application Support")
+                .join("Onomedit")
+        );
+
+        assert_eq!(home_dir_from(empty), PathBuf::from("."));
+        assert_eq!(home_dir_from(None), PathBuf::from("."));
+        assert_eq!(
+            config_dir_from(empty, empty, empty),
+            config_dir_for_platform(
+                cfg!(windows),
+                cfg!(target_os = "macos"),
+                empty,
+                empty,
+                empty
+            )
+        );
     }
 }
