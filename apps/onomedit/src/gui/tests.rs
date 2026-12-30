@@ -4937,6 +4937,197 @@ fn settings_reset_preserves_nested_extensions_with_an_invalid_rule() {
 }
 
 #[test]
+fn confirmation_allows_moving_into_an_unchecked_unchanged_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("dir_a");
+    let source = root.path().join("file_b");
+    let target = dir.join("file_b");
+    fs::create_dir(&dir).unwrap();
+    fs::write(&source, "payload").unwrap();
+    let logger = RenameLogger::new(root.path().join("logs"));
+    let mut state = ConfirmationState::new(
+        vec![
+            RenamePair::new(&dir, &dir),
+            RenamePair::new(&source, &target),
+        ],
+        root.path(),
+        Config::default(),
+        false,
+        IdentitySnapshot::default(),
+        None,
+    );
+    state.rows[0].checked = false;
+    assert!(state.unchecked_source_conflicts().is_empty());
+
+    let mut app = test_app();
+    app.busy = false;
+    app.view = View::Confirm(state);
+    app.execute_confirmation_with_logger(&egui::Context::default(), logger.clone());
+    wait_for_worker(&mut app);
+    app.join_all_workers();
+    assert!(!source.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"payload");
+    assert_eq!(logger.read_last(), [(source, target)]);
+}
+
+#[test]
+fn template_confirmation_blocks_an_unchecked_chain_before_starting_a_worker() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a.txt");
+    let b = root.path().join("b.txt");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.busy = false;
+    app.raw_paths = vec![a.clone(), b.clone()];
+    app.start_quick_edit_plan(
+        &context,
+        app.raw_paths.clone(),
+        PathType::Name,
+        "b${ext}\nc${ext}".into(),
+        false,
+    );
+    wait_for_worker(&mut app);
+    app.join_all_workers();
+    let View::Confirm(state) = &mut app.view else {
+        panic!("expected template confirmation")
+    };
+    assert!(state.template_plan.is_some());
+    state.rows[1].checked = false;
+    assert_eq!(state.unchecked_source_conflicts(), HashSet::from([0]));
+
+    let logger = RenameLogger::new(root.path().join("logs"));
+    app.execute_confirmation_with_logger(&context, logger.clone());
+    assert!(!app.busy);
+    assert!(app.worker_handles.is_empty());
+    assert!(app.alert.as_ref().is_some_and(|msg| msg.contains("冲突")));
+    assert!(matches!(app.view, View::Confirm(_)));
+    assert_eq!(fs::read(&a).unwrap(), b"a");
+    assert_eq!(fs::read(&b).unwrap(), b"b");
+    assert!(!root.path().join("c.txt").exists());
+    assert!(logger.read_last().is_empty());
+}
+
+#[test]
+fn confirm_view_detects_highlights_and_blocks_unchecked_swap_and_directory_conflicts() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a.txt");
+    let b = root.path().join("b.txt");
+    fs::write(&a, "content-A").unwrap();
+    fs::write(&b, "content-B").unwrap();
+
+    let logger = RenameLogger::new(root.path().join("logs"));
+    let pipeline = RenamePipeline::new(Config {
+        open_editor: false,
+        expand_subdirs: false,
+        respect_gitignore: false,
+        ..Config::default()
+    });
+    let session = pipeline
+        .prepare(&[
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+    let identities = session.identity_snapshot();
+    drop(session);
+
+    // 1. Conflict detection on swap, chain, and unchecked directory descendant.
+    let mut swap = ConfirmationState::new(
+        vec![RenamePair::new(&a, &b), RenamePair::new(&b, &a)],
+        root.path(),
+        Config::default(),
+        false,
+        identities.clone(),
+        None,
+    );
+    assert!(swap.unchecked_source_conflicts().is_empty());
+    swap.rows[1].checked = false;
+    assert_eq!(swap.unchecked_source_conflicts(), HashSet::from([0]));
+
+    let dir_path = root.path().join("folder");
+    let moved_dir = root.path().join("folder_moved");
+    let descendant_target = dir_path.join("a.txt");
+    let mut dir_state = ConfirmationState::new(
+        vec![
+            RenamePair::new(&dir_path, &moved_dir),
+            RenamePair::new(&a, &descendant_target),
+        ],
+        root.path(),
+        Config::default(),
+        false,
+        IdentitySnapshot::default(),
+        None,
+    );
+    dir_state.rows[0].checked = false;
+    assert_eq!(dir_state.unchecked_source_conflicts(), HashSet::from([1]));
+
+    // 2. Confirm view renders warning banner and conflict tag in both languages.
+    let context = egui::Context::default();
+    for (language, expected_banner, expected_tag) in [
+        ("zh-CN", "未勾选源项目冲突", "与未勾选冲突"),
+        (
+            "en-US",
+            "conflict with unchecked source",
+            "Conflicts with unchecked",
+        ),
+    ] {
+        let mut app = test_app();
+        app.busy = false;
+        app.config.language = language.into();
+        app.view = View::Confirm(swap.clone());
+        let output = render_confirmation(&context, &mut app, Default::default());
+        let rendered: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rendered.iter().any(|text| text.contains(expected_banner)),
+            "missing banner ({language}): {rendered:?}"
+        );
+        assert!(
+            rendered.contains(&expected_tag),
+            "missing row conflict tag ({language}): {rendered:?}"
+        );
+    }
+
+    // 3. Executing an ordinary swap with one side unchecked aborts BEFORE moving or auto-numbering.
+    let mut app = test_app();
+    app.busy = false;
+    app.config.exit_after = false;
+    app.view = View::Confirm(swap);
+    app.execute_confirmation_with_logger(&context, logger.clone());
+    assert!(
+        !app.busy,
+        "execution must abort synchronously before worker"
+    );
+    assert!(app.worker_handles.is_empty());
+    assert!(is_error_status(&app.status), "{}", app.status);
+    assert!(app.alert.as_ref().is_some_and(|msg| msg.contains("冲突")));
+    assert!(matches!(app.view, View::Confirm(_)));
+    assert_eq!(fs::read_to_string(&a).unwrap(), "content-A");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "content-B");
+    assert!(!root.path().join("b (1).txt").exists());
+
+    // 4. Re-checking the conflicting row allows the swap to execute cleanly.
+    app.alert = None;
+    if let View::Confirm(state) = &mut app.view {
+        state.rows[1].checked = true;
+        assert!(state.unchecked_source_conflicts().is_empty());
+    }
+    app.execute_confirmation_with_logger(&context, logger);
+    wait_for_worker(&mut app);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "content-B");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "content-A");
+    app.join_all_workers();
+}
+
+#[test]
 fn saving_auto_rules_preserves_main_view_session_gitignore_and_sort_overrides() {
     let root = tempfile::tempdir().unwrap();
     init_git_repo(root.path());

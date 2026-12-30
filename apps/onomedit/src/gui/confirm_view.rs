@@ -1,4 +1,4 @@
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 
 use crate::i18n::Language;
 
@@ -35,6 +35,7 @@ impl OnomeditApp {
 
         let mut cancel = false;
         let mut execute = false;
+        let mut unchecked_conflicts = confirmation.unchecked_source_conflicts();
 
         // Top Header & Controls Card
         theme::card_frame(palette).show(ui, |ui| {
@@ -90,12 +91,14 @@ impl OnomeditApp {
                             .rows
                             .iter_mut()
                             .for_each(|row| row.checked = true);
+                        unchecked_conflicts = confirmation.unchecked_source_conflicts();
                     }
                     if ui.button(language.text("全不选")).clicked() {
                         confirmation
                             .rows
                             .iter_mut()
                             .for_each(|row| row.checked = false);
+                        unchecked_conflicts = confirmation.unchecked_source_conflicts();
                     }
                     ui.separator();
                 }
@@ -131,6 +134,15 @@ impl OnomeditApp {
                     };
                     theme::badge(ui, &conflict_badge, palette.warning, palette.warning_soft);
                 }
+                if !unchecked_conflicts.is_empty() {
+                    let badge_text = match language {
+                        Language::ZhCn => format!("未勾选冲突 {}", unchecked_conflicts.len()),
+                        Language::EnUs => {
+                            format!("Unchecked conflicts {}", unchecked_conflicts.len())
+                        }
+                    };
+                    theme::badge(ui, &badge_text, palette.danger, palette.danger_soft);
+                }
 
                 let filter_id = egui::Id::new("plan_filter");
                 if ui.available_width() >= 360.0 {
@@ -164,6 +176,29 @@ impl OnomeditApp {
         });
 
         ui.add_space(8.0);
+
+        if !unchecked_conflicts.is_empty() {
+            let count = unchecked_conflicts.len();
+            let banner = match language {
+                Language::ZhCn => format!(
+                    "检测到 {count} 项已勾选目标与未勾选源项目冲突：请重新勾选冲突项，或取消后重新生成计划（执行前将阻止移动）"
+                ),
+                Language::EnUs => format!(
+                    "{count} checked target(s) conflict with unchecked source item(s): re-check the conflicting item(s) or cancel and regenerate the plan (execution is blocked)"
+                ),
+            };
+            egui::Frame::new()
+                .fill(palette.danger_soft)
+                .stroke(Stroke::new(1.0_f32, palette.danger.linear_multiply(0.55)))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(banner).color(palette.danger).strong());
+                    });
+                });
+            ui.add_space(8.0);
+        }
 
         let search_query = confirmation.search.trim().to_ascii_lowercase();
         let has_template = confirmation.template_plan.is_some();
@@ -222,20 +257,33 @@ impl OnomeditApp {
                                 }
 
                                 let is_changed = row.is_changed();
+                                let is_conflict = unchecked_conflicts.contains(&row.id);
+                                let conflict_tag = match language {
+                                    Language::ZhCn => "与未勾选冲突",
+                                    Language::EnUs => "Conflicts with unchecked",
+                                };
                                 ui.push_id(("checked", row.id), |ui| {
                                     ui.add_enabled(
                                         !confirmation.dry_run,
                                         egui::Checkbox::without_text(&mut row.checked),
                                     );
                                 });
-                                ui.label(RichText::new(&row.old_display).monospace().color(
-                                    if is_changed {
+                                let old_text = RichText::new(&row.old_display).monospace().color(
+                                    if is_conflict {
+                                        palette.danger
+                                    } else if is_changed {
                                         palette.text_secondary
                                     } else {
                                         palette.text_muted
                                     },
-                                ))
-                                .on_hover_text(row.pair.old.display().to_string());
+                                );
+                                let old_text = if is_conflict {
+                                    old_text.strong()
+                                } else {
+                                    old_text
+                                };
+                                ui.label(old_text)
+                                    .on_hover_text(row.pair.old.display().to_string());
 
                                 if has_template {
                                     let tpl = row.template_display.as_deref().unwrap_or_default();
@@ -252,17 +300,43 @@ impl OnomeditApp {
                                         },
                                     ));
 
-                                    ui.label(RichText::new(&row.new_display).monospace().color(
-                                        if is_changed {
-                                            palette.accent
-                                        } else {
-                                            palette.text_muted
-                                        },
-                                    ))
-                                    .on_hover_text(row.pair.requested_new.display().to_string());
+                                    if is_conflict {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&row.new_display)
+                                                    .monospace()
+                                                    .color(palette.danger)
+                                                    .strong(),
+                                            )
+                                            .on_hover_text(
+                                                row.pair.requested_new.display().to_string(),
+                                            );
+                                            theme::badge(
+                                                ui,
+                                                conflict_tag,
+                                                palette.danger,
+                                                palette.danger_soft,
+                                            );
+                                        });
+                                    } else {
+                                        ui.label(
+                                            RichText::new(&row.new_display).monospace().color(
+                                                if is_changed {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_muted
+                                                },
+                                            ),
+                                        )
+                                        .on_hover_text(
+                                            row.pair.requested_new.display().to_string(),
+                                        );
+                                    }
 
                                     let status = row.template_status.as_deref().unwrap_or_default();
-                                    let status_color = if row.requested_display.is_some() {
+                                    let status_color = if is_conflict {
+                                        palette.danger
+                                    } else if row.requested_display.is_some() {
                                         palette.warning
                                     } else if is_changed {
                                         palette.success
@@ -270,6 +344,24 @@ impl OnomeditApp {
                                         palette.text_muted
                                     };
                                     ui.label(RichText::new(status).color(status_color));
+                                } else if is_conflict {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&row.new_display)
+                                                .monospace()
+                                                .color(palette.danger)
+                                                .strong(),
+                                        )
+                                        .on_hover_text(
+                                            row.pair.requested_new.display().to_string(),
+                                        );
+                                        theme::badge(
+                                            ui,
+                                            conflict_tag,
+                                            palette.danger,
+                                            palette.danger_soft,
+                                        );
+                                    });
                                 } else {
                                     ui.label(RichText::new(&row.new_display).monospace().color(
                                         if is_changed {

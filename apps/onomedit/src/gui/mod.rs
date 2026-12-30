@@ -952,6 +952,32 @@ impl OnomeditApp {
             self.status = self.language().text("未勾选任何项目").to_owned();
             return;
         }
+        let conflicts = confirmation.unchecked_source_conflicts();
+        if !conflicts.is_empty() {
+            let conflict_lines: Vec<String> = confirmation
+                .rows
+                .iter()
+                .filter(|row| conflicts.contains(&row.id))
+                .map(|row| format!("{} -> {}", row.old_display, row.new_display))
+                .collect();
+            onomedit_core::debug_warn!(
+                "gui.confirm",
+                "execute_blocked reason=unchecked_source_conflict count={}",
+                conflicts.len()
+            );
+            let message = match self.language() {
+                Language::ZhCn => format!(
+                    "已勾选目标与未勾选源项目冲突，已中止（未执行任何重命名）。请重新勾选冲突项或重新生成计划:\n{}",
+                    conflict_lines.join("\n")
+                ),
+                Language::EnUs => format!(
+                    "Checked targets conflict with unchecked source items; operation aborted (no files were renamed). Re-check the conflicting items or regenerate the plan:\n{}",
+                    conflict_lines.join("\n")
+                ),
+            };
+            self.show_failure(message);
+            return;
+        }
         onomedit_core::debug_event!(
             "gui.confirm",
             "execute selected={} total={} template={}",

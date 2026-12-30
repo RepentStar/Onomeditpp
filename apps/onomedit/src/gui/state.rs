@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::i18n::Language;
+use onomedit_core::collection;
 use onomedit_core::config::{self, Config};
 use onomedit_core::diff::{diff_text, levenshtein};
 use onomedit_core::journal::RestoreSnapshot;
@@ -161,6 +163,36 @@ impl ConfirmationState {
         self.rows
             .iter()
             .filter(|row| row.checked)
+            .map(|row| row.id)
+            .collect()
+    }
+
+    pub(crate) fn unchecked_source_conflicts(&self) -> HashSet<usize> {
+        let unchecked_old_keys: HashSet<String> = self
+            .rows
+            .iter()
+            .filter(|row| !row.checked && row.is_changed())
+            .map(|row| collection::path_key(&row.pair.old))
+            .collect();
+        if unchecked_old_keys.is_empty() {
+            return HashSet::new();
+        }
+        self.rows
+            .iter()
+            .filter(|row| row.checked && row.is_changed())
+            .filter(|row| {
+                let target_key = collection::path_key(&row.pair.requested_new);
+                unchecked_old_keys.contains(&target_key)
+                    || row
+                        .pair
+                        .requested_new
+                        .ancestors()
+                        .skip(1)
+                        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+                        .any(|ancestor| {
+                            unchecked_old_keys.contains(&collection::path_key(ancestor))
+                        })
+            })
             .map(|row| row.id)
             .collect()
     }
