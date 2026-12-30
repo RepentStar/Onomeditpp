@@ -65,9 +65,10 @@ fn original_time(exif: &Exif) -> Option<DateTime<FixedOffset>> {
         return None;
     }
     if let Some(fraction) = ascii(exif, Tag::SubSecTimeOriginal)
+        && !fraction.is_empty()
         && fraction.iter().all(u8::is_ascii_digit)
     {
-        date.parse_subsec(fraction).ok()?;
+        let _ = date.parse_subsec(fraction);
     }
     // EXIF parses the numeric components but does not validate their ranges.
     let local = NaiveDate::from_ymd_opt(date.year.into(), date.month.into(), date.day.into())?
@@ -225,5 +226,38 @@ pub(crate) mod tests {
         fs::write(&path, &late).unwrap();
         assert!(original_time(&Reader::new().read_raw(late).unwrap()).is_some());
         assert!(capture_time(&path).is_none());
+    }
+
+    #[test]
+    fn blank_subsec_time_original_preserves_capture_time() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, fraction, expected) in [
+            ("empty.jpg", "", "2024-02-29T23:30:25.000+09:00"),
+            ("spaces.jpg", "   ", "2024-02-29T23:30:25.000+09:00"),
+            ("padded.tif", "45  ", "2024-02-29T23:30:25.450+09:00"),
+        ] {
+            let data = tiff(
+                &[
+                    (Tag::DateTimeOriginal, ORIGINAL),
+                    (Tag::OffsetTimeOriginal, "+09:00"),
+                    (Tag::SubSecTimeOriginal, fraction),
+                ],
+                name.ends_with("tif"),
+            );
+            let path = dir.path().join(name);
+            let bytes = if name.ends_with("jpg") {
+                jpeg(&data)
+            } else {
+                data
+            };
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                capture_time(&path)
+                    .unwrap()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+                expected,
+                "{name}"
+            );
+        }
     }
 }
