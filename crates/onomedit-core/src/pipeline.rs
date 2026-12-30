@@ -70,6 +70,8 @@ pub enum PlanOutcome {
     Template(Box<TemplatePlan>),
 }
 
+type ClipboardLoader = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 pub struct PlanSession {
     pub items: Vec<PathItem>,
     edit_file: Option<EditFile>,
@@ -78,6 +80,7 @@ pub struct PlanSession {
     batch_now: DateTime<FixedOffset>,
     metadata: Vec<(DateTime<FixedOffset>, DateTime<FixedOffset>, i64)>,
     clipboard_text: Option<String>,
+    clipboard_loader: Option<ClipboardLoader>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -127,6 +130,7 @@ impl PlanSession {
 pub struct RenamePipeline {
     pub config: Config,
     pub clipboard_text: Option<String>,
+    clipboard_loader: Option<ClipboardLoader>,
     pub recursive: bool,
     absolute: bool,
 }
@@ -136,6 +140,7 @@ impl RenamePipeline {
         Self {
             config,
             clipboard_text: None,
+            clipboard_loader: None,
             recursive: false,
             absolute: false,
         }
@@ -143,6 +148,14 @@ impl RenamePipeline {
 
     pub fn with_clipboard_text(mut self, clipboard_text: Option<String>) -> Self {
         self.clipboard_text = clipboard_text;
+        self
+    }
+
+    pub fn with_clipboard_loader<F>(mut self, loader: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.clipboard_loader = Some(std::sync::Arc::new(loader));
         self
     }
 
@@ -331,6 +344,7 @@ impl RenamePipeline {
             batch_now,
             metadata,
             clipboard_text: self.clipboard_text.clone(),
+            clipboard_loader: self.clipboard_loader.clone(),
         })
     }
 
@@ -403,7 +417,13 @@ impl RenamePipeline {
                 .map(|item| item.serialize(path_type))
                 .collect();
             let projects = template_projects(&session.items, &original_values, &session.metadata)?;
-            let batch = BatchContext::new(session.batch_now, session.clipboard_text.clone());
+            let batch = if let Some(text) = session.clipboard_text.clone() {
+                BatchContext::new(session.batch_now, Some(text))
+            } else if let Some(loader) = session.clipboard_loader.clone() {
+                BatchContext::from_shared_clipboard_loader(session.batch_now, loader)
+            } else {
+                BatchContext::new(session.batch_now, None)
+            };
             let mut random = PipelineRandom;
             let mut results = compiled
                 .evaluate(&projects, &batch, &mut random)
@@ -468,6 +488,7 @@ impl RenamePipeline {
             let ordinary_pipeline = RenamePipeline {
                 config: ordinary_config,
                 clipboard_text: self.clipboard_text.clone(),
+                clipboard_loader: self.clipboard_loader.clone(),
                 recursive: self.recursive,
                 absolute: self.absolute,
             };
@@ -1031,11 +1052,17 @@ fn build_edited_rows(
             for rule in enabled_rules {
                 match rule.scope() {
                     PathType::Full => {
-                        let current_full = full_override
-                            .take()
-                            .unwrap_or_else(|| dir.join(format!("{stem}{ext}")));
-                        let updated = rule.apply(&current_full.to_string_lossy());
-                        full_override = Some(PathBuf::from(updated));
+                        if let Some(full) = &mut full_override {
+                            let updated = rule.apply(&full.to_string_lossy());
+                            *full = PathBuf::from(updated);
+                        } else {
+                            let current_full = dir.join(format!("{stem}{ext}"));
+                            let current_text = current_full.to_string_lossy();
+                            let updated = rule.apply(&current_text);
+                            if updated != current_text {
+                                full_override = Some(PathBuf::from(updated));
+                            }
+                        }
                     }
                     PathType::Name => {
                         if let Some(full) = &mut full_override {
@@ -1135,8 +1162,8 @@ fn materialize_ordinary_target(
             if value.is_empty() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "目标路径不能为空").into());
             }
-            let full = PathBuf::from(value);
             if sanitize {
+                let full = PathBuf::from(value);
                 let current = PathItem::with_directory_hint(&full, item.is_dir());
                 if current.name().is_empty() {
                     return Err(
@@ -1146,7 +1173,7 @@ fn materialize_ordinary_target(
                 let name = sanitize_non_empty(&current.name(), "_");
                 Ok(current.directory().join(name))
             } else {
-                Ok(full)
+                Ok(crate::path::validate_unsanitized_target(value)?)
             }
         }
         RowEvalMode::Name => Ok(crate::path::join_name_target(&row.dir, value, sanitize)?),
@@ -1584,41 +1611,92 @@ impl Renamer {
                 })
                 .collect()
         });
+
+        let mut seen_sources = HashSet::with_capacity(pairs.len());
+        let has_duplicate_source = pairs
+            .iter()
+            .any(|pair| !seen_sources.insert(path_key(&pair.old)));
+        if has_duplicate_source {
+            for (index, pair) in pairs.iter().enumerate() {
+                let mut single_reserved: HashSet<String> =
+                    [path_key(&pair.old), path_key(&pair.requested_new)]
+                        .into_iter()
+                        .collect();
+                let is_dir =
+                    fs::symlink_metadata(&pair.old).is_ok_and(|metadata| metadata.is_dir());
+                self.run_direct_pair(
+                    index,
+                    pairs,
+                    &identities,
+                    is_dir,
+                    is_restore,
+                    &mut single_reserved,
+                    &mut move_entry,
+                    log.as_deref_mut(),
+                    &mut result,
+                );
+            }
+            crate::debug_event!(
+                "core.pipeline",
+                "renamer done pairs={} exact_targets={} restore={} success={} skipped={} failed={} log_errors={} state_errors={} elapsed_ms={}",
+                pairs.len(),
+                self.exact_targets,
+                is_restore,
+                result.success.len(),
+                result.skipped.len(),
+                result.failed.len(),
+                result.log_errors.len(),
+                result.state_errors.len(),
+                started.map_or(0, |t| t.elapsed().as_millis())
+            );
+            return result;
+        }
+
         let is_dirs: Vec<bool> = pairs
             .iter()
             .map(|pair| fs::symlink_metadata(&pair.old).is_ok_and(|metadata| metadata.is_dir()))
             .collect();
-        let mut pending: HashMap<String, usize> = pairs
+        let active_by_old: HashMap<String, usize> = pairs
             .iter()
             .enumerate()
             .filter(|(_, pair)| pair.old != pair.requested_new)
             .map(|(index, pair)| (path_key(&pair.old), index))
             .collect();
+        let dependencies: Vec<Option<usize>> = pairs
+            .iter()
+            .map(|pair| {
+                if pair.old == pair.requested_new {
+                    None
+                } else {
+                    active_by_old.get(&path_key(&pair.requested_new)).copied()
+                }
+            })
+            .collect();
         let mut reserved: HashSet<String> = pairs
             .iter()
             .flat_map(|pair| [path_key(&pair.old), path_key(&pair.requested_new)])
             .collect();
-        let mut removed = HashSet::new();
-        let mut moved: Vec<(PathBuf, usize)> = Vec::new();
+        let mut done = vec![false; pairs.len()];
+        let mut failed_deps = HashSet::new();
 
-        for (index, pair) in pairs.iter().enumerate() {
-            let old_key = path_key(&pair.old);
-            if removed.contains(&index) {
+        for start in 0..pairs.len() {
+            if done[start] {
                 continue;
             }
+            let pair = &pairs[start];
             if pair.old == pair.requested_new {
-                pending.remove(&old_key);
+                done[start] = true;
                 result.skipped.push(pair.old.clone());
                 crate::debug_event!(
                     "core.pipeline",
                     "renamer skip index={} path={:?}",
-                    index,
+                    start,
                     pair.old.display()
                 );
-                if log.as_ref().is_some_and(|log| log.is_restore()) {
+                if is_restore {
                     self.record(
                         log.as_deref_mut(),
-                        index,
+                        start,
                         &pair.old,
                         &pair.requested_new,
                         &mut result,
@@ -1626,229 +1704,89 @@ impl Renamer {
                 }
                 continue;
             }
-            let mut actual_new = pair.requested_new.clone();
-            let operation = (|| -> io::Result<()> {
-                check_identity(&pair.old, identities[index])?;
-                if is_restore {
-                    crate::debug_event!(
-                        "core.pipeline",
-                        "restore_identity index={} status={} path={:?}",
-                        index,
-                        if identities[index].is_some() {
-                            "match"
-                        } else {
-                            "legacy_no_identity"
-                        },
-                        pair.old.display()
-                    );
+
+            let mut chain = Vec::new();
+            let mut visited = HashMap::new();
+            let mut current = start;
+            let mut cycle_start = None;
+            while !done[current] && pairs[current].old != pairs[current].requested_new {
+                if let Some(&pos) = visited.get(&current) {
+                    cycle_start = Some(pos);
+                    break;
                 }
-                if pair.old.to_str().is_none() || actual_new.to_str().is_none() {
-                    return Err(io::Error::other(PipelineError::NonUtf8Path));
-                }
-                let new_key = path_key(&actual_new);
-                if entry_identity(&actual_new)?.is_some() && pending.contains_key(&new_key) {
-                    let displaced = pending.remove(&new_key).expect("checked pending key");
-                    let mut temporary = self.temp_name(&actual_new);
-                    loop {
-                        check_identity(&actual_new, identities[displaced])?;
-                        match move_entry(&actual_new, &temporary) {
-                            Ok(()) => break,
-                            Err(error) if occupied(&error) => {
-                                temporary = self.temp_name(&actual_new);
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    crate::debug_event!(
-                        "core.pipeline",
-                        "renamer stage displaced={} from={:?} to={:?}",
-                        displaced,
-                        actual_new.display(),
-                        temporary.display()
-                    );
-                    removed.insert(displaced);
-                    moved.push((temporary, displaced));
-                    if displaced == index {
-                        // Case-only moves stage this source; finalize and record it below.
-                        return Ok(());
-                    }
-                }
-                loop {
-                    if entry_identity(&actual_new)?.is_some() {
-                        if self.exact_targets {
-                            return Err(io::Error::other("预览目标已被占用，请重新生成计划"));
-                        }
-                        actual_new =
-                            next_available_path(&pair.requested_new, is_dirs[index], &reserved);
-                        crate::debug_event!(
-                            "core.pipeline",
-                            "renamer numbered index={} requested={:?} actual={:?}",
-                            index,
-                            pair.requested_new.display(),
-                            actual_new.display()
-                        );
-                    }
-                    check_identity(&pair.old, identities[index])?;
-                    match move_entry(&pair.old, &actual_new) {
-                        Ok(()) => {
-                            reserved.insert(path_key(&actual_new));
-                            return Ok(());
-                        }
-                        Err(error) if occupied(&error) => {
-                            if self.exact_targets {
-                                return Err(io::Error::other("预览目标已被占用，请重新生成计划"));
-                            }
-                            reserved.insert(path_key(&actual_new));
-                            actual_new =
-                                next_available_path(&pair.requested_new, is_dirs[index], &reserved);
-                            crate::debug_event!(
-                                "core.pipeline",
-                                "renamer numbered_retry index={} requested={:?} actual={:?}",
-                                index,
-                                pair.requested_new.display(),
-                                actual_new.display()
-                            );
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            })();
-            pending.remove(&old_key);
-            match operation {
-                Ok(()) if removed.contains(&index) => {}
-                Ok(()) => {
-                    crate::debug_event!(
-                        "core.pipeline",
-                        "renamer move_ok index={} old={:?} actual={:?}",
-                        index,
-                        pair.old.display(),
-                        actual_new.display()
-                    );
-                    result.success.push((pair.old.clone(), actual_new.clone()));
-                    self.record(
-                        log.as_deref_mut(),
-                        index,
-                        &pair.old,
-                        &actual_new,
-                        &mut result,
-                    );
-                }
-                Err(error) => {
-                    crate::debug_warn!(
-                        "core.pipeline",
-                        "renamer move_failed index={} old={:?} target={:?} err={}",
-                        index,
-                        pair.old.display(),
-                        actual_new.display(),
-                        error
-                    );
-                    result
-                        .failed
-                        .push((pair.old.clone(), actual_new.clone(), error.to_string()));
-                    Self::record_error(
-                        log.as_deref_mut(),
-                        &format!(
-                            "{} -> {}: {error}",
-                            pair.old.display(),
-                            actual_new.display()
-                        ),
-                        &mut result,
-                    );
+                visited.insert(current, chain.len());
+                chain.push(current);
+                if let Some(dep) = dependencies[current]
+                    && !done[dep]
+                    && (dep == current || entry_identity(&pairs[dep].old).ok().flatten().is_some())
+                {
+                    current = dep;
+                } else {
+                    break;
                 }
             }
-        }
 
-        for (temporary, index) in moved {
-            let old = pairs[index].old.clone();
-            let requested = &pairs[index].requested_new;
-            let mut target = requested.clone();
-            let operation = loop {
-                if fs::symlink_metadata(&target).is_ok() {
-                    if self.exact_targets {
-                        break Err(io::Error::other("预览目标已被占用，请重新生成计划"));
-                    }
-                    target = next_available_path(requested, is_dirs[index], &reserved);
-                    crate::debug_event!(
-                        "core.pipeline",
-                        "renamer staged_numbered index={} requested={:?} actual={:?}",
-                        index,
-                        requested.display(),
-                        target.display()
-                    );
+            if let Some(pos) = cycle_start {
+                let cycle = &chain[pos..];
+                for &idx in cycle {
+                    done[idx] = true;
                 }
-                let checked = check_identity(&temporary, identities[index]);
-                if let Err(error) = checked {
-                    break Err(error);
-                }
-                match move_entry(&temporary, &target) {
-                    Ok(()) => {
-                        reserved.insert(path_key(&target));
-                        break Ok(());
-                    }
-                    Err(error) if occupied(&error) => {
-                        if self.exact_targets {
-                            break Err(io::Error::other("预览目标已被占用，请重新生成计划"));
-                        }
-                        reserved.insert(path_key(&target));
-                        target = next_available_path(requested, is_dirs[index], &reserved);
-                        crate::debug_event!(
-                            "core.pipeline",
-                            "renamer staged_numbered_retry index={} requested={:?} actual={:?}",
-                            index,
-                            requested.display(),
-                            target.display()
-                        );
-                    }
-                    Err(error) => break Err(error),
-                }
-            };
-            match operation {
-                Ok(()) => {
-                    crate::debug_event!(
-                        "core.pipeline",
-                        "renamer staged_move_ok index={} old={:?} actual={:?}",
-                        index,
-                        old.display(),
-                        target.display()
-                    );
-                    result.success.push((old.clone(), target.clone()));
-                    self.record(log.as_deref_mut(), index, &old, &target, &mut result);
-                }
-                Err(error) => {
-                    let mut reason = error.to_string();
-                    let can_rollback = check_identity(&temporary, identities[index]).is_ok()
-                        && entry_identity(&old).ok().flatten().is_none();
-                    if can_rollback {
-                        match move_entry(&temporary, &old) {
-                            Ok(()) => {
-                                reason.push_str("（暂存项已回滚至原路径）");
-                            }
-                            Err(rollback_error) => {
-                                reason.push_str(&format!(
-                                    "；暂存回滚失败 ({rollback_error})，暂存项保留在: {}",
-                                    temporary.display()
-                                ));
-                            }
-                        }
-                    } else {
-                        reason.push_str(&format!("；暂存项保留在: {}", temporary.display()));
-                    }
-                    crate::debug_warn!(
-                        "core.pipeline",
-                        "renamer staged_move_failed index={} old={:?} target={:?} err={}",
-                        index,
-                        old.display(),
-                        target.display(),
-                        reason
-                    );
-                    result
-                        .failed
-                        .push((old.clone(), target.clone(), reason.clone()));
-                    Self::record_error(
+                self.run_cycle(
+                    cycle,
+                    pairs,
+                    &identities,
+                    &is_dirs,
+                    is_restore,
+                    &mut reserved,
+                    &mut failed_deps,
+                    &mut move_entry,
+                    log.as_deref_mut(),
+                    &mut result,
+                );
+                for &idx in chain[..pos].iter().rev() {
+                    done[idx] = true;
+                    let is_dir = is_dirs[idx]
+                        || fs::symlink_metadata(&pairs[idx].old)
+                            .is_ok_and(|metadata| metadata.is_dir());
+                    let ok = self.run_chain_entry(
+                        idx,
+                        &pairs[idx],
+                        dependencies[idx],
+                        identities[idx],
+                        is_dir,
+                        is_restore,
+                        &mut reserved,
+                        &failed_deps,
+                        &mut move_entry,
                         log.as_deref_mut(),
-                        &format!("{} -> {}: {reason}", old.display(), target.display()),
                         &mut result,
                     );
+                    if !ok {
+                        failed_deps.insert(idx);
+                    }
+                }
+            } else {
+                for &idx in chain.iter().rev() {
+                    done[idx] = true;
+                    let is_dir = is_dirs[idx]
+                        || fs::symlink_metadata(&pairs[idx].old)
+                            .is_ok_and(|metadata| metadata.is_dir());
+                    let ok = self.run_chain_entry(
+                        idx,
+                        &pairs[idx],
+                        dependencies[idx],
+                        identities[idx],
+                        is_dir,
+                        is_restore,
+                        &mut reserved,
+                        &failed_deps,
+                        &mut move_entry,
+                        log.as_deref_mut(),
+                        &mut result,
+                    );
+                    if !ok {
+                        failed_deps.insert(idx);
+                    }
                 }
             }
         }
@@ -1866,6 +1804,573 @@ impl Renamer {
             started.map_or(0, |t| t.elapsed().as_millis())
         );
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_direct_pair(
+        &mut self,
+        index: usize,
+        pairs: &[RenamePair],
+        identities: &[Option<Identity>],
+        is_dir: bool,
+        is_restore: bool,
+        reserved: &mut HashSet<String>,
+        move_entry: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
+        log: Option<&mut CheckedSession>,
+        result: &mut RenameResult,
+    ) {
+        let pair = &pairs[index];
+        if pair.old == pair.requested_new {
+            result.skipped.push(pair.old.clone());
+            crate::debug_event!(
+                "core.pipeline",
+                "renamer skip index={} path={:?}",
+                index,
+                pair.old.display()
+            );
+            if is_restore {
+                self.record(log, index, &pair.old, &pair.requested_new, result);
+            }
+            return;
+        }
+        if path_key(&pair.old) == path_key(&pair.requested_new) {
+            let mut failed_deps = HashSet::new();
+            let mut is_dirs = vec![false; pairs.len()];
+            is_dirs[index] = is_dir;
+            self.run_cycle(
+                &[index],
+                pairs,
+                identities,
+                &is_dirs,
+                is_restore,
+                reserved,
+                &mut failed_deps,
+                move_entry,
+                log,
+                result,
+            );
+            return;
+        }
+        let empty_failed = HashSet::new();
+        self.run_chain_entry(
+            index,
+            pair,
+            None,
+            identities[index],
+            is_dir,
+            is_restore,
+            reserved,
+            &empty_failed,
+            move_entry,
+            log,
+            result,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_chain_entry(
+        &mut self,
+        index: usize,
+        pair: &RenamePair,
+        dependency: Option<usize>,
+        expected_identity: Option<Identity>,
+        is_dir: bool,
+        is_restore: bool,
+        reserved: &mut HashSet<String>,
+        failed_deps: &HashSet<usize>,
+        move_entry: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
+        log: Option<&mut CheckedSession>,
+        result: &mut RenameResult,
+    ) -> bool {
+        let mut actual_new = pair.requested_new.clone();
+        let operation = (|| -> io::Result<()> {
+            check_identity(&pair.old, expected_identity)?;
+            if is_restore {
+                crate::debug_event!(
+                    "core.pipeline",
+                    "restore_identity index={} status={} path={:?}",
+                    index,
+                    if expected_identity.is_some() {
+                        "match"
+                    } else {
+                        "legacy_no_identity"
+                    },
+                    pair.old.display()
+                );
+            }
+            if pair.old.to_str().is_none() || actual_new.to_str().is_none() {
+                return Err(io::Error::other(PipelineError::NonUtf8Path));
+            }
+            if dependency.is_some_and(|dep| failed_deps.contains(&dep))
+                && entry_identity(&actual_new)?.is_some()
+            {
+                return Err(io::Error::other("待移动的目标占用项移动失败"));
+            }
+            loop {
+                if entry_identity(&actual_new)?.is_some() {
+                    if self.exact_targets {
+                        return Err(io::Error::other("预览目标已被占用，请重新生成计划"));
+                    }
+                    actual_new = next_available_path(&pair.requested_new, is_dir, reserved);
+                    crate::debug_event!(
+                        "core.pipeline",
+                        "renamer numbered index={} requested={:?} actual={:?}",
+                        index,
+                        pair.requested_new.display(),
+                        actual_new.display()
+                    );
+                }
+                check_identity(&pair.old, expected_identity)?;
+                match move_entry(&pair.old, &actual_new) {
+                    Ok(()) => {
+                        reserved.insert(path_key(&actual_new));
+                        return Ok(());
+                    }
+                    Err(error) if occupied(&error) => {
+                        if self.exact_targets {
+                            return Err(io::Error::other("预览目标已被占用，请重新生成计划"));
+                        }
+                        reserved.insert(path_key(&actual_new));
+                        actual_new = next_available_path(&pair.requested_new, is_dir, reserved);
+                        crate::debug_event!(
+                            "core.pipeline",
+                            "renamer numbered_retry index={} requested={:?} actual={:?}",
+                            index,
+                            pair.requested_new.display(),
+                            actual_new.display()
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })();
+        match operation {
+            Ok(()) => {
+                crate::debug_event!(
+                    "core.pipeline",
+                    "renamer move_ok index={} old={:?} actual={:?}",
+                    index,
+                    pair.old.display(),
+                    actual_new.display()
+                );
+                result.success.push((pair.old.clone(), actual_new.clone()));
+                self.record(log, index, &pair.old, &actual_new, result);
+                true
+            }
+            Err(error) => {
+                crate::debug_warn!(
+                    "core.pipeline",
+                    "renamer move_failed index={} old={:?} target={:?} err={}",
+                    index,
+                    pair.old.display(),
+                    actual_new.display(),
+                    error
+                );
+                result
+                    .failed
+                    .push((pair.old.clone(), actual_new.clone(), error.to_string()));
+                Self::record_error(
+                    log,
+                    &format!(
+                        "{} -> {}: {error}",
+                        pair.old.display(),
+                        actual_new.display()
+                    ),
+                    result,
+                );
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_cycle(
+        &mut self,
+        cycle: &[usize],
+        pairs: &[RenamePair],
+        identities: &[Option<Identity>],
+        is_dirs: &[bool],
+        is_restore: bool,
+        reserved: &mut HashSet<String>,
+        failed_deps: &mut HashSet<usize>,
+        move_entry: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
+        mut log: Option<&mut CheckedSession>,
+        result: &mut RenameResult,
+    ) {
+        // Pre-check all cycle members before staging anything.
+        let mut precheck_failure: Option<(usize, io::Error)> = None;
+        for &idx in cycle {
+            let pair = &pairs[idx];
+            let check = (|| -> io::Result<()> {
+                check_identity(&pair.old, identities[idx])?;
+                if is_restore {
+                    crate::debug_event!(
+                        "core.pipeline",
+                        "restore_identity index={} status={} path={:?}",
+                        idx,
+                        if identities[idx].is_some() {
+                            "match"
+                        } else {
+                            "legacy_no_identity"
+                        },
+                        pair.old.display()
+                    );
+                }
+                if pair.old.to_str().is_none() || pair.requested_new.to_str().is_none() {
+                    return Err(io::Error::other(PipelineError::NonUtf8Path));
+                }
+                if entry_identity(&pair.old)?.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("源目录项不存在: {}", pair.old.display()),
+                    ));
+                }
+                Ok(())
+            })();
+            if let Err(error) = check {
+                precheck_failure = Some((idx, error));
+                break;
+            }
+        }
+        if let Some((failed_idx, error)) = precheck_failure {
+            let failed_message = error.to_string();
+            for &idx in cycle {
+                failed_deps.insert(idx);
+                let pair = &pairs[idx];
+                let reason = if idx == failed_idx {
+                    failed_message.clone()
+                } else {
+                    "交换环中其他项目验证失败，已跳过".into()
+                };
+                result
+                    .failed
+                    .push((pair.old.clone(), pair.requested_new.clone(), reason.clone()));
+                Self::record_error(
+                    log.as_deref_mut(),
+                    &format!(
+                        "{} -> {}: {reason}",
+                        pair.old.display(),
+                        pair.requested_new.display()
+                    ),
+                    result,
+                );
+            }
+            return;
+        }
+
+        // Break the cycle by staging cycle[1] (or cycle[0] for a case-only self-move).
+        let (break_idx, middle_order): (usize, Vec<usize>) = if cycle.len() == 1 {
+            (cycle[0], Vec::new())
+        } else {
+            let mut order = Vec::with_capacity(cycle.len() - 1);
+            order.push(cycle[0]);
+            order.extend(cycle[2..].iter().copied().rev());
+            (cycle[1], order)
+        };
+
+        let break_old = &pairs[break_idx].old;
+        let mut temporary = self.temp_name(break_old);
+        let staged = loop {
+            if let Err(error) = check_identity(break_old, identities[break_idx]) {
+                break Err(error);
+            }
+            match move_entry(break_old, &temporary) {
+                Ok(()) => break Ok(temporary),
+                Err(error) if occupied(&error) => {
+                    temporary = self.temp_name(break_old);
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        let temp = match staged {
+            Ok(temp) => {
+                crate::debug_event!(
+                    "core.pipeline",
+                    "renamer stage displaced={} from={:?} to={:?}",
+                    break_idx,
+                    break_old.display(),
+                    temp.display()
+                );
+                temp
+            }
+            Err(error) => {
+                let failed_message = error.to_string();
+                for &idx in cycle {
+                    failed_deps.insert(idx);
+                    let pair = &pairs[idx];
+                    let reason = if idx == break_idx {
+                        failed_message.clone()
+                    } else {
+                        "交换环中待移动项暂存失败，已跳过".into()
+                    };
+                    result.failed.push((
+                        pair.old.clone(),
+                        pair.requested_new.clone(),
+                        reason.clone(),
+                    ));
+                    Self::record_error(
+                        log.as_deref_mut(),
+                        &format!(
+                            "{} -> {}: {reason}",
+                            pair.old.display(),
+                            pair.requested_new.display()
+                        ),
+                        result,
+                    );
+                }
+                return;
+            }
+        };
+
+        let mut completed_moves: Vec<(usize, PathBuf)> = Vec::with_capacity(cycle.len());
+        let mut middle_failure: Option<(usize, io::Error)> = None;
+        for idx in middle_order {
+            let pair = &pairs[idx];
+            let step = (|| -> io::Result<PathBuf> {
+                check_identity(&pair.old, identities[idx])?;
+                if entry_identity(&pair.requested_new)?.is_some() {
+                    return Err(io::Error::other(if self.exact_targets {
+                        "预览目标已被占用，请重新生成计划"
+                    } else {
+                        "待移动的目标占用项已变化"
+                    }));
+                }
+                move_entry(&pair.old, &pair.requested_new)?;
+                reserved.insert(path_key(&pair.requested_new));
+                Ok(pair.requested_new.clone())
+            })();
+            match step {
+                Ok(actual) => completed_moves.push((idx, actual)),
+                Err(error) => {
+                    middle_failure = Some((idx, error));
+                    break;
+                }
+            }
+        }
+
+        if let Some((failed_idx, error)) = middle_failure {
+            self.rollback_cycle(
+                cycle,
+                break_idx,
+                &temp,
+                completed_moves,
+                failed_idx,
+                error.to_string(),
+                pairs,
+                identities,
+                failed_deps,
+                move_entry,
+                log,
+                result,
+            );
+            return;
+        }
+
+        let break_pair = &pairs[break_idx];
+        let mut final_target = break_pair.requested_new.clone();
+        let mut temp_identity_mismatch = false;
+        let final_step = (|| -> io::Result<PathBuf> {
+            loop {
+                if let Err(error) = check_identity(&temp, identities[break_idx]) {
+                    temp_identity_mismatch = true;
+                    return Err(error);
+                }
+                if entry_identity(&final_target)?.is_some() {
+                    if self.exact_targets {
+                        return Err(io::Error::other("预览目标已被占用，请重新生成计划"));
+                    }
+                    if cycle.len() >= 2 {
+                        return Err(io::Error::other("待移动的目标占用项已变化"));
+                    }
+                    final_target = next_available_path(
+                        &break_pair.requested_new,
+                        is_dirs[break_idx],
+                        reserved,
+                    );
+                }
+                match move_entry(&temp, &final_target) {
+                    Ok(()) => {
+                        reserved.insert(path_key(&final_target));
+                        return Ok(final_target.clone());
+                    }
+                    Err(error) if occupied(&error) => {
+                        if self.exact_targets {
+                            return Err(io::Error::other("预览目标已被占用，请重新生成计划"));
+                        }
+                        if cycle.len() >= 2 {
+                            return Err(io::Error::other("待移动的目标占用项已变化"));
+                        }
+                        reserved.insert(path_key(&final_target));
+                        final_target = next_available_path(
+                            &break_pair.requested_new,
+                            is_dirs[break_idx],
+                            reserved,
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })();
+
+        match final_step {
+            Ok(actual) => {
+                completed_moves.push((break_idx, actual));
+                for (idx, target) in completed_moves {
+                    let old = &pairs[idx].old;
+                    crate::debug_event!(
+                        "core.pipeline",
+                        "renamer move_ok index={} old={:?} actual={:?}",
+                        idx,
+                        old.display(),
+                        target.display()
+                    );
+                    result.success.push((old.clone(), target.clone()));
+                    self.record(log.as_deref_mut(), idx, old, &target, result);
+                }
+            }
+            Err(error) if temp_identity_mismatch => {
+                // The staged temp entry no longer matches the original identity, so rolling
+                // it back onto the original slot would corrupt data. Commit already-moved
+                // entries and report the identity mismatch on the staged entry.
+                for (idx, target) in completed_moves {
+                    let old = &pairs[idx].old;
+                    crate::debug_event!(
+                        "core.pipeline",
+                        "renamer move_ok index={} old={:?} actual={:?}",
+                        idx,
+                        old.display(),
+                        target.display()
+                    );
+                    result.success.push((old.clone(), target.clone()));
+                    self.record(log.as_deref_mut(), idx, old, &target, result);
+                }
+                failed_deps.insert(break_idx);
+                let reason = format!("{error}；暂存项保留在: {}", temp.display());
+                crate::debug_warn!(
+                    "core.pipeline",
+                    "renamer staged_move_failed index={} old={:?} target={:?} err={}",
+                    break_idx,
+                    break_pair.old.display(),
+                    final_target.display(),
+                    reason
+                );
+                result
+                    .failed
+                    .push((break_pair.old.clone(), final_target.clone(), reason.clone()));
+                Self::record_error(
+                    log.as_deref_mut(),
+                    &format!(
+                        "{} -> {}: {reason}",
+                        break_pair.old.display(),
+                        final_target.display()
+                    ),
+                    result,
+                );
+            }
+            Err(error) => {
+                self.rollback_cycle(
+                    cycle,
+                    break_idx,
+                    &temp,
+                    completed_moves,
+                    break_idx,
+                    error.to_string(),
+                    pairs,
+                    identities,
+                    failed_deps,
+                    move_entry,
+                    log,
+                    result,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_cycle(
+        &self,
+        cycle: &[usize],
+        break_idx: usize,
+        temp: &Path,
+        completed_moves: Vec<(usize, PathBuf)>,
+        failed_idx: usize,
+        failed_message: String,
+        pairs: &[RenamePair],
+        identities: &[Option<Identity>],
+        failed_deps: &mut HashSet<usize>,
+        move_entry: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
+        mut log: Option<&mut CheckedSession>,
+        result: &mut RenameResult,
+    ) {
+        let mut undo_errors: HashMap<usize, String> = HashMap::new();
+        for (idx, actual) in completed_moves.into_iter().rev() {
+            let old = &pairs[idx].old;
+            let undone =
+                check_identity(&actual, identities[idx]).and_then(|()| move_entry(&actual, old));
+            if let Err(undo_error) = undone {
+                undo_errors.insert(
+                    idx,
+                    format!(
+                        "回滚已移动项失败 ({undo_error})，当前路径: {}",
+                        actual.display()
+                    ),
+                );
+            }
+        }
+
+        let break_old = &pairs[break_idx].old;
+        let can_rollback_temp = check_identity(temp, identities[break_idx]).is_ok()
+            && entry_identity(break_old).ok().flatten().is_none();
+        let temp_note = if can_rollback_temp {
+            match move_entry(temp, break_old) {
+                Ok(()) => Some("（暂存项已回滚至原路径）".to_owned()),
+                Err(rollback_error) => Some(format!(
+                    "；暂存回滚失败 ({rollback_error})，暂存项保留在: {}",
+                    temp.display()
+                )),
+            }
+        } else {
+            Some(format!("；暂存项保留在: {}", temp.display()))
+        };
+
+        for &idx in cycle {
+            failed_deps.insert(idx);
+            let pair = &pairs[idx];
+            let mut reason = if idx == failed_idx {
+                failed_message.clone()
+            } else {
+                "交换环中其他项目移动失败，已回滚".into()
+            };
+            if let Some(undo_error) = undo_errors.get(&idx) {
+                reason.push('；');
+                reason.push_str(undo_error);
+            }
+            if idx == break_idx
+                && let Some(note) = &temp_note
+            {
+                reason.push_str(note);
+            }
+            crate::debug_warn!(
+                "core.pipeline",
+                "renamer cycle_failed index={} old={:?} target={:?} err={}",
+                idx,
+                pair.old.display(),
+                pair.requested_new.display(),
+                reason
+            );
+            result
+                .failed
+                .push((pair.old.clone(), pair.requested_new.clone(), reason.clone()));
+            Self::record_error(
+                log.as_deref_mut(),
+                &format!(
+                    "{} -> {}: {reason}",
+                    pair.old.display(),
+                    pair.requested_new.display()
+                ),
+                result,
+            );
+        }
     }
 
     pub fn run_checked(
@@ -2130,6 +2635,27 @@ fn restore_session(
     if all_absolute {
         return restore_absolute_session(logger, checked, reverse_pairs, expected, entry_refs);
     }
+    let mut seen_sources = HashSet::with_capacity(reverse_pairs.len());
+    let has_duplicate_source = reverse_pairs
+        .iter()
+        .any(|pair| !seen_sources.insert(path_key(&pair.old)));
+    if has_duplicate_source {
+        let mut result = RenameResult::default();
+        for ((pair, expected_id), entry_ref) in reverse_pairs.iter().zip(expected).zip(entry_refs) {
+            let renamer = Renamer {
+                restore_identities: Some(vec![expected_id]),
+                restore_entry_refs: Some(vec![entry_ref]),
+                ..Renamer::new(None)
+            };
+            let current = renamer.run_pairs(
+                std::slice::from_ref(pair),
+                rename_ensure_parent,
+                Some(checked),
+            );
+            merge_rename_result(&mut result, current);
+        }
+        return Ok(result);
+    }
     let renamer = Renamer {
         restore_identities: Some(expected),
         restore_entry_refs: Some(entry_refs),
@@ -2150,11 +2676,6 @@ fn restore_absolute_session(
     let mut seen = HashSet::new();
     let mut has_duplicate_source = false;
 
-    struct Candidate {
-        source: Source,
-        pair: RenamePair,
-        entry_ref: RestoreEntryRef,
-    }
     let mut candidates = Vec::with_capacity(reverse_pairs.len());
     let mut preflight_failures: Vec<(&RenamePair, String)> = Vec::new();
     for ((pair, expected_id), entry_ref) in reverse_pairs.iter().zip(&expected).zip(&entry_refs) {
@@ -2195,7 +2716,7 @@ fn restore_absolute_session(
             source.identity = *expected_id;
         }
         let normalized_pair = RenamePair::new(&source.path, &pair.requested_new);
-        candidates.push(Candidate {
+        candidates.push(RestoreCandidate {
             source,
             pair: normalized_pair,
             entry_ref: *entry_ref,
@@ -2276,24 +2797,63 @@ fn restore_absolute_session(
                     merge_rename_result(&mut result, executed);
                 }
                 Err(_) => {
-                    for candidate in runnable {
+                    let components = partition_restore_components(&runnable);
+                    let mut slots: Vec<Option<RestoreCandidate>> =
+                        runnable.into_iter().map(Some).collect();
+                    for component_indices in components {
+                        let component: Vec<RestoreCandidate> = component_indices
+                            .into_iter()
+                            .map(|idx| slots[idx].take().expect("unique component member"))
+                            .collect();
+                        let comp_sources: Vec<_> =
+                            component.iter().map(|c| c.source.clone()).collect();
+                        let comp_pairs: Vec<_> = component.iter().map(|c| c.pair.clone()).collect();
+                        let comp_refs: Vec<_> = component.iter().map(|c| c.entry_ref).collect();
                         match MovePlan::build_with_restore_entries(
-                            vec![candidate.source],
-                            std::slice::from_ref(&candidate.pair),
+                            comp_sources,
+                            &comp_pairs,
                             Some(logger),
-                            vec![candidate.entry_ref],
+                            comp_refs,
                         ) {
                             Ok(plan) => {
                                 let executed = plan.execute_with_log(false, Some(checked))?;
                                 merge_rename_result(&mut result, executed);
                             }
                             Err(error) => {
-                                record_restore_failure(
-                                    &mut result,
-                                    checked,
-                                    &candidate.pair,
-                                    error.to_string(),
-                                );
+                                let refs: Vec<&RestoreCandidate> = component.iter().collect();
+                                if component.len() > 1 && component_has_cycle(&refs) {
+                                    for candidate in component {
+                                        record_restore_failure(
+                                            &mut result,
+                                            checked,
+                                            &candidate.pair,
+                                            error.to_string(),
+                                        );
+                                    }
+                                } else {
+                                    for candidate in component {
+                                        match MovePlan::build_with_restore_entries(
+                                            vec![candidate.source],
+                                            std::slice::from_ref(&candidate.pair),
+                                            Some(logger),
+                                            vec![candidate.entry_ref],
+                                        ) {
+                                            Ok(plan) => {
+                                                let executed =
+                                                    plan.execute_with_log(false, Some(checked))?;
+                                                merge_rename_result(&mut result, executed);
+                                            }
+                                            Err(err) => {
+                                                record_restore_failure(
+                                                    &mut result,
+                                                    checked,
+                                                    &candidate.pair,
+                                                    err.to_string(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2302,6 +2862,139 @@ fn restore_absolute_session(
             Ok(result)
         }
     }
+}
+
+struct RestoreCandidate {
+    source: Source,
+    pair: RenamePair,
+    entry_ref: RestoreEntryRef,
+}
+
+fn partition_restore_components(runnable: &[RestoreCandidate]) -> Vec<Vec<usize>> {
+    let count = runnable.len();
+    let mut parent: Vec<usize> = (0..count).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut union = |a: usize, b: usize| {
+        let ra = find(&mut parent, a);
+        let rb = find(&mut parent, b);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    };
+
+    let mut endpoint_owners: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    let mut ancestor_owners: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    for (index, candidate) in runnable.iter().enumerate() {
+        endpoint_owners
+            .entry(candidate.source.key())
+            .or_default()
+            .push(index);
+
+        if let Ok(target) = absolute_path::target(&candidate.pair.requested_new, true)
+            && let Some(target_parent_path) = target.parent()
+            && let Ok(target_parent) = absolute_path::Parent::read(target_parent_path)
+        {
+            let target_key = target_parent.child_key(&target);
+            endpoint_owners.entry(target_key).or_default().push(index);
+            for ancestor in target_parent.ancestors(target_parent_path) {
+                ancestor_owners.entry(ancestor).or_default().push(index);
+            }
+        } else {
+            endpoint_owners
+                .entry(absolute_path::key(&candidate.pair.requested_new))
+                .or_default()
+                .push(index);
+        }
+
+        if let Some(source_parent_path) = candidate.source.path.parent() {
+            for ancestor in candidate.source.parent.ancestors(source_parent_path) {
+                ancestor_owners.entry(ancestor).or_default().push(index);
+            }
+        }
+    }
+
+    for (key, owners) in &endpoint_owners {
+        let first = owners[0];
+        for &other in &owners[1..] {
+            union(first, other);
+        }
+        if let Some(descendants) = ancestor_owners.get(key) {
+            for &descendant in descendants {
+                union(first, descendant);
+            }
+        }
+    }
+
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut order: Vec<usize> = Vec::new();
+    for index in 0..count {
+        let root = find(&mut parent, index);
+        groups
+            .entry(root)
+            .or_insert_with(|| {
+                order.push(root);
+                Vec::new()
+            })
+            .push(index);
+    }
+    order
+        .into_iter()
+        .map(|root| groups.remove(&root).expect("component exists"))
+        .collect()
+}
+
+fn component_has_cycle(component: &[&RestoreCandidate]) -> bool {
+    let by_source: HashMap<PathBuf, usize> = component
+        .iter()
+        .enumerate()
+        .map(|(idx, candidate)| (candidate.source.key(), idx))
+        .collect();
+    let edges: Vec<Option<usize>> = component
+        .iter()
+        .map(|candidate| {
+            if candidate.source.path == candidate.pair.requested_new {
+                return None;
+            }
+            let target_key = absolute_path::target(&candidate.pair.requested_new, true)
+                .ok()
+                .and_then(|target| {
+                    let parent = absolute_path::Parent::read(target.parent()?).ok()?;
+                    Some(parent.child_key(&target))
+                })
+                .unwrap_or_else(|| absolute_path::key(&candidate.pair.requested_new));
+            by_source.get(&target_key).copied()
+        })
+        .collect();
+    let mut state = vec![0u8; component.len()];
+    for start in 0..component.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        let mut current = start;
+        let mut path = Vec::new();
+        while state[current] == 0 {
+            state[current] = 1;
+            path.push(current);
+            if let Some(next) = edges[current] {
+                if state[next] == 1 {
+                    return true;
+                }
+                current = next;
+            } else {
+                break;
+            }
+        }
+        for node in path {
+            state[node] = 2;
+        }
+    }
+    false
 }
 
 fn restore_single_absolute_entry(
@@ -2648,6 +3341,7 @@ mod tests {
                 ..Config::default()
             },
             clipboard_text: None,
+            clipboard_loader: None,
             recursive: false,
             absolute: false,
         };
@@ -4965,5 +5659,529 @@ mod tests {
             panic!("expected ordinary plan for escape-only line");
         };
         assert_eq!(pairs[0].requested_new, dir.path().join("a-$1.txt"));
+    }
+
+    #[test]
+    fn ordinary_chain_failure_does_not_strand_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let c = dir.path().join("c.txt");
+        let d = dir.path().join("d.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        fs::write(&c, "C").unwrap();
+
+        let result = Renamer::new(None)
+            .run_with_move(&[pair(&a, &b), pair(&b, &c), pair(&c, &d)], |old, new| {
+                if old == c && new == d {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked"));
+                }
+                rename_ensure_parent(old, new)
+            })
+            .unwrap();
+
+        assert!(result.success.is_empty(), "{result:?}");
+        assert_eq!(result.failed.len(), 3, "{result:?}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&c).unwrap(), "C");
+        assert!(!d.exists());
+        assert!(
+            !fs::read_dir(dir.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".__onomedit_tmp_")),
+            "chain failure must never strand temp files"
+        );
+    }
+
+    #[test]
+    fn ordinary_cycle_failure_rolls_back_all_moves_without_stranding_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let c = dir.path().join("c.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        fs::write(&c, "C").unwrap();
+
+        // Fail mid-cycle on c -> a after b was staged and a -> b succeeded.
+        let result = Renamer::new(None)
+            .run_with_move(&[pair(&a, &b), pair(&b, &c), pair(&c, &a)], |old, new| {
+                if old == c && new == a {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked"));
+                }
+                rename_ensure_parent(old, new)
+            })
+            .unwrap();
+
+        assert!(result.success.is_empty(), "{result:?}");
+        assert_eq!(result.failed.len(), 3, "{result:?}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&c).unwrap(), "C");
+        assert!(
+            !fs::read_dir(dir.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".__onomedit_tmp_")),
+            "mid-cycle failure must roll back without stranding temp files"
+        );
+
+        // Also fail the final staged move temp -> c after a -> b and c -> a succeeded.
+        let result = Renamer::new(None)
+            .run_with_move(&[pair(&a, &b), pair(&b, &c), pair(&c, &a)], |old, new| {
+                if old
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".__onomedit_tmp_")
+                    && new == c
+                {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked"));
+                }
+                rename_ensure_parent(old, new)
+            })
+            .unwrap();
+
+        assert!(result.success.is_empty(), "{result:?}");
+        assert_eq!(result.failed.len(), 3, "{result:?}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&c).unwrap(), "C");
+        assert!(
+            !fs::read_dir(dir.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".__onomedit_tmp_")),
+            "final-step cycle failure must roll back without stranding temp files"
+        );
+    }
+
+    #[test]
+    fn non_absolute_restore_with_duplicate_sources_restores_sequentially_without_scrambling() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        // Use a `sub/..` path so restore_session takes the non-absolute Renamer::run_pairs branch
+        // without mutating the process working directory.
+        let non_abs = |name: &str| sub.join("..").join(name);
+        let a = non_abs("a.txt");
+        let b = non_abs("b.txt");
+        let d = non_abs("d.txt");
+        let e = non_abs("e.txt");
+
+        // Final on-disk state after: a->b, b->e, d->b (b holds D, e holds A).
+        fs::write(dir.path().join("b.txt"), "D").unwrap();
+        fs::write(dir.path().join("e.txt"), "A").unwrap();
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::write(
+            &logger.history_path,
+            format!(
+                "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                a.display(),
+                b.display(),
+                b.display(),
+                e.display(),
+                d.display(),
+                b.display(),
+            ),
+        )
+        .unwrap();
+
+        let result = restore(&logger, true, None).unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        assert_eq!(result.success.len(), 3, "{result:?}");
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(dir.path().join("d.txt")).unwrap(), "D");
+        assert!(!dir.path().join("b.txt").exists());
+        assert!(!dir.path().join("e.txt").exists());
+    }
+
+    #[test]
+    fn non_matching_full_auto_rule_keeps_stem_template_and_sanitization() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("sample.txt");
+        fs::write(&source, "payload").unwrap();
+
+        let non_matching_full_rule = Rule {
+            scope: PathType::Full,
+            find: "NEVER_MATCHES_ANYTHING_XYZ".into(),
+            replace: "REPLACED".into(),
+            ..Rule::default()
+        };
+
+        // (a) Strict template in stem mode stays in RowEvalMode::Stem even with a non-matching
+        // enabled scope=full rule (does not demand an absolute path target).
+        let template_pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Stem,
+            expand_subdirs: false,
+            apply_rules: true,
+            enable_auto_rules: true,
+            auto_rules: vec![non_matching_full_rule.clone()],
+            ..Config::default()
+        });
+        let session = template_pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+        fs::write(session.edit_path(), "${upper(stem)}\n").unwrap();
+        let PlanOutcome::Template(plan) = template_pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!("expected template plan");
+        };
+        assert_eq!(plan.pairs[0].requested_new, dir.path().join("SAMPLE.txt"));
+
+        // (b) sanitize=true in stem mode still sanitizes `/` in stem instead of moving into subdir.
+        let session = template_pipeline
+            .prepare(&[source.to_string_lossy().into_owned()])
+            .unwrap();
+        fs::write(session.edit_path(), "sub/nested\n").unwrap();
+        let PlanOutcome::Ordinary(pairs) = template_pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!("expected ordinary plan");
+        };
+        assert_eq!(pairs[0].requested_new, dir.path().join("sub_nested.txt"));
+    }
+
+    #[test]
+    fn absolute_restore_fallback_keeps_swap_component_intact_alongside_conflicting_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let sub = dir.path().join("sub");
+        let child = sub.join("child.txt");
+        let old_sub = dir.path().join("old_sub");
+        let old_child = dir.path().join("old_child.txt");
+        fs::write(&a, "B").unwrap();
+        fs::write(&b, "A").unwrap();
+        fs::create_dir(&sub).unwrap();
+        fs::write(&child, "CHILD").unwrap();
+
+        let logger = RenameLogger::new(dir.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        // Forward log contains: swap (a <-> b) plus a directory-dependency pair (old_sub -> sub,
+        // old_child -> sub/child.txt) whose combined MovePlan fails on directory dependency.
+        fs::write(
+            &logger.last_path,
+            format!(
+                "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                a.display(),
+                b.display(),
+                b.display(),
+                a.display(),
+                old_sub.display(),
+                sub.display(),
+                old_child.display(),
+                child.display(),
+            ),
+        )
+        .unwrap();
+
+        let result = restore(&logger, false, None).unwrap();
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A", "{result:?}");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B", "{result:?}");
+        assert!(!dir.path().join("a (1).txt").exists());
+        assert!(!dir.path().join("b (1).txt").exists());
+    }
+
+    #[test]
+    fn unsanitized_targets_reject_directory_pointing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.txt");
+        fs::write(&source, "payload").unwrap();
+
+        let mut bad_targets = vec![".", "..", "/", "sub/.", "sub/..", "sub/"];
+        if cfg!(windows) {
+            bad_targets.extend([r"C:\", "C:/", "C:", r"sub\", r"sub\.", r"sub\.."]);
+        }
+
+        for path_type in [PathType::Name, PathType::Full] {
+            let mut config = Config {
+                open_editor: false,
+                path_type,
+                expand_subdirs: false,
+                apply_rules: false,
+                ..Config::default()
+            };
+            config.safety.sanitize = false;
+            let pipeline = RenamePipeline::new(config);
+            let session = pipeline
+                .prepare(&[source.to_string_lossy().into_owned()])
+                .unwrap();
+            for bad in &bad_targets {
+                fs::write(session.edit_path(), format!("{bad}\n")).unwrap();
+                assert!(
+                    pipeline.finish_plan_outcome(&session).is_err(),
+                    "expected error for path_type={path_type:?} target={bad:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsanitized_targets_reject_windows_reserved_names_and_trailing_dots_or_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.txt");
+        fs::write(&source, "payload").unwrap();
+
+        let bad_names = [
+            "CON",
+            "con.txt",
+            "CON .txt",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "LPT9",
+            "CONIN$",
+            "CONOUT$",
+            "COM¹",
+            "LPT³.log",
+            "foo.",
+            "foo ",
+            "sub/CON.txt",
+            "CON/ok.txt",
+            "sub./ok.txt",
+            "sub /ok.txt",
+            "sub/foo.",
+        ];
+
+        for path_type in [PathType::Name, PathType::Full] {
+            let mut config = Config {
+                open_editor: false,
+                path_type,
+                expand_subdirs: false,
+                apply_rules: false,
+                ..Config::default()
+            };
+            config.safety.sanitize = false;
+            let pipeline = RenamePipeline::new(config);
+            let session = pipeline
+                .prepare(&[source.to_string_lossy().into_owned()])
+                .unwrap();
+            for bad in bad_names {
+                fs::write(session.edit_path(), format!("{bad}\n")).unwrap();
+                assert!(
+                    pipeline.finish_plan_outcome(&session).is_err(),
+                    "expected error on Windows for path_type={path_type:?} target={bad:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pipeline_clipboard_loader_is_lazy_and_frozen_per_batch() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let inputs = vec![
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ];
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let pipeline = RenamePipeline::new(Config {
+            open_editor: false,
+            path_type: PathType::Stem,
+            expand_subdirs: false,
+            sort_by: "name".into(),
+            ..Config::default()
+        })
+        .with_clipboard_loader(move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(format!("clip{n}"))
+        });
+
+        // Ordinary edit without ${clipboard()} must not invoke the loader.
+        let session = pipeline.prepare(&inputs).unwrap();
+        fs::write(session.edit_path(), "one\ntwo\n").unwrap();
+        assert!(matches!(
+            pipeline.finish_plan_outcome(&session).unwrap(),
+            PlanOutcome::Ordinary(_)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Template without ${clipboard()} must not invoke the loader.
+        fs::write(session.edit_path(), "${upper(stem)}\n${lower(stem)}\n").unwrap();
+        assert!(matches!(
+            pipeline.finish_plan_outcome(&session).unwrap(),
+            PlanOutcome::Template(_)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Template using ${clipboard()} across multiple rows invokes loader once and freezes value.
+        fs::write(
+            session.edit_path(),
+            "${clipboard()}-${stem}\n${clipboard()}-${stem}\n",
+        )
+        .unwrap();
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!("expected template plan");
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(plan.pairs[0].requested_new, dir.path().join("clip1-a.txt"));
+        assert_eq!(plan.pairs[1].requested_new, dir.path().join("clip1-b.txt"));
+
+        // Explicit clipboard_text takes precedence without calling the loader.
+        let explicit_pipeline = pipeline.with_clipboard_text(Some("explicit".into()));
+        let session = explicit_pipeline.prepare(&inputs).unwrap();
+        fs::write(session.edit_path(), "${clipboard()}-1\n${clipboard()}-2\n").unwrap();
+        let PlanOutcome::Template(plan) = explicit_pipeline.finish_plan_outcome(&session).unwrap()
+        else {
+            panic!("expected template plan");
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            plan.pairs[0].requested_new,
+            dir.path().join("explicit-1.txt")
+        );
+    }
+
+    #[test]
+    fn legacy_multi_session_restore_handles_chains_swap_then_rename_and_round_trip() {
+        // Scenario 1: multi-step chain across legacy sessions (a -> b, then b -> c; only c exists).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("sub");
+            fs::create_dir(&sub).unwrap();
+            let non_abs = |name: &str| sub.join("..").join(name);
+            let a = non_abs("a.txt");
+            let b = non_abs("b.txt");
+            let c = non_abs("c.txt");
+            fs::write(dir.path().join("c.txt"), "payload").unwrap();
+
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            fs::create_dir_all(&logger.log_dir).unwrap();
+            fs::write(
+                &logger.history_path,
+                format!(
+                    "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                    a.display(),
+                    b.display(),
+                    b.display(),
+                    c.display(),
+                ),
+            )
+            .unwrap();
+
+            let result = restore(&logger, true, None).unwrap();
+            assert!(result.failed.is_empty(), "{result:?}");
+            assert_eq!(result.success.len(), 2);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+                "payload"
+            );
+            assert!(!dir.path().join("b.txt").exists());
+            assert!(!dir.path().join("c.txt").exists());
+        }
+
+        // Scenario 2a: Renamer::run_pairs with `[d -> a, a -> b, b -> a]` when `d` and `b`
+        // exist on disk and `a` does not (dynamic existence check must run `d -> a` first,
+        // then swap `a <-> b`).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let a = dir.path().join("a.txt");
+            let b = dir.path().join("b.txt");
+            let d = dir.path().join("d.txt");
+            fs::write(&d, "orig-b").unwrap();
+            fs::write(&b, "orig-a").unwrap();
+
+            let result = Renamer::new(None).run_pairs(
+                &[pair(&d, &a), pair(&a, &b), pair(&b, &a)],
+                rename_ensure_parent,
+                None,
+            );
+            assert!(result.failed.is_empty(), "{result:?}");
+            assert_eq!(result.success.len(), 3);
+            assert_eq!(fs::read_to_string(&a).unwrap(), "orig-a");
+            assert_eq!(fs::read_to_string(&b).unwrap(), "orig-b");
+            assert!(!d.exists());
+        }
+
+        // Scenario 2b: two-session undo.json swap followed by rename (session 1: a <-> b;
+        // session 2: a -> d; `restore --all` steps through both sessions cleanly).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("sub");
+            fs::create_dir(&sub).unwrap();
+            let non_abs = |name: &str| sub.join("..").join(name);
+            let a = non_abs("a.txt");
+            let b = non_abs("b.txt");
+            let d = non_abs("d.txt");
+            fs::write(dir.path().join("a.txt"), "orig-a").unwrap();
+            fs::write(dir.path().join("b.txt"), "orig-b").unwrap();
+
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            let session1 = logger.begin_checked_session(true).unwrap();
+            let swap_result = Renamer::with_checked_log(Some(session1))
+                .run(&[pair(&a, &b), pair(&b, &a)])
+                .unwrap();
+            assert!(swap_result.failed.is_empty(), "{swap_result:?}");
+            let session2 = logger.begin_checked_session(true).unwrap();
+            let move_result = Renamer::with_checked_log(Some(session2))
+                .run(&[pair(&a, &d)])
+                .unwrap();
+            assert!(move_result.failed.is_empty(), "{move_result:?}");
+
+            let result = restore(&logger, true, None).unwrap();
+            assert!(result.failed.is_empty(), "{result:?}");
+            assert_eq!(result.success.len(), 3);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+                "orig-a"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+                "orig-b"
+            );
+            assert!(!dir.path().join("d.txt").exists());
+        }
+
+        // Scenario 3: round-trip across legacy sessions (a -> b, then b -> a; only a exists).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("sub");
+            fs::create_dir(&sub).unwrap();
+            let non_abs = |name: &str| sub.join("..").join(name);
+            let a = non_abs("a.txt");
+            let b = non_abs("b.txt");
+            fs::write(dir.path().join("a.txt"), "roundtrip").unwrap();
+
+            let logger = RenameLogger::new(dir.path().join("logs"));
+            fs::create_dir_all(&logger.log_dir).unwrap();
+            fs::write(
+                &logger.history_path,
+                format!(
+                    "{}{SEPARATOR}{}\n{}{SEPARATOR}{}\n",
+                    a.display(),
+                    b.display(),
+                    b.display(),
+                    a.display(),
+                ),
+            )
+            .unwrap();
+
+            let result = restore(&logger, true, None).unwrap();
+            assert!(result.failed.is_empty(), "{result:?}");
+            assert_eq!(result.success.len(), 2);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+                "roundtrip"
+            );
+            assert!(!dir.path().join("b.txt").exists());
+        }
     }
 }

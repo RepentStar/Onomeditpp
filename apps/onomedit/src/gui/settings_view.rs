@@ -482,12 +482,38 @@ fn settings_section(
     });
 }
 
-fn format_editor_path(path: &Path) -> String {
+pub(crate) fn format_editor_path(path: &Path) -> String {
     let text = path.to_string_lossy();
-    if text.chars().any(char::is_whitespace) {
-        format!("\"{text}\"")
-    } else {
-        text.into_owned()
+    #[cfg(windows)]
+    {
+        if text
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"'))
+        {
+            format!("\"{}\"", text.replace('"', "\"'\"'\""))
+        } else {
+            text.into_owned()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if text
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"' | '\\'))
+        {
+            let mut quoted = String::with_capacity(text.len() + 2);
+            quoted.push('"');
+            for ch in text.chars() {
+                if matches!(ch, '\\' | '"') {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+            }
+            quoted.push('"');
+            quoted
+        } else {
+            text.into_owned()
+        }
     }
 }
 

@@ -3811,3 +3811,170 @@ fn preset_parse_errors_handle_debug_double_dash_and_favorites_scope() {
         String::from_utf8_lossy(&double_dash.stderr)
     );
 }
+
+#[test]
+fn multibyte_invalid_choice_argument_exits_2_without_panic() {
+    for language in ["zh-CN", "en-US"] {
+        let root = tempfile::tempdir().unwrap();
+        localized_config(root.path(), language, serde_json::json!({}));
+        let output = run(&["rename", "--invalid choice: 中中"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{language}: {stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("中中"), "{language}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{language}: {stderr}");
+    }
+}
+
+#[test]
+fn history_all_with_clear_is_rejected_and_preserves_history() {
+    for (language, expected_err) in [
+        ("zh-CN", "--all 不能与 history clear 同时使用"),
+        ("en-US", "--all cannot be used with history clear"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = localized_config(root.path(), language, serde_json::json!({}));
+        let log_dir = config_dir.join("log");
+        fs::create_dir_all(&log_dir).unwrap();
+        let last_log = log_dir.join("last.log");
+        let history_log = log_dir.join("history.log");
+        fs::write(&last_log, "old<-->new\n").unwrap();
+        fs::write(&history_log, "old<-->new\n").unwrap();
+
+        for args in [
+            vec!["history", "--all", "clear"],
+            vec!["history", "--all", "clear", "--yes"],
+        ] {
+            let output = run(&args, root.path(), None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{language} {args:?}: {stderr}"
+            );
+            assert!(output.stdout.is_empty());
+            assert!(
+                stderr.contains(expected_err),
+                "{language} {args:?}: {stderr}"
+            );
+            assert_eq!(fs::read_to_string(&last_log).unwrap(), "old<-->new\n");
+            assert_eq!(fs::read_to_string(&history_log).unwrap(), "old<-->new\n");
+        }
+    }
+}
+
+#[test]
+fn config_parse_errors_handle_set_editor_double_dash_and_invalid_set_flags() {
+    for (language, missing_cmd, unrecognized) in [
+        ("zh-CN", "缺少必填参数: command", "无法识别的参数"),
+        (
+            "en-US",
+            "the following arguments are required: command",
+            "unrecognized arguments",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        localized_config(root.path(), language, serde_json::json!({}));
+
+        let set_editor_dd = run(&["config", "set-editor", "--"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&set_editor_dd.stderr);
+        assert_eq!(set_editor_dd.status.code(), Some(2), "{language}: {stderr}");
+        assert!(stderr.contains(missing_cmd), "{language}: {stderr}");
+        assert!(
+            !stderr.contains("invalid choice") && !stderr.contains("无效选项"),
+            "{language}: {stderr}"
+        );
+
+        let set_bad = run(&["config", "set", "--bad"], root.path(), None);
+        let stderr = String::from_utf8_lossy(&set_bad.stderr);
+        assert_eq!(set_bad.status.code(), Some(2), "{language}: {stderr}");
+        assert!(stderr.contains(unrecognized), "{language}: {stderr}");
+        assert!(stderr.contains("--bad"), "{language}: {stderr}");
+        assert!(
+            !stderr.contains("required: value") && !stderr.contains("缺少必填参数: value"),
+            "{language}: {stderr}"
+        );
+
+        for bad_args in [
+            ["config", "set", "--bad", "k", "v"],
+            ["config", "set", "k", "--bad", "v"],
+        ] {
+            let set_bad_kv = run(&bad_args, root.path(), None);
+            let stderr = String::from_utf8_lossy(&set_bad_kv.stderr);
+            assert_eq!(
+                set_bad_kv.status.code(),
+                Some(2),
+                "{language} {bad_args:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains("--bad"),
+                "{language} {bad_args:?}: {stderr}"
+            );
+            assert!(
+                !stderr.ends_with("unrecognized arguments: v\n")
+                    && !stderr.ends_with("unrecognized arguments: v\r\n")
+                    && !stderr.ends_with("无法识别的参数: v\n")
+                    && !stderr.ends_with("无法识别的参数: v\r\n"),
+                "{language} {bad_args:?}: {stderr}"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_and_psc_completions_treat_wildcards_literally() {
+    for shell in ["pwsh", "psc"] {
+        let root = tempfile::tempdir().unwrap();
+        let output = run(&["completion", shell], root.path(), None);
+        assert!(output.status.success());
+        let completion = root.path().join(format!("completion_wc_{shell}.ps1"));
+        fs::write(&completion, output.stdout).unwrap();
+        let probe = root.path().join(format!("probe_wc_{shell}.ps1"));
+        fs::write(
+            &probe,
+            r#"param([string]$CompletionPath)
+$ErrorActionPreference = 'Stop'
+. $CompletionPath
+$cases = @(
+    @{ name='star';    line='onomedit rename *' },
+    @{ name='bracket'; line='onomedit rename [a' },
+    @{ name='normal';  line='onomedit rename --dry' }
+)
+foreach ($case in $cases) {
+    $matches = [System.Management.Automation.CommandCompletion]::CompleteInput($case.line, $case.line.Length, $null).CompletionMatches | ForEach-Object CompletionText
+    Write-Output ("$($case.name)=" + ($matches -join ','))
+}
+"#,
+        )
+        .unwrap();
+        let result = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&probe)
+            .arg(&completion)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let map: std::collections::HashMap<_, _> = stdout
+            .lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .collect();
+        assert!(
+            !map["star"].contains("--dry-run") && !map["star"].contains("--debug"),
+            "{shell} wildcard '*' matched flags: {stdout}"
+        );
+        assert!(
+            !map["bracket"].contains("--dry-run"),
+            "{shell} bracket '[a' matched flags: {stdout}"
+        );
+        assert!(
+            map["normal"].contains("--dry-run"),
+            "{shell} normal prefix '--dry' failed: {stdout}"
+        );
+    }
+}

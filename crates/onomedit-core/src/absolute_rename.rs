@@ -75,6 +75,7 @@ impl MovePlan {
         let logs = logger
             .map(|logger| -> io::Result<_> {
                 let path = absolute_path::lexical(&std::env::current_dir()?.join(&logger.log_dir));
+                check_log_dir(&path)?;
                 let parent = Parent::read(&path)?;
                 Ok((path, parent))
             })
@@ -289,13 +290,26 @@ impl MovePlan {
         } else {
             opened_log = logs
                 .map(|(path, parent)| {
+                    check_log_dir(&path)?;
                     runner.check_parent(&path, &parent, true)?;
+                    check_log_dir(&path)?;
                     RenameLogger::new(parent.resolved).begin_checked_session(reset_log)
                 })
                 .transpose()?;
             opened_log.as_mut()
         };
         Ok(runner.run(moves, log))
+    }
+}
+
+fn check_log_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_dir() || native_move::is_redirect(&metadata) => Err(
+            io::Error::other("日志目录必须是普通目录，不能是符号链接或重解析点"),
+        ),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 

@@ -89,6 +89,17 @@ pub(crate) fn is_windows_device_name(name: &str) -> bool {
         )
 }
 
+#[cfg(windows)]
+pub(crate) fn check_windows_component(name: &str) -> std::io::Result<()> {
+    if name.ends_with(['.', ' ']) || is_windows_device_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("无效的 Windows 路径段 {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -365,19 +366,28 @@ pub fn collect_regex_warnings(preset: &RulePreset) -> Vec<usize> {
 
 pub fn next_copy_name(existing_names: &[String], desired: &str) -> String {
     let base = desired.trim();
-    let exists = |candidate: &str| {
-        let target = candidate.to_lowercase();
-        existing_names
-            .iter()
-            .any(|existing| existing.trim().to_lowercase() == target)
-    };
-    if !exists(base) {
+    let existing_lower: HashSet<String> = existing_names
+        .iter()
+        .map(|existing| existing.trim().to_lowercase())
+        .collect();
+    let mut next_index = 2usize;
+    next_copy_name_in_set(&existing_lower, base, &mut next_index)
+}
+
+fn next_copy_name_in_set(
+    existing_lower: &HashSet<String>,
+    base: &str,
+    next_index: &mut usize,
+) -> String {
+    let base_lower = base.to_lowercase();
+    if !existing_lower.contains(&base_lower) {
         return base.to_owned();
     }
-    for index in 2usize.. {
-        let candidate = format!("{base} ({index})");
-        if !exists(&candidate) {
-            return candidate;
+    for index in *next_index.. {
+        let candidate_lower = format!("{base_lower} ({index})");
+        if !existing_lower.contains(&candidate_lower) {
+            *next_index = index.saturating_add(1);
+            return format!("{base} ({index})");
         }
     }
     unreachable!("usize iteration covers more copy names than memory can hold")
@@ -684,11 +694,12 @@ impl PresetStore {
             validate_preset(preset)?;
         }
 
-        let mut existing_names: Vec<String> = self
+        let mut existing_lower: HashSet<String> = self
             .presets
             .iter()
-            .map(|preset| preset.name.clone())
+            .map(|preset| preset.name.trim().to_lowercase())
             .collect();
+        let mut next_copy_indices: HashMap<String, usize> = HashMap::new();
         let mut used_ids: HashSet<String> = self
             .presets
             .iter()
@@ -700,8 +711,10 @@ impl PresetStore {
 
         for mut preset in incoming {
             let original_name = preset.name.trim().to_owned();
-            let saved_name = next_copy_name(&existing_names, &original_name);
-            existing_names.push(saved_name.clone());
+            let base_lower = original_name.to_lowercase();
+            let next_index = next_copy_indices.entry(base_lower).or_insert(2);
+            let saved_name = next_copy_name_in_set(&existing_lower, &original_name, next_index);
+            existing_lower.insert(saved_name.to_lowercase());
 
             let trimmed_id = preset.id.trim().to_owned();
             let needs_fresh_id = trimmed_id.is_empty()
@@ -1090,14 +1103,16 @@ pub fn import_from_file(
     store: &mut PresetStore,
     file_path: &Path,
 ) -> Result<ImportReport, PresetError> {
-    let metadata = fs::metadata(file_path)?;
-    if metadata.len() > MAX_IMPORT_BYTES as u64 {
+    let file = fs::File::open(file_path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_IMPORT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_IMPORT_BYTES {
         return Err(PresetError::ImportTooLarge {
-            actual: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
+            actual: bytes.len(),
             max: MAX_IMPORT_BYTES,
         });
     }
-    let bytes = fs::read(file_path)?;
     let fallback_name = file_path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -1683,5 +1698,28 @@ mod tests {
         assert_eq!(appended.len(), 3);
         assert_eq!(appended[0], current[0]);
         assert_eq!(appended[1..], preset_rules[..]);
+    }
+
+    #[test]
+    fn import_as_copies_handles_many_duplicate_names_in_linear_time() {
+        let mut store = PresetStore::default();
+        let incoming: Vec<RulePreset> = (0..2_000)
+            .map(|_| RulePreset {
+                name: "foo".into(),
+                rules: vec![sample_rule("a", "b")],
+                ..RulePreset::default()
+            })
+            .collect();
+
+        let report = store.import_as_copies(incoming).unwrap();
+        assert_eq!(report.items.len(), 2_000);
+        assert_eq!(report.items[0].saved_name, "foo");
+        assert_eq!(report.items[1].saved_name, "foo (2)");
+        assert_eq!(report.items[2].saved_name, "foo (3)");
+        assert_eq!(report.items[1_999].saved_name, "foo (2000)");
+        assert_eq!(store.presets.len(), 2_000);
+
+        let existing: Vec<String> = store.presets.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(next_copy_name(&existing, "FOO"), "FOO (2001)");
     }
 }

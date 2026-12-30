@@ -16,6 +16,7 @@ use thiserror::Error;
 pub const QUICK_EXIT: Duration = Duration::from_secs(2);
 pub const POLL_INTERVAL: Duration = Duration::from_millis(300);
 pub const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const SETTLE_INTERVAL: Duration = Duration::from_millis(50);
 
 const SAVE_POLL_EDITORS: &[&str] = &[
     "code",
@@ -167,6 +168,54 @@ impl ChildGuard {
         }
         Ok(status)
     }
+
+    fn terminate_foreground(&mut self) {
+        if self.exited {
+            return;
+        }
+        let Some(mut child) = self.child.take() else {
+            self.exited = true;
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            self.exited = true;
+            return;
+        }
+        #[cfg(unix)]
+        {
+            const SIGTERM: i32 = 15;
+            const GRACEFUL_WAIT: Duration = Duration::from_millis(200);
+            const GRACEFUL_POLL: Duration = Duration::from_millis(10);
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            if let Ok(pid) = i32::try_from(child.id())
+                && pid > 0
+            {
+                // SAFETY: `child` has not been reaped yet (`try_wait` returned `None`),
+                // so its PID still identifies this child process and cannot have been reused.
+                // Sending `SIGTERM` gives terminal editors (vim/nvim) a chance to restore TTY state.
+                unsafe {
+                    kill(pid, SIGTERM);
+                }
+                let grace_deadline = Instant::now() + GRACEFUL_WAIT;
+                loop {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        self.exited = true;
+                        return;
+                    }
+                    let remaining = grace_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(GRACEFUL_POLL.min(remaining));
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        self.exited = true;
+    }
 }
 
 impl Drop for ChildGuard {
@@ -196,7 +245,8 @@ pub fn launch_and_wait(
     mut on_status: impl FnMut(&str),
 ) -> Result<(), EditorError> {
     let mut args = split_command(editor_command)?;
-    if is_graphical_vim(&args)
+    let graphical_vim = is_graphical_vim(&args);
+    if graphical_vim
         && !args[1..]
             .iter()
             .take_while(|arg| arg.as_str() != "--")
@@ -283,6 +333,9 @@ pub fn launch_and_wait(
         });
         let status = match observed {
             Err(EditorError::Timeout) => {
+                if foreground_process_editor && !graphical_vim {
+                    process.terminate_foreground();
+                }
                 onomedit_core::debug_warn!(
                     "platform.editor",
                     "wait status=timeout pid={} strategy={} elapsed_ms={}",
@@ -389,6 +442,22 @@ fn is_foreground_process_editor(executable: &Path) -> bool {
     matches!(name.as_str(), "nvim" | "vim")
 }
 
+fn observe_save_state(
+    path: &Path,
+    process: &mut ChildGuard,
+) -> Result<Option<Signature>, EditorError> {
+    if let Some(status) = process.try_wait()?
+        && !status.success()
+    {
+        return Err(EditorError::Exit(status));
+    }
+    match signature(path) {
+        Ok(current) => Ok(Some(current)),
+        Err(error) if is_transient_signature_error(&error) => Ok(None),
+        Err(error) => Err(EditorError::Signature(error)),
+    }
+}
+
 fn poll_save(
     path: &Path,
     original: Signature,
@@ -398,31 +467,50 @@ fn poll_save(
     process: &mut ChildGuard,
     on_status: &mut impl FnMut(&str),
 ) -> Result<(), EditorError> {
+    let mut pending: Option<(Signature, u8)> = None;
     loop {
-        let observed = observe_before_deadline(deadline, Instant::now, || {
-            if let Some(status) = process.try_wait()?
-                && !status.success()
-            {
-                return Err(EditorError::Exit(status));
+        let observed =
+            observe_before_deadline(deadline, Instant::now, || observe_save_state(path, process));
+        let sleep_interval = match observed {
+            Ok(Some(current)) if current != original => {
+                // Non-atomic editors may truncate to 0 bytes before writing content.
+                // Wait for consecutive matching observations separated by SETTLE_INTERVAL,
+                // requiring an extra settle tick when the candidate is 0 bytes.
+                let required_stable: u8 = if current.size == 0 { 2 } else { 1 };
+                match pending {
+                    Some((last, stable)) if last == current => {
+                        let next_stable = stable.saturating_add(1);
+                        if next_stable >= required_stable {
+                            onomedit_core::debug_event!(
+                                "platform.editor",
+                                "poll_save status=hit pid={} path={:?} elapsed_ms={}",
+                                pid,
+                                path.display(),
+                                started.elapsed().as_millis()
+                            );
+                            return Ok(());
+                        }
+                        pending = Some((current, next_stable));
+                    }
+                    _ => {
+                        pending = Some((current, 0));
+                    }
+                }
+                SETTLE_INTERVAL
             }
-            match signature(path) {
-                Ok(current) => Ok(current != original),
-                Err(error) if is_transient_signature_error(&error) => Ok(false),
-                Err(error) => Err(EditorError::Signature(error)),
+            Ok(Some(_)) => {
+                pending = None;
+                POLL_INTERVAL
             }
-        });
-        match observed {
-            Ok(true) => {
-                onomedit_core::debug_event!(
-                    "platform.editor",
-                    "poll_save status=hit pid={} path={:?} elapsed_ms={}",
-                    pid,
-                    path.display(),
-                    started.elapsed().as_millis()
-                );
-                return Ok(());
+            Ok(None) => {
+                let was_settling = pending.is_some();
+                pending = None;
+                if was_settling {
+                    SETTLE_INTERVAL
+                } else {
+                    POLL_INTERVAL
+                }
             }
-            Ok(false) => {}
             Err(EditorError::Timeout) => {
                 onomedit_core::debug_warn!(
                     "platform.editor",
@@ -453,8 +541,8 @@ fn poll_save(
                 );
                 return Err(error);
             }
-        }
-        thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+        };
+        thread::sleep(sleep_interval.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -478,13 +566,43 @@ fn observe_before_deadline<T>(
 #[cfg(windows)]
 const WINDOWS_BATCH_CMD_ARGS: [&str; 4] = ["/V:OFF", "/D", "/S", "/C"];
 
+#[cfg(windows)]
+fn windows_cmd_exe() -> PathBuf {
+    for var in ["SystemRoot", "WINDIR"] {
+        if let Some(root) = env::var_os(var)
+            && !root.is_empty()
+        {
+            let candidate = PathBuf::from(root).join("System32").join("cmd.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let fallback = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+    if fallback.is_file() {
+        fallback
+    } else {
+        PathBuf::from("cmd")
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_batch_executable(executable: &Path) -> PathBuf {
+    let wide: Vec<u16> = executable
+        .as_os_str()
+        .encode_wide()
+        .map(|ch| if ch == b'/' as u16 { b'\\' as u16 } else { ch })
+        .collect();
+    PathBuf::from(OsString::from_wide(&wide))
+}
+
 fn spawn(executable: &Path, arguments: &[String], edit_path: &Path) -> std::io::Result<Child> {
     #[cfg(windows)]
     if executable
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
     {
-        return Command::new("cmd")
+        return Command::new(windows_cmd_exe())
             .args(WINDOWS_BATCH_CMD_ARGS)
             .raw_arg(windows_batch_command_line(
                 executable, arguments, edit_path,
@@ -503,8 +621,9 @@ fn windows_batch_command_line(
     arguments: &[String],
     edit_path: &Path,
 ) -> std::io::Result<OsString> {
+    let normalized_executable = normalize_windows_batch_executable(executable);
     let mut command = vec![b'"' as u16];
-    let values = std::iter::once(executable.as_os_str())
+    let values = std::iter::once(normalized_executable.as_os_str())
         .chain(arguments.iter().map(OsStr::new))
         .chain(std::iter::once(edit_path.as_os_str()));
     for (index, value) in values.enumerate() {
@@ -548,6 +667,12 @@ fn push_windows_argument(command: &mut Vec<u16>, value: &OsStr) -> std::io::Resu
             "batch command arguments must not contain CR, LF, or NUL",
         ));
     }
+    if value.contains(&(b'"' as u16)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows batch editor arguments cannot contain '\"'",
+        ));
+    }
     let quoted = value.is_empty() || value.iter().any(|ch| is_cmd_meta(*ch));
     if !quoted {
         command.extend_from_slice(&value);
@@ -559,11 +684,6 @@ fn push_windows_argument(command: &mut Vec<u16>, value: &OsStr) -> std::io::Resu
     for ch in value {
         if ch == b'\\' as u16 {
             backslashes += 1;
-        } else if ch == b'"' as u16 {
-            command.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
-            command.push(b'"' as u16);
-            command.push(b'"' as u16);
-            backslashes = 0;
         } else if ch == b'%' as u16 {
             command.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
             command.push(b'"' as u16);
@@ -837,7 +957,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_batch_command_line_quotes_metacharacters_and_rejects_control_chars() {
-        for bad in ["foo\nbar", "foo\rbar", "foo\0bar"] {
+        for bad in ["foo\nbar", "foo\rbar", "foo\0bar", "a\"&calc"] {
             let err = windows_batch_command_line(
                 Path::new("C:\\bin\\edit.cmd"),
                 &[bad.to_owned()],
@@ -848,10 +968,10 @@ mod tests {
         }
         assert_eq!(WINDOWS_BATCH_CMD_ARGS, ["/V:OFF", "/D", "/S", "/C"]);
         let line = windows_batch_command_line(
-            Path::new("C:\\bin\\edit.cmd"),
+            Path::new("C:/bin/my editor.cmd"),
             &[
                 "a&b".to_owned(),
-                "a\"&calc".to_owned(),
+                "a|b<c>d^e(f)".to_owned(),
                 "a%TEMP%b".to_owned(),
                 "a!TEMP!b".to_owned(),
             ],
@@ -859,10 +979,23 @@ mod tests {
         )
         .unwrap();
         let text = line.to_string_lossy();
+        assert!(text.contains("\"C:\\bin\\my editor.cmd\""), "{text}");
         assert!(text.contains("\"a&b\""), "{text}");
-        assert!(text.contains("\"a\"\"&calc\""), "{text}");
+        assert!(text.contains("\"a|b<c>d^e(f)\""), "{text}");
         assert!(text.contains("\"a\"^%\"TEMP\"^%\"b\""), "{text}");
         assert!(text.contains("\"a!TEMP!b\""), "{text}");
         assert!(text.contains("\"C:\\Users\\A&B\\edit.txt\""), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_exe_resolves_system32_cmd() {
+        let cmd = windows_cmd_exe();
+        let lower = cmd.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            lower.ends_with("\\system32\\cmd.exe"),
+            "expected System32\\cmd.exe, got {cmd:?}"
+        );
+        assert!(cmd.is_file(), "resolved cmd.exe does not exist: {cmd:?}");
     }
 }

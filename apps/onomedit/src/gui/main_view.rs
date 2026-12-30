@@ -26,6 +26,7 @@ impl OnomeditApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if theme::tinted_button(ui, palette, language.text("添加文件…")).clicked() {
+                    self.close_at = None;
                     if let Some(paths) = rfd::FileDialog::new().pick_files() {
                         onomedit_core::debug_event!(
                             "gui.action",
@@ -40,6 +41,7 @@ impl OnomeditApp {
                     }
                 }
                 if ui.button(language.text("添加文件夹…")).clicked() {
+                    self.close_at = None;
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
                         onomedit_core::debug_event!(
                             "gui.action",
@@ -619,6 +621,7 @@ impl OnomeditApp {
             )
             .inner;
         if files.clicked() {
+            self.close_at = None;
             if let Some(paths) = rfd::FileDialog::new().pick_files() {
                 onomedit_core::debug_event!("gui.action", "add_files picked={}", paths.len());
                 self.add_paths_async(context, paths);
@@ -629,6 +632,7 @@ impl OnomeditApp {
             }
         }
         if folder.clicked() {
+            self.close_at = None;
             if let Some(path) = rfd::FileDialog::new().pick_folder() {
                 onomedit_core::debug_event!("gui.action", "add_folder path={}", path.display());
                 self.add_paths_async(context, [path]);

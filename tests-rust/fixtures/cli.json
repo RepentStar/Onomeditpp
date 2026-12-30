@@ -237,14 +237,14 @@
     {
       "name": "completion_zsh",
       "args": ["completion", "zsh"],
-      "stdout_len": 9120,
-      "stdout_fnv1a64": "6e11497550bb3e71"
+      "stdout_len": 10150,
+      "stdout_fnv1a64": "0a65c577db74c129"
     },
     {
       "name": "completion_pwsh",
       "args": ["completion", "pwsh"],
-      "stdout_len": 6686,
-      "stdout_fnv1a64": "dbcead6f0de99889"
+      "stdout_len": 6833,
+      "stdout_fnv1a64": "02ba91a749a2be19"
     },
     {
       "name": "completion_fish",
@@ -255,8 +255,8 @@
     {
       "name": "completion_psc",
       "args": ["completion", "psc"],
-      "stdout_len": 11715,
-      "stdout_fnv1a64": "213c5610da0f650e"
+      "stdout_len": 12009,
+      "stdout_fnv1a64": "c636a4a0b470fd28"
     }
   ],
   "error_snapshots": [

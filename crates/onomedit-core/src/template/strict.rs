@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Datelike, FixedOffset, Timelike};
 use num_bigint::BigInt;
@@ -73,14 +74,64 @@ impl ProjectContext {
         }
     }
 }
+#[derive(Clone)]
+enum ClipboardSource {
+    Static(Option<String>),
+    Lazy {
+        loader: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        value: Arc<OnceLock<Option<String>>>,
+    },
+}
+
+impl std::fmt::Debug for ClipboardSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(value) => f.debug_tuple("Static").field(value).finish(),
+            Self::Lazy { value, .. } => {
+                f.debug_struct("Lazy").field("value", &value.get()).finish()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchContext {
     now: DateTime<FixedOffset>,
-    clipboard: Option<String>,
+    clipboard: ClipboardSource,
 }
 impl BatchContext {
     pub fn new(now: DateTime<FixedOffset>, clipboard: Option<String>) -> Self {
-        Self { now, clipboard }
+        Self {
+            now,
+            clipboard: ClipboardSource::Static(clipboard),
+        }
+    }
+
+    pub fn with_clipboard_loader<F>(now: DateTime<FixedOffset>, loader: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        Self::from_shared_clipboard_loader(now, Arc::new(loader))
+    }
+
+    pub(crate) fn from_shared_clipboard_loader(
+        now: DateTime<FixedOffset>,
+        loader: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) -> Self {
+        Self {
+            now,
+            clipboard: ClipboardSource::Lazy {
+                loader,
+                value: Arc::new(OnceLock::new()),
+            },
+        }
+    }
+
+    fn clipboard(&self) -> Option<&str> {
+        match &self.clipboard {
+            ClipboardSource::Static(value) => value.as_deref(),
+            ClipboardSource::Lazy { loader, value } => value.get_or_init(|| loader()).as_deref(),
+        }
     }
 }
 
@@ -829,12 +880,11 @@ fn evaluate_call(
         }
         "clipboard" => {
             let text = b
-                .clipboard
-                .as_ref()
+                .clipboard()
                 .filter(|s| !s.trim().is_empty() && !s.contains(['\n', '\r']))
                 .ok_or_else(fail)?;
             check_output(text.chars().count(), text.len(), row)?;
-            Ok(Val::S(text.clone()))
+            Ok(Val::S(text.to_owned()))
         }
         "seq" => {
             let name = match get(0) {

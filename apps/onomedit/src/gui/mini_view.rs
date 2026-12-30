@@ -44,6 +44,7 @@ impl OnomeditApp {
                         .on_hover_text(language.text("添加文件…"))
                         .clicked()
                     {
+                        self.close_at = None;
                         if let Some(paths) = rfd::FileDialog::new().pick_files() {
                             onomedit_core::debug_event!(
                                 "gui.action",
@@ -62,6 +63,7 @@ impl OnomeditApp {
                         .on_hover_text(language.text("添加文件夹…"))
                         .clicked()
                     {
+                        self.close_at = None;
                         if let Some(path) = rfd::FileDialog::new().pick_folder() {
                             onomedit_core::debug_event!(
                                 "gui.action",

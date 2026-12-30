@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use glob::{MatchOptions, glob_with};
+use glob::{MatchOptions, Pattern, PatternError};
 
 use crate::config::ExcludeOptions;
 use crate::path::PathItem;
@@ -91,26 +92,25 @@ pub(crate) fn collect(
             }
             let base = without_trailing_globstars(&pattern);
             if base.len() < pattern.len() {
-                // The glob crate yields only descendant directories for a terminal `**`.
                 // In absolute mode a starting directory symlink is not treated as a directory,
                 // so match the base prefix too; then use `**/*` for descendants.
                 if absolute
                     && !base.is_empty()
-                    && let Ok(matches) = glob_with(base, options)
+                    && let Ok(matches) = glob_matches(base, options, absolute)
                 {
                     output.extend(
                         matches
-                            .filter_map(Result::ok)
+                            .into_iter()
                             .filter(|path| exists(path) && !is_directory(path)),
                     );
                 }
                 let end = pattern.trim_end_matches(std::path::is_separator).len();
                 pattern.insert_str(end, "/*");
             }
-            if let Ok(matches) = glob_with(&pattern, options) {
+            if let Ok(matches) = glob_matches(&pattern, options, absolute) {
                 output.extend(
                     matches
-                        .filter_map(Result::ok)
+                        .into_iter()
                         .filter(|path| exists(path) && (!recursive_glob || !is_directory(path))),
                 );
             }
@@ -175,6 +175,192 @@ fn without_trailing_globstars(mut pattern: &str) -> &str {
         pattern = parent;
     }
     pattern
+}
+
+enum GlobSegment {
+    Literal(OsString),
+    Pattern(Pattern),
+    Globstar,
+}
+
+fn glob_matches(
+    pattern: &str,
+    options: MatchOptions,
+    absolute: bool,
+) -> Result<Vec<PathBuf>, PatternError> {
+    let trailing_sep = pattern.ends_with(std::path::is_separator);
+    let mut prefix = PathBuf::new();
+    let mut segments = Vec::new();
+    for component in Path::new(pattern).components() {
+        match component {
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                if segments.is_empty() {
+                    prefix.push(component.as_os_str());
+                } else {
+                    segments.push(GlobSegment::Literal(component.as_os_str().to_owned()));
+                }
+            }
+            Component::Normal(part) => {
+                if part == "**" {
+                    if !matches!(segments.last(), Some(GlobSegment::Globstar)) {
+                        segments.push(GlobSegment::Globstar);
+                    }
+                } else if let Some(text) = part.to_str()
+                    && has_magic(text)
+                {
+                    segments.push(GlobSegment::Pattern(Pattern::new(text)?));
+                } else if segments.is_empty() {
+                    prefix.push(part);
+                } else {
+                    segments.push(GlobSegment::Literal(part.to_owned()));
+                }
+            }
+        }
+    }
+
+    let mut output = Vec::new();
+    if segments.is_empty() {
+        if !prefix.as_os_str().is_empty()
+            && fs::symlink_metadata(entry_path(&prefix)).is_ok()
+            && (!trailing_sep || prefix.is_dir())
+        {
+            output.push(prefix);
+        }
+        return Ok(output);
+    }
+
+    if !prefix.as_os_str().is_empty() {
+        if !prefix.is_dir() {
+            return Ok(output);
+        }
+        if absolute && matches!(segments.first(), Some(GlobSegment::Globstar)) && is_link(&prefix) {
+            return Ok(output);
+        }
+    }
+
+    let mut seen = HashSet::new();
+    walk_glob(
+        &prefix,
+        &segments,
+        trailing_sep,
+        options,
+        &mut seen,
+        &mut output,
+    );
+    Ok(output)
+}
+
+fn join_segment(dir: &Path, name: &OsStr) -> PathBuf {
+    if dir.as_os_str().is_empty() {
+        PathBuf::from(name)
+    } else {
+        dir.join(name)
+    }
+}
+
+fn read_sorted_entries(dir: &Path) -> Vec<(OsString, PathBuf, bool, bool)> {
+    let read_target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let Ok(entries) = fs::read_dir(read_target) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let path = join_segment(dir, &name);
+        let file_type = entry.file_type().ok();
+        let is_symlink = file_type
+            .as_ref()
+            .map_or_else(|| path.is_symlink(), |ft| ft.is_symlink());
+        let is_dir_entry = file_type
+            .as_ref()
+            .map_or_else(|| path.is_dir(), |ft| ft.is_dir());
+        let is_redirect_link = if cfg!(windows) && is_dir_entry && !is_symlink {
+            // On Windows, NTFS directory junctions report is_dir() == true and
+            // is_symlink() == false from ReadDir; check reparse points directly.
+            is_link(&path)
+        } else {
+            is_symlink
+        };
+        let is_real_dir = is_dir_entry && !is_redirect_link;
+        let is_any_dir = if is_redirect_link {
+            path.is_dir()
+        } else {
+            is_dir_entry
+        };
+        results.push((name, path, is_real_dir, is_any_dir));
+    }
+    results.sort_by(|left, right| left.0.cmp(&right.0));
+    results
+}
+
+fn walk_glob(
+    dir: &Path,
+    segments: &[GlobSegment],
+    trailing_sep: bool,
+    options: MatchOptions,
+    seen: &mut HashSet<PathBuf>,
+    output: &mut Vec<PathBuf>,
+) {
+    let Some((first, rest)) = segments.split_first() else {
+        if !dir.as_os_str().is_empty()
+            && fs::symlink_metadata(entry_path(dir)).is_ok()
+            && (!trailing_sep || dir.is_dir())
+            && seen.insert(dir.to_owned())
+        {
+            output.push(dir.to_owned());
+        }
+        return;
+    };
+
+    match first {
+        GlobSegment::Literal(name) => {
+            let candidate = join_segment(dir, name);
+            if rest.is_empty() {
+                if fs::symlink_metadata(entry_path(&candidate)).is_ok()
+                    && (!trailing_sep || candidate.is_dir())
+                    && seen.insert(candidate.clone())
+                {
+                    output.push(candidate);
+                }
+            } else if candidate.is_dir() && !is_link(&candidate) {
+                walk_glob(&candidate, rest, trailing_sep, options, seen, output);
+            }
+        }
+        GlobSegment::Pattern(pat) => {
+            for (name, child_path, is_real_dir, is_any_dir) in read_sorted_entries(dir) {
+                if !name.to_str().is_some_and(|s| pat.matches_with(s, options)) {
+                    continue;
+                }
+                if rest.is_empty() {
+                    if (!trailing_sep || is_any_dir) && seen.insert(child_path.clone()) {
+                        output.push(child_path);
+                    }
+                } else if is_real_dir {
+                    walk_glob(&child_path, rest, trailing_sep, options, seen, output);
+                }
+            }
+        }
+        GlobSegment::Globstar => {
+            walk_glob(dir, rest, trailing_sep, options, seen, output);
+            for (name, child_path, is_real_dir, _is_any_dir) in read_sorted_entries(dir) {
+                if !is_real_dir {
+                    continue;
+                }
+                if options.require_literal_leading_dot && name.as_encoded_bytes().starts_with(b".")
+                {
+                    continue;
+                }
+                walk_glob(&child_path, segments, trailing_sep, options, seen, output);
+            }
+        }
+    }
 }
 
 pub fn expand_subdirs(items: Vec<PathItem>, depth: i32) -> Vec<PathItem> {
@@ -353,12 +539,12 @@ impl<F: FnMut(&Path) -> Option<PathBuf>> GitRootCache<F> {
                 discovered = None;
                 break;
             }
-            if fs::symlink_metadata(dir.join(".git")).is_ok() {
-                discovered = (self.discover)(dir);
-                break;
-            }
             if is_link(dir) {
                 hit_link = true;
+                break;
+            }
+            if fs::symlink_metadata(dir.join(".git")).is_ok() {
+                discovered = (self.discover)(dir);
                 break;
             }
         }
@@ -420,11 +606,7 @@ fn filter_gitignored_with_discovery(
     let mut roots = HashMap::new();
 
     for (index, item) in items.iter().enumerate() {
-        let absolute = if item.full().is_absolute() {
-            item.full().to_owned()
-        } else {
-            current_dir.join(item.full())
-        };
+        let absolute = resolve_with_cwd(item.full(), &current_dir);
         let is_real_dir = item.is_dir() && !is_link(&absolute);
         let probe = if is_real_dir {
             absolute.clone()
@@ -488,16 +670,37 @@ fn filter_gitignored_with_discovery(
 }
 
 fn git_relative_directory(probe: &Path, root: &Path) -> Option<PathBuf> {
-    if let Ok(relative) = probe.strip_prefix(root) {
+    if let Ok(relative) = probe.strip_prefix(root)
+        && !has_relative_link_or_parent(root, relative)
+    {
         return Some(relative.to_owned());
     }
-    // Git for Windows can expand 8.3 names or remove a verbatim prefix.
-    // Resolve only directories, keeping file names (including symlinks) intact.
+    // Git for Windows can expand 8.3 names or remove a verbatim prefix, and
+    // intra-repo directory symlinks/junctions would make `git check-ignore`
+    // abort with "beyond a symbolic link". Resolve only directories, keeping
+    // leaf file names (including symlinks) intact.
     fs::canonicalize(probe)
         .ok()?
         .strip_prefix(fs::canonicalize(root).ok()?)
         .ok()
         .map(Path::to_owned)
+}
+
+fn has_relative_link_or_parent(root: &Path, relative: &Path) -> bool {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                current.push(part);
+                if is_link(&current) {
+                    return true;
+                }
+            }
+            Component::CurDir => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -749,12 +952,54 @@ pub fn path_key(path: &Path) -> String {
     }
 }
 
-fn path_key_with_cwd(path: &Path, current_dir: &Path) -> String {
-    let absolute = if path.is_absolute() {
+#[cfg(windows)]
+fn resolve_with_cwd(path: &Path, current_dir: &Path) -> PathBuf {
+    use std::path::Prefix;
+
+    if path.is_absolute() {
+        return path.to_owned();
+    }
+    let mut components = path.components();
+    if let Some(Component::Prefix(prefix)) = components.next() {
+        // Drive-relative path like `C:target.txt` (Prefix without RootDir).
+        // `Path::join` drops `current_dir` when the right-hand side has a Prefix.
+        let tail = components.as_path();
+        let same_drive = match prefix.kind() {
+            Prefix::Disk(drive) => current_dir.components().next().is_some_and(|component| {
+                matches!(
+                    component,
+                    Component::Prefix(cwd_prefix)
+                        if matches!(
+                            cwd_prefix.kind(),
+                            Prefix::Disk(cwd_drive) | Prefix::VerbatimDisk(cwd_drive)
+                                if cwd_drive.eq_ignore_ascii_case(&drive)
+                        )
+                )
+            }),
+            _ => false,
+        };
+        if same_drive {
+            return current_dir.join(tail);
+        }
+        if let Ok(resolved) = std::path::absolute(path) {
+            return resolved;
+        }
+        return path.to_owned();
+    }
+    current_dir.join(path)
+}
+
+#[cfg(not(windows))]
+fn resolve_with_cwd(path: &Path, current_dir: &Path) -> PathBuf {
+    if path.is_absolute() {
         path.to_owned()
     } else {
         current_dir.join(path)
-    };
+    }
+}
+
+fn path_key_with_cwd(path: &Path, current_dir: &Path) -> String {
+    let absolute = resolve_with_cwd(path, current_dir);
     let mut normalized = PathBuf::new();
     for component in absolute.components() {
         match component {
@@ -1940,5 +2185,91 @@ mod tests {
         let kept = apply_excludes(vec![PathItem::new(&visible_link)], &exclude);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].full(), visible_link);
+    }
+
+    #[test]
+    fn recursive_glob_skips_dir_links_and_breaks_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let real_sub = root.join("sub");
+        let external = dir.path().join("external");
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        let kept_file = real_sub.join("kept.txt");
+        let external_file = external.join("secret.txt");
+        fs::write(&kept_file, "kept").unwrap();
+        fs::write(&external_file, "secret").unwrap();
+
+        let ext_link = root.join("ext-link");
+        let loop_link = real_sub.join("loop-back");
+        if !create_dir_link(&ext_link, &external) || !create_dir_link(&loop_link, &root) {
+            return;
+        }
+
+        for (pattern, recursive) in [
+            ("*.txt", true),
+            ("**/*.txt", false),
+            ("**", false),
+            ("*/*.txt", false),
+        ] {
+            let paths = collect_paths(
+                &[root.join(pattern).to_string_lossy().into_owned()],
+                recursive,
+            );
+            assert!(
+                paths.contains(&kept_file),
+                "{pattern} (recursive={recursive}) should match {kept_file:?}, got {paths:?}"
+            );
+            assert!(
+                !paths.iter().any(|path| path.starts_with(&ext_link)),
+                "{pattern} (recursive={recursive}) must not descend into dir link: {paths:?}"
+            );
+            assert!(
+                !paths.iter().any(|path| path.starts_with(&loop_link)),
+                "{pattern} (recursive={recursive}) must not descend into cyclic link: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gitignore_filter_handles_intra_repo_dir_link_without_poisoning_batch() {
+        let repo = git_repo();
+        let sub = repo.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(repo.path().join(".gitignore"), "*.log\n").unwrap();
+        let ignored_root = repo.path().join("root.log");
+        let ignored_sub = sub.join("nested.log");
+        let kept_sub = sub.join("keep.txt");
+        fs::write(&ignored_root, "drop").unwrap();
+        fs::write(&ignored_sub, "drop").unwrap();
+        fs::write(&kept_sub, "keep").unwrap();
+
+        let link_sub = repo.path().join("link_sub");
+        if !create_dir_link(&link_sub, &sub) {
+            return;
+        }
+
+        let kept_via_link = PathItem::new(link_sub.join("keep.txt"));
+        let items = vec![
+            PathItem::new(&ignored_root),
+            PathItem::new(link_sub.join("nested.log")),
+            kept_via_link.clone(),
+        ];
+
+        assert_eq!(filter_gitignored(items), vec![kept_via_link]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_key_with_cwd_resolves_windows_drive_relative_paths() {
+        let cwd = Path::new(r"C:\work");
+        assert_eq!(
+            path_key_with_cwd(Path::new("C:target.txt"), cwd),
+            path_key_with_cwd(Path::new(r"C:\work\target.txt"), cwd)
+        );
+        assert_eq!(
+            path_key_with_cwd(Path::new(r"c:sub\..\target.txt"), cwd),
+            path_key_with_cwd(Path::new(r"C:\work\target.txt"), cwd)
+        );
     }
 }

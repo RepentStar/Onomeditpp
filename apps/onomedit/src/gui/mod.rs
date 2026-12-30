@@ -250,6 +250,7 @@ impl OnomeditApp {
 
     #[cfg(test)]
     pub(crate) fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.close_at = None;
         let baseline = self.capture_add_baseline();
         self.push_raw_paths(paths);
         self.refresh_paths();
@@ -281,6 +282,7 @@ impl OnomeditApp {
         context: &egui::Context,
         paths: impl IntoIterator<Item = PathBuf>,
     ) {
+        self.close_at = None;
         let baseline = self.capture_add_baseline();
         self.push_raw_paths(paths);
         let baseline_raw_paths = match &baseline {
@@ -307,6 +309,7 @@ impl OnomeditApp {
         let before = self.raw_paths.len();
         self.raw_paths.retain(|path| path != target);
         if self.raw_paths.len() != before {
+            self.close_at = None;
             onomedit_core::debug_event!("gui.action", "remove_path path={}", target.display());
             self.start_refresh_paths(context);
             self.status = self.language().text("已移除 1 项").to_owned();
@@ -314,6 +317,7 @@ impl OnomeditApp {
     }
 
     pub(crate) fn clear_paths(&mut self) {
+        self.close_at = None;
         onomedit_core::debug_event!(
             "gui.action",
             "clear_paths raw={} shown={}",
@@ -345,6 +349,7 @@ impl OnomeditApp {
         if self.busy || self.clipboard_pending() {
             return;
         }
+        self.close_at = None;
         let generation = self.refresh_generation;
         self.clipboard_generation = Some(generation);
         self.spawn_busy_worker(context, move |_, _| {
@@ -415,6 +420,7 @@ impl OnomeditApp {
         context: &egui::Context,
         baseline_raw_paths: Option<Vec<PathBuf>>,
     ) {
+        self.close_at = None;
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         self.pending_add_status = None;
         if self.raw_paths.is_empty() {
@@ -487,6 +493,7 @@ impl OnomeditApp {
         if self.busy || self.clipboard_pending() {
             return;
         }
+        self.close_at = None;
         self.pending_add_status = None;
         if self.refresh_pending {
             self.refresh_paths();
@@ -518,6 +525,7 @@ impl OnomeditApp {
         if self.busy {
             return;
         }
+        self.close_at = None;
         self.pending_add_status = None;
         if paths.is_empty() {
             self.status = self.language().text("请先添加文件").to_owned();
@@ -578,11 +586,10 @@ impl OnomeditApp {
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect::<Vec<_>>(),
             );
-            let clipboard_text = clipboard::get_text();
             let pipeline =
-                RenamePipeline::new(settings.clone()).with_clipboard_text(clipboard_text);
+                RenamePipeline::new(settings.clone()).with_clipboard_loader(clipboard::get_text);
             let session = pipeline
-                .prepare(&path_strings)
+                .prepare_with_source(&path_strings, collection::PathSource::FileList)
                 .map_err(|error| translate_core_message(&error.to_string(), language))?;
             if session.items.len() != paths.len()
                 || session
@@ -634,6 +641,7 @@ impl OnomeditApp {
         if self.busy || self.clipboard_pending() {
             return;
         }
+        self.close_at = None;
         self.pending_add_status = None;
         let pending_refresh = self.refresh_pending;
         if pending_refresh {
@@ -754,11 +762,10 @@ impl OnomeditApp {
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect::<Vec<_>>(),
             );
-            let clipboard_text = clipboard::get_text();
             let pipeline =
-                RenamePipeline::new(settings.clone()).with_clipboard_text(clipboard_text);
+                RenamePipeline::new(settings.clone()).with_clipboard_loader(clipboard::get_text);
             let session = pipeline
-                .prepare(&paths)
+                .prepare_with_source(&paths, collection::PathSource::FileList)
                 .map_err(|error| translate_core_message(&error.to_string(), language))?;
             if settings.open_editor {
                 if settings.editor.trim().is_empty() {
@@ -888,9 +895,18 @@ impl OnomeditApp {
     }
 
     pub(crate) fn execute_confirmation(&mut self, context: &egui::Context) {
+        self.execute_confirmation_with_logger(context, RenameLogger::new(config::log_dir()));
+    }
+
+    pub(crate) fn execute_confirmation_with_logger(
+        &mut self,
+        context: &egui::Context,
+        logger: RenameLogger,
+    ) {
         if self.busy {
             return;
         }
+        self.close_at = None;
         let View::Confirm(confirmation) = &self.view else {
             return;
         };
@@ -915,11 +931,13 @@ impl OnomeditApp {
             total_rows,
             template_plan.is_some()
         );
+        self.pending_add_status = None;
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.refresh_pending = false;
         self.busy = true;
         let language = self.language();
         self.status = language.text("后台线程：正在执行重命名…").to_owned();
         self.spawn_busy_worker(context, move |_sender, _repaint| {
-            let logger = RenameLogger::new(config::log_dir());
             let result = if let Some(plan) = template_plan {
                 RenamePipeline::new(Config::default())
                     .execute_template_plan(&plan, &selected_indexes, Some(logger))
@@ -944,6 +962,7 @@ impl OnomeditApp {
         if self.busy {
             return;
         }
+        self.close_at = None;
         self.pending_add_status = None;
         let last_entries = logger.read_last();
         let history_entries = logger.read_history();
@@ -970,6 +989,7 @@ impl OnomeditApp {
     }
 
     pub(crate) fn restore_last_from(&mut self, logger: &RenameLogger) {
+        self.close_at = None;
         self.pending_add_status = None;
         match logger.snapshot(false) {
             Ok(snapshot) if snapshot.entries().is_empty() => {
@@ -994,6 +1014,7 @@ impl OnomeditApp {
 
     pub(crate) fn request_clear_history(&mut self) {
         if !self.busy {
+            self.close_at = None;
             onomedit_core::debug_event!("gui.history", "clear_request");
             self.pending_add_status = None;
             self.view = View::ClearHistoryConfirm;
@@ -1001,6 +1022,7 @@ impl OnomeditApp {
     }
 
     pub(crate) fn cancel_clear_history(&mut self) {
+        self.close_at = None;
         onomedit_core::debug_event!("gui.history", "clear_cancel");
         self.pending_add_status = None;
         self.view = View::Main;
@@ -1008,6 +1030,7 @@ impl OnomeditApp {
     }
 
     pub(crate) fn confirm_clear_history(&mut self, logger: &RenameLogger) {
+        self.close_at = None;
         self.pending_add_status = None;
         match logger.clear_history() {
             Ok(()) => {
@@ -1028,9 +1051,22 @@ impl OnomeditApp {
     }
 
     pub(crate) fn execute_restore(&mut self, context: &egui::Context, snapshot: RestoreSnapshot) {
+        self.execute_restore_with_logger(context, snapshot, RenameLogger::new(config::log_dir()));
+    }
+
+    pub(crate) fn execute_restore_with_logger(
+        &mut self,
+        context: &egui::Context,
+        snapshot: RestoreSnapshot,
+        logger: RenameLogger,
+    ) {
         if self.busy {
             return;
         }
+        self.close_at = None;
+        self.pending_add_status = None;
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.refresh_pending = false;
         onomedit_core::debug_event!(
             "gui.restore",
             "execute entries={}",
@@ -1040,7 +1076,6 @@ impl OnomeditApp {
         let language = self.language();
         self.status = language.text("后台线程：正在恢复上次重命名…").to_owned();
         self.spawn_busy_worker(context, move |_sender, _repaint| {
-            let logger = RenameLogger::new(config::log_dir());
             let result = restore_snapshot(&logger, &snapshot, None)
                 .map_err(|error| translate_core_message(&error.to_string(), language))?;
             Ok(WorkerEvent::Completed {
@@ -1063,6 +1098,7 @@ impl OnomeditApp {
         if self.busy {
             return;
         }
+        self.close_at = None;
         self.pending_add_status = None;
         let language = self.language();
         match config::try_load_from(config_path) {
@@ -1453,6 +1489,7 @@ impl OnomeditApp {
         if self.busy {
             return;
         }
+        self.close_at = None;
         self.pending_add_status = None;
         match config::try_load_from(path) {
             Ok(current) => {
@@ -1540,7 +1577,7 @@ impl OnomeditApp {
                         );
                         self.refresh_pending = false;
                         self.pending_add_status = None;
-                        self.show_failure(error);
+                        self.set_failure_notice(error);
                     } else {
                         onomedit_core::debug_event!(
                             "gui.refresh",
@@ -1646,16 +1683,20 @@ impl OnomeditApp {
         }
     }
 
-    pub(crate) fn show_failure(&mut self, error: String) {
-        self.busy = false;
-        self.close_at = None;
-        self.pending_add_status = None;
+    fn set_failure_notice(&mut self, error: String) {
         let localized = translate_core_message(&error, self.language());
         self.alert = Some(localized.clone());
         self.status = match self.language() {
             Language::ZhCn => format!("操作已中止: {localized}"),
             Language::EnUs => format!("Operation aborted: {localized}"),
         };
+    }
+
+    pub(crate) fn show_failure(&mut self, error: String) {
+        self.busy = false;
+        self.close_at = None;
+        self.pending_add_status = None;
+        self.set_failure_notice(error);
     }
 
     pub(crate) fn handle_close_request(&mut self, context: &egui::Context) {
@@ -1722,6 +1763,7 @@ impl OnomeditApp {
                                     )
                                     .clicked()
                                     {
+                                        self.close_at = None;
                                         self.window.resize(context, mini_view::FULL_DEFAULT_SIZE);
                                     }
 
@@ -1739,12 +1781,14 @@ impl OnomeditApp {
                                     )
                                     .clicked()
                                     {
+                                        self.close_at = None;
                                         self.theme_mode = self.theme_mode.toggled();
                                         context.request_repaint();
                                     }
 
                                     if !matches!(self.view, View::Main) {
                                         if ui.button(language.text("返回")).clicked() {
+                                            self.close_at = None;
                                             self.view = View::Main;
                                         }
                                     } else {
@@ -1770,6 +1814,7 @@ impl OnomeditApp {
                                                 .button(language.text("恢复标准窗口大小"))
                                                 .clicked()
                                             {
+                                                self.close_at = None;
                                                 self.window
                                                     .resize(context, mini_view::FULL_DEFAULT_SIZE);
                                                 ui.close();
@@ -1807,6 +1852,7 @@ impl OnomeditApp {
                                 && !is_main
                                 && !is_quick_edit
                             {
+                                self.close_at = None;
                                 self.view = View::Main;
                             }
                             if nav_tab(ui, palette, language.text("自动规则"), is_rules).clicked()
@@ -1843,6 +1889,7 @@ impl OnomeditApp {
                                     )
                                     .clicked()
                                     {
+                                        self.close_at = None;
                                         self.theme_mode = self.theme_mode.toggled();
                                         context.request_repaint();
                                     }
@@ -1857,6 +1904,7 @@ impl OnomeditApp {
                                     )
                                     .clicked()
                                     {
+                                        self.close_at = None;
                                         self.window.resize(context, mini_view::MINI_DEFAULT_SIZE);
                                     }
 
@@ -1953,10 +2001,13 @@ impl eframe::App for OnomeditApp {
         if self.busy || self.refresh_pending || self.clipboard_pending() {
             context.request_repaint_after(Duration::from_millis(100));
         }
-        if self
+        if self.busy {
+            self.close_at = None;
+        } else if self
             .close_at
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
+            self.close_at = None;
             onomedit_core::debug_event!("gui.lifecycle", "exit_after_triggered");
             context.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if let Some(deadline) = self.close_at {

@@ -138,19 +138,50 @@ impl<T: Into<PathBuf>> From<T> for PathItem {
     }
 }
 
+pub(crate) fn validate_unsanitized_target(raw: &str) -> std::io::Result<PathBuf> {
+    if raw.is_empty() || raw.ends_with(std::path::is_separator) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "目标文件名不能为空或指向目录",
+        ));
+    }
+    let tail = raw.rsplit(std::path::is_separator).next().unwrap_or("");
+    if tail.is_empty() || matches!(tail, "." | "..") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "目标文件名不能为空或指向目录",
+        ));
+    }
+    let path = Path::new(raw);
+    if path.file_name().is_none()
+        || !matches!(
+            path.components().next_back(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "目标文件名不能为空或指向目录",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        for component in path.components() {
+            if let std::path::Component::Normal(part) = component
+                && let Some(text) = part.to_str()
+            {
+                crate::safe_name::check_windows_component(text)?;
+            }
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
 pub(crate) fn join_name_target(dir: &Path, name: &str, sanitize: bool) -> std::io::Result<PathBuf> {
     if sanitize {
         Ok(dir.join(crate::safe_name::sanitize_non_empty(name, "_")))
-    } else if name.is_empty()
-        || matches!(name, "." | "..")
-        || name.ends_with(std::path::is_separator)
-    {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "目标文件名不能为空或指向目录",
-        ))
     } else {
-        Ok(dir.join(name))
+        Ok(dir.join(validate_unsanitized_target(name)?))
     }
 }
 

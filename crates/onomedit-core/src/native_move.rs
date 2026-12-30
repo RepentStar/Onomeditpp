@@ -84,7 +84,7 @@ pub(crate) fn identity(path: &Path, follow: bool) -> io::Result<Identity> {
     windows::flags(&mut options, follow);
     use std::os::windows::fs::OpenOptionsExt;
     options.access_mode(0);
-    let file = options.open(path)?;
+    let file = options.open(windows::extended_path(path)?)?;
     let info = windows::file_info(&file)?;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -375,19 +375,56 @@ mod windows {
         Ok(info.ReparseTag)
     }
 
-    pub(super) fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    pub(super) fn extended_path(path: &Path) -> io::Result<std::path::PathBuf> {
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "路径为空"));
+        }
         let path = std::path::absolute(path)?;
         let path = path
             .to_str()
             .ok_or_else(|| io::Error::other("路径无法编码为 UTF-8"))?;
         let path = path.replace('/', "\\");
-        let path = if path.starts_with(r"\\?\") {
+        let path = if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
             path
         } else if let Some(unc) = path.strip_prefix(r"\\") {
             format!(r"\\?\UNC\{unc}")
         } else {
             format!(r"\\?\{path}")
         };
-        Ok(path.encode_utf16().chain([0]).collect())
+        Ok(std::path::PathBuf::from(path))
+    }
+
+    pub(super) fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+        use std::os::windows::ffi::OsStrExt;
+        Ok(extended_path(path)?
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_identity_matches_rename_no_replace_for_long_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let mut dir = root.path().to_path_buf();
+        for segment in ["a".repeat(90), "b".repeat(90), "c".repeat(90)] {
+            dir = dir.join(segment);
+            std::fs::create_dir_all(windows::extended_path(&dir).unwrap()).unwrap();
+        }
+        let source = dir.join("source.txt");
+        let target = dir.join("target.txt");
+        assert!(source.to_string_lossy().len() > 260);
+        std::fs::write(windows::extended_path(&source).unwrap(), "payload").unwrap();
+
+        let before = identity(&source, false).unwrap();
+        rename_no_replace(&source, &target).unwrap();
+        let after = identity(&target, false).unwrap();
+        assert_eq!(before, after);
+        assert!(entry_identity(&source).unwrap().is_none());
     }
 }

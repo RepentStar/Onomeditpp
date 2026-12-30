@@ -681,3 +681,49 @@ fn urldecode_rejects_multibyte_and_plus_escapes_without_panicking() {
         "中 a"
     );
 }
+
+#[test]
+fn lazy_clipboard_loader_runs_zero_times_without_clipboard_and_once_across_batch() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (projects, _) = fixture_context();
+    let now = FixedOffset::east_opt(0)
+        .unwrap()
+        .with_ymd_and_hms(2026, 12, 14, 13, 5, 9)
+        .unwrap();
+
+    let unused_calls = Arc::new(AtomicUsize::new(0));
+    let unused_counter = Arc::clone(&unused_calls);
+    let unused_batch = BatchContext::with_clipboard_loader(now, move || {
+        unused_counter.fetch_add(1, Ordering::SeqCst);
+        Some("should-not-run".into())
+    });
+    let no_clip = compile_batch(&["${lower(stem)}".into(), "${upper(stem)}".into()]).unwrap();
+    assert_eq!(
+        no_clip
+            .evaluate(&projects, &unused_batch, &mut FixedRandom)
+            .unwrap(),
+        ["img-001", "IMG-002"]
+    );
+    assert_eq!(unused_calls.load(Ordering::SeqCst), 0);
+
+    let used_calls = Arc::new(AtomicUsize::new(0));
+    let used_counter = Arc::clone(&used_calls);
+    let used_batch = BatchContext::with_clipboard_loader(now, move || {
+        let n = used_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        Some(format!("clip-{n}"))
+    });
+    let with_clip = compile_batch(&[
+        "${clipboard()}-${clipboard()}".into(),
+        "${pad(clipboard(), width=8, fill=\"_\")}".into(),
+    ])
+    .unwrap();
+    assert_eq!(
+        with_clip
+            .evaluate(&projects, &used_batch, &mut FixedRandom)
+            .unwrap(),
+        ["clip-1-clip-1", "__clip-1"]
+    );
+    assert_eq!(used_calls.load(Ordering::SeqCst), 1);
+}

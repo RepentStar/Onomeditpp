@@ -59,22 +59,26 @@ struct UndoEntry {
 /// Return the original occurrences retained by an editor. Compare text exactly:
 /// Path equality normalizes spellings that must count as edits here.
 pub fn partial_indexes(pairs: &[(PathBuf, PathBuf)], lines: &[String]) -> io::Result<Vec<usize>> {
-    let mut available = std::collections::HashMap::<String, Vec<usize>>::new();
+    let mut available =
+        std::collections::HashMap::<String, std::collections::VecDeque<usize>>::new();
     for (index, (old, new)) in pairs.iter().enumerate() {
         available
             .entry(format!("{}{SEPARATOR}{}", old.display(), new.display()))
             .or_default()
-            .push(index);
+            .push_back(index);
     }
     lines
         .iter()
         .map(|line| {
-            available.get_mut(line).and_then(Vec::pop).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "部分恢复只能删除原始记录整行，已中止",
-                )
-            })
+            available
+                .get_mut(line)
+                .and_then(std::collections::VecDeque::pop_front)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "部分恢复只能删除原始记录整行，已中止",
+                    )
+                })
         })
         .collect()
 }
@@ -313,6 +317,14 @@ impl RenameLogger {
                 identities.extend(self.read_identities(&history)?.0);
                 entries.extend(history);
                 legacy_source = Some(LegacySource::History);
+            } else {
+                let last = parse_pairs_checked(last_bytes.as_deref().unwrap_or_default())?;
+                if !last.is_empty() {
+                    entry_refs.extend((0..last.len() as u64).map(SnapshotEntryRef::Legacy));
+                    identities.extend(self.read_identities(&last)?.0);
+                    entries.extend(last);
+                    legacy_source = Some(LegacySource::Last);
+                }
             }
         } else {
             if all_history {
@@ -1399,5 +1411,33 @@ mod tests {
             fs::hard_link(&external, logger.log_dir.join(name)).unwrap();
             assert!(logger.snapshot(true).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn partial_indexes_preserves_ascending_order_for_duplicate_lines() {
+        let pairs = vec![
+            (PathBuf::from("a.txt"), PathBuf::from("b.txt")),
+            (PathBuf::from("c.txt"), PathBuf::from("d.txt")),
+            (PathBuf::from("a.txt"), PathBuf::from("b.txt")),
+        ];
+        let lines = vec![
+            format!("a.txt{SEPARATOR}b.txt"),
+            format!("a.txt{SEPARATOR}b.txt"),
+        ];
+        assert_eq!(partial_indexes(&pairs, &lines).unwrap(), vec![0, 2]);
+    }
+
+    #[test]
+    fn snapshot_all_history_falls_back_to_last_log_when_history_is_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("logs"));
+        fs::create_dir_all(&logger.log_dir).unwrap();
+        fs::write(&logger.last_path, format!("a.txt{SEPARATOR}b.txt\n")).unwrap();
+
+        let snapshot = logger.snapshot(true).unwrap();
+        assert_eq!(
+            snapshot.entries(),
+            &[(PathBuf::from("a.txt"), PathBuf::from("b.txt"))]
+        );
     }
 }

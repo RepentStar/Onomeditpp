@@ -183,8 +183,28 @@ _onomedit() {
     local cmd="$words[cmd_idx]"
     local -a pos_words
     local i
+    local after_double_dash=0
     for (( i = cmd_idx + 1; i < CURRENT; i++ )); do
+        if (( after_double_dash )); then
+            pos_words+=("$words[i]")
+            continue
+        fi
+        if [[ "$words[i]" == "--" ]]; then
+            after_double_dash=1
+            continue
+        fi
         [[ "$words[i]" == "--debug" ]] && continue
+        if [[ "$cmd" == "preset" ]]; then
+            case "$words[i]" in
+                --favorites|--replace|--off|--yes|--favorite|--enabled-only|--overwrite|--preset=*|--description=*)
+                    continue
+                    ;;
+                --preset|--description)
+                    (( i++ ))
+                    continue
+                    ;;
+            esac
+        fi
         pos_words+=("$words[i]")
     done
 
@@ -289,10 +309,16 @@ _onomedit() {
             _arguments -s '--debug[启用调试日志]' '--all[恢复全部历史]' '--partial[编辑器筛选日志行]' '--yes[跳过恢复确认]'
             ;;
         history)
+            local -a history_actions
+            history_actions=(
+                'clear:清空历史'
+            )
             if [[ "${pos_words[1]}" == clear ]]; then
                 _arguments -s '--debug[启用调试日志]' '--yes[跳过清空确认]'
-            else
-                _arguments -s '--debug[启用调试日志]' '--all[查看全部历史]' '1:操作:(clear)'
+            elif [[ "$words[CURRENT]" == -* ]]; then
+                _arguments -s '--debug[启用调试日志]' '--all[查看全部历史]'
+            elif (( ${#pos_words} == 0 )); then
+                _describe -t actions 'history 操作' history_actions
             fi
             ;;
         config)
@@ -321,7 +347,11 @@ _onomedit() {
             fi
             ;;
         completion)
-            _arguments -s '--debug[启用调试日志]' '1:shell:(bash zsh pwsh fish psc)'
+            if [[ "$words[CURRENT]" == -* ]]; then
+                _arguments -s '--debug[启用调试日志]'
+            elif (( ${#pos_words} == 0 )); then
+                _values 'shell' bash zsh pwsh fish psc
+            fi
             ;;
         help)
             if [[ "$words[CURRENT]" == -* ]]; then
@@ -395,12 +425,12 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
         } elseif ($wordToComplete.StartsWith('-')) {
             $configCandidates = @('--debug')
         }
-        $configCandidates | Where-Object { $_ -like "$wordToComplete*" } |
+        $configCandidates | Where-Object { $_.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } |
             ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
         return
     }
     if (($cmd -eq 'rename' -or ($cmd -eq 'preset' -and $last -eq '--preset')) -and $valueMap.ContainsKey($last) -and -not $wordToComplete.StartsWith('-')) {
-        $valueMap[$last] | Where-Object { $_ -like "$wordToComplete*" } |
+        $valueMap[$last] | Where-Object { $_.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } |
             ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
         return
     }
@@ -453,7 +483,7 @@ Register-ArgumentCompleter -Native -CommandName onomedit, onomedit.exe, onomedit
         default   { $candidates = @() }
     }
 @@TWO_SPACES@@
-    $candidates | Where-Object { $_ -like "$wordToComplete*" } |
+    $candidates | Where-Object { $_.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } |
         ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
 }
 "#;
@@ -642,24 +672,24 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
     if ($cmd -eq 'config' -and $posArgs.Count -gt 0 -and $posArgs[0] -eq 'set') {
         if ($posArgs.Count -eq 1) {
             if ($wordToComplete.StartsWith('-')) {
-                @($debugOpt) | Where-Object { $_.name -like "$wordToComplete*" } |
+                @($debugOpt) | Where-Object { $_.name.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } |
                     ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.name, $_.name, 'ParameterValue', $_.tip) }
             } else {
-                '@@CONFIG_KEYS@@'.Split(' ') | Where-Object { $_ -like "$wordToComplete*" } |
+                '@@CONFIG_KEYS@@'.Split(' ') | Where-Object { $_.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } |
                     ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
             }
         } elseif ($posArgs.Count -eq 2 -and $posArgs[1] -eq 'language') {
             @(@{ name='zh-CN'; tip='简体中文' }, @{ name='en-US'; tip='English' }, $debugOpt) |
-                Where-Object { $_.name -like "$wordToComplete*" } |
+                Where-Object { $_.name.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } |
                 ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.name, $_.name, 'ParameterValue', $_.tip) }
         } elseif ($wordToComplete.StartsWith('-')) {
-            @($debugOpt) | Where-Object { $_.name -like "$wordToComplete*" } |
+            @($debugOpt) | Where-Object { $_.name.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } |
                 ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.name, $_.name, 'ParameterValue', $_.tip) }
         }
         return
     }
     if (($cmd -eq 'rename' -or ($cmd -eq 'preset' -and $last -eq '--preset')) -and $valueMap.ContainsKey($last) -and -not $wordToComplete.StartsWith('-')) {
-        $valueMap[$last] | Where-Object { $_.name -like "$wordToComplete*" } |
+        $valueMap[$last] | Where-Object { $_.name.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } |
             ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.name, $_.name, 'ParameterValue', $_.tip) }
         return
     }
@@ -749,7 +779,7 @@ Register-ArgumentCompleter -CommandName onomedit, onomedit.exe, onomedit-cli, on
         default      { $candidates = @() }
     }
 
-    $candidates | Where-Object { $_.name -like "$wordToComplete*" } |
+    $candidates | Where-Object { $_.name.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } |
         ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.name, $_.name, 'ParameterValue', $_.tip) }
 }
 "#;
@@ -873,6 +903,7 @@ const EN_REPLACEMENTS: &[(&str, &str)] = &[
     ("重置默认配置", "Reset configuration defaults"),
     ("onomedit 子命令", "onomedit commands"),
     ("config 操作", "config actions"),
+    ("history 操作", "history actions"),
     ("配置键", "config key"),
     ("简体中文", "Simplified Chinese"),
     ("语言", "language"),
@@ -1071,7 +1102,8 @@ mod tests {
                 "while (( cmd_idx < CURRENT )) && [[ \"$words[cmd_idx]\" == \"--debug\" ]]"
             )
         );
-        assert!(zsh.contains("1:操作:(clear)"));
+        assert!(zsh.contains("_describe -t actions 'history 操作' history_actions"));
+        assert!(zsh.contains("_values 'shell' bash zsh pwsh fish psc"));
         assert!(zsh.contains("--yes[跳过清空确认]"));
         assert!(zsh.contains("--debug[启用调试日志]"));
         assert!(zsh.contains("*--exclude="));
@@ -1157,6 +1189,41 @@ mod tests {
                 all_templates.contains(source),
                 "dead EN_REPLACEMENTS key not found in any template: {source}"
             );
+        }
+    }
+
+    #[test]
+    fn zsh_completion_handles_completion_history_and_preset_flags() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            let zsh = generate_for_language("zsh", language).unwrap();
+            assert!(!zsh.contains("'1:shell:(bash zsh pwsh fish psc)'"));
+            assert!(!zsh.contains("'1:操作:(clear)'"));
+            assert!(zsh.contains("_values 'shell' bash zsh pwsh fish psc"));
+            assert!(zsh.contains("history_actions=("));
+            assert!(zsh.contains("if [[ \"$cmd\" == \"preset\" ]]; then"));
+            assert!(zsh.contains(
+                "--favorites|--replace|--off|--yes|--favorite|--enabled-only|--overwrite|--preset=*|--description=*)"
+            ));
+            assert!(zsh.contains("--preset|--description)"));
+        }
+    }
+
+    #[test]
+    fn powershell_completions_use_literal_prefix_matching() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            for shell in ["pwsh", "psc"] {
+                let script = generate_for_language(shell, language).unwrap();
+                assert!(
+                    !script.contains("-like \"$wordToComplete*\""),
+                    "{shell} ({language:?}) still uses unescaped -like wildcard matching"
+                );
+                assert!(
+                    script.contains(
+                        ".StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase)"
+                    ),
+                    "{shell} ({language:?}) missing literal StartsWith prefix match"
+                );
+            }
         }
     }
 }

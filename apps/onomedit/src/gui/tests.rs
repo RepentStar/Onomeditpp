@@ -17,7 +17,7 @@ use onomedit_platform::editor;
 
 use crate::i18n::{ALL_LANGUAGES, Language};
 
-use super::settings_view::select_gui_editor_from_candidates;
+use super::settings_view::{format_editor_path, select_gui_editor_from_candidates};
 use super::state::{
     AddBaseline, ConfirmationState, MAX_RULES_UNDO_STEPS, Operation, PendingAddStatus,
     PresetFilter, QuickEditState, RulesDraft, SavePresetForm, SettingsDraft, View, WorkerEvent,
@@ -4176,4 +4176,364 @@ fn linux_file_dialog_dbus_diagnostics_handles_missing_and_present_session() {
         ),
         None
     );
+}
+
+fn wait_until_idle(app: &mut OnomeditApp) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.busy && Instant::now() < deadline {
+        app.receive_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.busy, "worker timed out: {}", app.status);
+}
+
+#[test]
+fn vanished_glob_like_selection_does_not_match_unrelated_files_in_gui_planning() {
+    let root = tempfile::tempdir().unwrap();
+    let vanished = root.path().join("photo[1].jpg");
+    let unrelated = root.path().join("photo1.jpg");
+    let kept = root.path().join("keep.txt");
+    fs::write(&vanished, "vanished").unwrap();
+    fs::write(&unrelated, "unrelated").unwrap();
+    fs::write(&kept, "kept").unwrap();
+    fs::remove_file(&vanished).unwrap();
+
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.config.exit_after = false;
+    app.config.apply_rules = true;
+    app.config.auto_rules = vec![Rule {
+        scope: PathType::Stem,
+        find: "photo".into(),
+        replace: "renamed".into(),
+        ..Default::default()
+    }];
+    app.busy = false;
+
+    // 1. start_plan with only vanished glob-like path must fail instead of matching photo1.jpg.
+    app.raw_paths = vec![vanished.clone()];
+    app.shown_paths = vec![vanished.clone()];
+    app.start_plan(&context, true, true);
+    wait_until_idle(&mut app);
+    assert!(app.alert.is_some());
+    assert!(matches!(app.view, View::Main));
+    assert!(unrelated.exists());
+    assert!(!root.path().join("renamed1.jpg").exists());
+
+    // 2. start_plan with vanished glob-like path alongside another file only plans the existing one.
+    app.alert = None;
+    app.raw_paths = vec![vanished.clone(), kept.clone()];
+    app.shown_paths = vec![vanished.clone(), kept.clone()];
+    app.start_plan(&context, true, true);
+    wait_for_worker(&mut app);
+    let View::Confirm(state) = &app.view else {
+        panic!("expected confirmation view: {}", app.status);
+    };
+    assert_eq!(state.rows.len(), 1);
+    assert_eq!(state.rows[0].pair.old, kept);
+
+    // 3. start_quick_edit_plan must also treat paths literally and never broaden photo[1].jpg.
+    app.view = View::Main;
+    app.alert = None;
+    app.start_quick_edit_plan(
+        &context,
+        vec![vanished],
+        PathType::Stem,
+        "renamed".into(),
+        true,
+    );
+    wait_until_idle(&mut app);
+    assert!(app.alert.is_some());
+    assert!(matches!(app.view, View::Main));
+    assert!(unrelated.exists());
+    assert!(!root.path().join("renamed1.jpg").exists());
+
+    app.join_all_workers();
+}
+
+#[test]
+fn refresh_failure_while_busy_preserves_busy_and_close_at() {
+    let mut app = test_app();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    app.busy = true;
+    app.refresh_generation = 9;
+    app.refresh_pending = true;
+    app.close_at = Some(deadline);
+    app.pending_add_status = Some(PendingAddStatus {
+        generation: 9,
+        baseline: AddBaseline::Shown(Vec::new()),
+    });
+
+    app.sender
+        .send(WorkerEvent::RefreshFailed {
+            generation: 9,
+            error: "refresh worker panic".into(),
+        })
+        .unwrap();
+    app.receive_events();
+
+    assert!(app.busy, "RefreshFailed must not clear busy state");
+    assert_eq!(app.close_at, Some(deadline));
+    assert!(!app.refresh_pending);
+    assert!(app.pending_add_status.is_none());
+    assert_eq!(app.alert.as_deref(), Some("refresh worker panic"));
+    assert!(app.status.contains("refresh worker panic"));
+    assert!(is_error_status(&app.status));
+}
+
+#[test]
+fn execute_confirmation_and_restore_invalidate_stale_refresh_events() {
+    let root = tempfile::tempdir().unwrap();
+    let logger = RenameLogger::new(root.path().join("logs"));
+    let old = root.path().join("a.txt");
+    let new = root.path().join("b.txt");
+    fs::write(&old, "payload").unwrap();
+
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.config.exit_after = false;
+    app.busy = false;
+    app.raw_paths = vec![old.clone()];
+    app.shown_paths = vec![old.clone()];
+    app.refresh_generation = 11;
+    app.refresh_pending = true;
+    app.view = View::Confirm(ConfirmationState::new(
+        vec![RenamePair::new(&old, &new)],
+        root.path(),
+        Config::default(),
+        false,
+        IdentitySnapshot::default(),
+        None,
+    ));
+
+    app.execute_confirmation_with_logger(&context, logger.clone());
+    assert!(app.busy);
+    assert!(!app.refresh_pending);
+    assert_eq!(app.refresh_generation, 12);
+    app.sender
+        .send(WorkerEvent::RefreshFailed {
+            generation: 11,
+            error: "stale refresh error".into(),
+        })
+        .unwrap();
+    wait_for_worker(&mut app);
+    assert!(!old.exists() && new.exists());
+    assert_eq!(app.shown_paths, vec![new.clone()]);
+
+    let snapshot = logger.snapshot(false).unwrap();
+    app.refresh_generation = 20;
+    app.refresh_pending = true;
+    app.execute_restore_with_logger(&context, snapshot, logger);
+    assert!(app.busy);
+    assert!(!app.refresh_pending);
+    assert_eq!(app.refresh_generation, 21);
+    app.sender
+        .send(WorkerEvent::RefreshFailed {
+            generation: 20,
+            error: "stale restore refresh error".into(),
+        })
+        .unwrap();
+    wait_for_worker(&mut app);
+    assert!(old.exists() && !new.exists());
+    assert_eq!(app.shown_paths, vec![old]);
+
+    app.join_all_workers();
+}
+
+#[test]
+fn format_editor_path_round_trips_special_characters_through_split_command() {
+    #[cfg(windows)]
+    {
+        let plain = r"C:\Tools\editor.exe";
+        assert_eq!(format_editor_path(Path::new(plain)), plain);
+        for raw in [
+            plain,
+            r"C:\Program Files\Notepad++\notepad++.exe",
+            r"C:\Users\O'Brien\Tools\notepad++.exe",
+            r"C:\Users\O'Brien\My Tools\notepad++.exe",
+        ] {
+            let formatted = format_editor_path(Path::new(raw));
+            assert_eq!(
+                editor::split_command(&formatted).unwrap(),
+                vec![raw.to_owned()],
+                "failed round-trip for {raw:?} -> {formatted:?}"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let plain = "/usr/bin/kate";
+        assert_eq!(format_editor_path(Path::new(plain)), plain);
+        for raw in [
+            plain,
+            "/opt/My Editor/bin/edit",
+            "/home/o'brien/bin/edit",
+            r#"/tmp/dir\sub/edit"#,
+            r#"/tmp/say"hi"/edit"#,
+            r#"/home/o'brien/a\b "c"/edit"#,
+            r#"/tmp/dir\"#,
+        ] {
+            let formatted = format_editor_path(Path::new(raw));
+            assert_eq!(
+                editor::split_command(&formatted).unwrap(),
+                vec![raw.to_owned()],
+                "failed round-trip for {raw:?} -> {formatted:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn followup_user_actions_clear_exit_after_timer() {
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.json");
+    let presets_path = root.path().join("rule_presets.json");
+    let logger = RenameLogger::new(root.path().join("logs"));
+    let file_a = root.path().join("a.txt");
+    let file_b = root.path().join("b.txt");
+    fs::write(&config_path, r#"{"editor":"notepad"}"#).unwrap();
+    fs::write(&file_a, "payload").unwrap();
+
+    let context = egui::Context::default();
+    let mut app = test_app();
+    app.config.exit_after = false;
+    app.config.apply_rules = true;
+    app.busy = false;
+    let arm = |app: &mut OnomeditApp| {
+        app.close_at = Some(Instant::now() + Duration::from_secs(60));
+    };
+
+    arm(&mut app);
+    app.open_settings(&config_path);
+    assert!(app.close_at.is_none());
+
+    arm(&mut app);
+    app.open_rules_with_presets(&config_path, &presets_path);
+    assert!(app.close_at.is_none());
+
+    arm(&mut app);
+    app.open_history_from(&logger);
+    assert!(app.close_at.is_none());
+
+    arm(&mut app);
+    app.restore_last_from(&logger);
+    assert!(app.close_at.is_none());
+
+    arm(&mut app);
+    app.request_clear_history();
+    assert!(app.close_at.is_none());
+
+    app.view = View::Main;
+    arm(&mut app);
+    app.add_paths_async(&context, [file_a.clone()]);
+    assert!(app.close_at.is_none());
+    wait_for_refresh(&mut app);
+
+    arm(&mut app);
+    app.open_quick_edit();
+    assert!(app.close_at.is_none());
+
+    arm(&mut app);
+    app.start_quick_edit_plan(
+        &context,
+        vec![file_a.clone()],
+        PathType::Stem,
+        "b".into(),
+        true,
+    );
+    assert!(app.close_at.is_none());
+    wait_for_worker(&mut app);
+
+    app.view = View::Main;
+    arm(&mut app);
+    app.start_plan(&context, true, true);
+    assert!(app.close_at.is_none());
+    wait_for_worker(&mut app);
+
+    app.view = View::Main;
+    arm(&mut app);
+    app.start_clipboard_read_with(&context, Vec::new);
+    assert!(app.close_at.is_none());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.clipboard_pending() && Instant::now() < deadline {
+        app.receive_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.clipboard_pending());
+
+    arm(&mut app);
+    app.clear_paths();
+    assert!(app.close_at.is_none());
+
+    app.view = View::Confirm(ConfirmationState::new(
+        vec![RenamePair::new(&file_a, &file_b)],
+        root.path(),
+        Config::default(),
+        false,
+        IdentitySnapshot::default(),
+        None,
+    ));
+    arm(&mut app);
+    app.execute_confirmation_with_logger(&context, logger.clone());
+    assert!(app.close_at.is_none());
+    wait_for_worker(&mut app);
+
+    let snapshot = logger.snapshot(false).unwrap();
+    arm(&mut app);
+    app.execute_restore_with_logger(&context, snapshot, logger);
+    assert!(app.close_at.is_none());
+    wait_for_worker(&mut app);
+
+    app.join_all_workers();
+}
+
+#[test]
+fn exit_after_update_clears_close_at_once_and_suppresses_close_while_busy() {
+    use eframe::App;
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, [800.0, 600.0].into());
+    let run_frame = |app: &mut OnomeditApp, context: &egui::Context, frame: &mut eframe::Frame| {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        context.run(input, |ctx| app.update(ctx, frame))
+    };
+
+    // 1. When busy, elapsed close_at is cleared without sending ViewportCommand::Close.
+    let context = egui::Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut app = test_app();
+    app.busy = true;
+    app.close_at = Some(Instant::now());
+    let output = run_frame(&mut app, &context, &mut frame);
+    assert!(app.close_at.is_none());
+    assert!(
+        !output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::Close))
+    );
+
+    // 2. When idle and elapsed, ViewportCommand::Close fires once and close_at is cleared.
+    app.busy = false;
+    app.close_at = Some(Instant::now());
+    let first = run_frame(&mut app, &context, &mut frame);
+    assert!(app.close_at.is_none());
+    let first_closes = first.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .iter()
+        .filter(|cmd| matches!(cmd, egui::ViewportCommand::Close))
+        .count();
+    assert_eq!(first_closes, 1);
+
+    let second = run_frame(&mut app, &context, &mut frame);
+    assert!(app.close_at.is_none());
+    let second_closes = second.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .iter()
+        .filter(|cmd| matches!(cmd, egui::ViewportCommand::Close))
+        .count();
+    assert_eq!(second_closes, 0);
 }

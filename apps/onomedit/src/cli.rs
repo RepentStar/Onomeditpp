@@ -490,10 +490,20 @@ fn run_entry(arguments: &[OsString], scan: &DebugScan, gui_available: bool) -> i
         Command::Rename(args) => command_rename(args, settings),
         Command::Preset { favorites, action } => command_preset(favorites, action),
         Command::Restore { all, partial, yes } => command_restore(all, partial, yes, &settings),
-        Command::History { all, action } => match action {
-            Some(HistoryAction::Clear { yes }) => command_history_clear(yes),
-            None => command_history(all),
-        },
+        Command::History { all, action } => {
+            if all && action.is_some() {
+                localized_error(&match current() {
+                    Language::ZhCn => "--all 不能与 history clear 同时使用",
+                    Language::EnUs => "--all cannot be used with history clear",
+                });
+                2
+            } else {
+                match action {
+                    Some(HistoryAction::Clear { yes }) => command_history_clear(yes),
+                    None => command_history(all),
+                }
+            }
+        }
         Command::Gui => {
             if gui_available {
                 launch_gui()
@@ -526,7 +536,12 @@ fn localize_parse_error(message: &str) -> String {
         return localize_parse_error_fragment(message);
     };
     let value_start = choice + "invalid choice: ".len();
-    let Some(quote) = message.as_bytes().get(value_start).copied() else {
+    let Some(quote) = message
+        .as_bytes()
+        .get(value_start)
+        .copied()
+        .filter(|&byte| matches!(byte, b'\'' | b'"'))
+    else {
         return localize_parse_error_fragment(message);
     };
     let mut escaped = false;
@@ -543,8 +558,9 @@ fn localize_parse_error(message: &str) -> String {
             }
             None
         });
-    let Some(value_end) = value_end.filter(|&end| message[end..].starts_with(" (choose from "))
-    else {
+    let Some(value_end) = value_end.filter(|&end| {
+        message.is_char_boundary(end) && message[end..].starts_with(" (choose from ")
+    }) else {
         return localize_parse_error_fragment(message);
     };
     format!(
@@ -720,19 +736,50 @@ fn compatible_parse_error(arguments: &[OsString]) -> Option<String> {
 
 fn compatible_config_parse_error(args: &[String]) -> Option<String> {
     match args.get(1).map(String::as_str) {
-        Some("set") => match args.len() {
-            2 => Some(format!(
-                "{CONFIG_SET_USAGE}\nonomedit config set: error: the following arguments are required: key, value"
-            )),
-            3 => Some(format!(
-                "{CONFIG_SET_USAGE}\nonomedit config set: error: the following arguments are required: value"
-            )),
-            5.. => root_unrecognized(args, 4),
-            _ => None,
-        },
-        Some("set-editor") if args.len() == 2 => Some(format!(
-            "{CONFIG_SET_EDITOR_USAGE}\nonomedit config set-editor: error: the following arguments are required: command"
-        )),
+        Some("set") => {
+            let mut positionals = 0usize;
+            let mut after_double_dash = false;
+            for (offset, token) in args[2..].iter().enumerate() {
+                if !after_double_dash {
+                    if token == "--" {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    let is_negative_value = positionals == 1
+                        && token.strip_prefix('-').is_some_and(|rest| {
+                            rest.as_bytes()
+                                .first()
+                                .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
+                                && rest.parse::<f64>().is_ok()
+                        });
+                    if token.starts_with('-') && token != "-" && !is_negative_value {
+                        return None;
+                    }
+                }
+                positionals += 1;
+                if positionals > 2 {
+                    return root_unrecognized(args, 2 + offset);
+                }
+            }
+            match positionals {
+                0 => Some(format!(
+                    "{CONFIG_SET_USAGE}\nonomedit config set: error: the following arguments are required: key, value"
+                )),
+                1 => Some(format!(
+                    "{CONFIG_SET_USAGE}\nonomedit config set: error: the following arguments are required: value"
+                )),
+                _ => None,
+            }
+        }
+        Some("set-editor") => {
+            if args.len() == 2 || (args.len() == 3 && args[2] == "--") {
+                Some(format!(
+                    "{CONFIG_SET_EDITOR_USAGE}\nonomedit config set-editor: error: the following arguments are required: command"
+                ))
+            } else {
+                None
+            }
+        }
         Some("reset") => root_unrecognized(args, 2),
         Some(action) => Some(format!(
             "{CONFIG_USAGE}\nonomedit config: error: argument <操作>: invalid choice: {} (choose from 'set', 'set-editor', 'reset')",
@@ -2323,9 +2370,8 @@ fn command_rename(args: RenameArgs, mut settings: Config) -> i32 {
         onomedit_core::debug_event!("cli.rename", "input_source=args paths={}", args.paths.len());
         (args.paths, collection::PathSource::Patterns)
     };
-    let clipboard_text = clipboard::get_text();
     let pipeline = RenamePipeline::new(settings.clone())
-        .with_clipboard_text(clipboard_text)
+        .with_clipboard_loader(clipboard::get_text)
         .with_recursive(args.recursive)
         .with_absolute(args.absolute);
     let outcome = (|| {
@@ -4285,5 +4331,54 @@ mod tests {
             missing_preset.contains("argument --preset: expected one argument"),
             "{missing_preset}"
         );
+    }
+
+    #[test]
+    fn localize_parse_error_handles_multibyte_utf8_without_panicking() {
+        let raw = "error: unexpected argument '--invalid choice: 中中' found";
+        let localized = localize_parse_error(raw);
+        assert!(localized.contains("中中"), "{localized}");
+        let fallback = localize_clap_fallback(raw);
+        assert!(fallback.contains("中中"), "{fallback}");
+    }
+
+    #[test]
+    fn compatible_config_parse_error_handles_set_editor_double_dash_and_set_flags() {
+        for raw in [
+            vec!["config", "set-editor", "--"],
+            vec!["--debug", "config", "set-editor", "--"],
+            vec!["config", "--debug", "set-editor", "--"],
+        ] {
+            let os_args: Vec<OsString> = raw.iter().map(OsString::from).collect();
+            let msg = compatible_parse_error(&os_args).unwrap_or_else(|| panic!("{raw:?}"));
+            assert!(
+                msg.contains("the following arguments are required: command"),
+                "{raw:?}: {msg}"
+            );
+            assert!(!msg.contains("invalid choice"), "{raw:?}: {msg}");
+        }
+
+        for raw in [
+            vec!["config", "set", "--bad"],
+            vec!["config", "set", "--bad", "k", "v"],
+            vec!["config", "set", "k", "--bad", "v"],
+            vec!["config", "set", "k", "v", "--bad"],
+        ] {
+            let os_args: Vec<OsString> = raw.iter().map(OsString::from).collect();
+            assert!(
+                compatible_parse_error(&os_args).is_none(),
+                "{raw:?} should fall back to clap"
+            );
+        }
+
+        let extra = compatible_parse_error(&[
+            OsString::from("config"),
+            OsString::from("set"),
+            OsString::from("editor"),
+            OsString::from("code"),
+            OsString::from("extra"),
+        ])
+        .unwrap();
+        assert!(extra.ends_with("unrecognized arguments: extra"), "{extra}");
     }
 }

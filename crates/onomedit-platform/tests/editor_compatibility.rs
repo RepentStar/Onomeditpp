@@ -696,12 +696,68 @@ fn windows_batch_metacharacters_in_paths_and_args_do_not_inject_commands() {
     let script = root.path().join("editor.cmd");
     fs::write(&script, "@echo off\r\necho saved>> \"%~2\"\r\n").unwrap();
 
-    // Pass an argument containing `&` and `"` attempting cmd injection, plus an `&` path.
-    let command = format!(
+    // 1. Arguments containing embedded `"` must be safely rejected before spawning cmd.exe.
+    let quoted_injection = format!(
         "{} 'safe\"&echo pwned>{}'",
         command_arg(&script.to_string_lossy()),
         sentinel.display()
     );
+    let rejected = onomedit_platform::editor::launch_and_wait(
+        &quoted_injection,
+        &edit_path,
+        before,
+        false,
+        Duration::from_secs(5),
+        |_| {},
+    );
+    assert!(
+        matches!(
+            rejected,
+            Err(onomedit_platform::editor::EditorError::Launch { ref source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidInput
+        ),
+        "expected InvalidInput launch rejection for embedded quote, got: {rejected:?}"
+    );
+    assert!(!sentinel.exists(), "cmd metacharacter injection occurred!");
+    assert_eq!(fs::read_to_string(&edit_path).unwrap(), "line1\n");
+
+    // 2. Arguments and paths containing `& | < > ^ ( ) %` without `"` still execute safely.
+    let safe_meta_command = format!(
+        "{} 'safe&|<>^()%TEMP%echo pwned>{}'",
+        command_arg(&script.to_string_lossy()),
+        sentinel.display()
+    );
+    onomedit_platform::editor::launch_and_wait(
+        &safe_meta_command,
+        &edit_path,
+        before,
+        false,
+        Duration::from_secs(5),
+        |_| {},
+    )
+    .expect("batch editor with cmd metacharacters (without quotes) should succeed safely");
+
+    assert!(!sentinel.exists(), "cmd metacharacter injection occurred!");
+    assert!(fs::read_to_string(&edit_path).unwrap().contains("saved"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_batch_editor_with_forward_slash_path_launches_successfully() {
+    let root = tempfile::tempdir().unwrap();
+    let tools_dir = root.path().join("editor tools");
+    fs::create_dir_all(&tools_dir).unwrap();
+    let script = tools_dir.join("forward_editor.cmd");
+    fs::write(&script, "@echo off\r\necho saved>> \"%~1\"\r\n").unwrap();
+
+    let edit_path = root.path().join("edit.txt");
+    fs::write(&edit_path, "line1\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&edit_path).unwrap();
+
+    let forward_slash_script = script.to_string_lossy().replace('\\', "/");
+    assert!(forward_slash_script.contains('/'));
+    let command = command_arg(&forward_slash_script);
+
     onomedit_platform::editor::launch_and_wait(
         &command,
         &edit_path,
@@ -710,9 +766,8 @@ fn windows_batch_metacharacters_in_paths_and_args_do_not_inject_commands() {
         Duration::from_secs(5),
         |_| {},
     )
-    .expect("batch editor with & in path and arg should succeed safely");
+    .expect("batch editor configured with forward slashes should succeed");
 
-    assert!(!sentinel.exists(), "cmd metacharacter injection occurred!");
     assert!(fs::read_to_string(&edit_path).unwrap().contains("saved"));
 }
 
@@ -809,5 +864,79 @@ fn launch_and_wait_emits_editor_events_into_debug_log() {
     assert!(
         content.contains("[platform.editor] wait status=exited_ok"),
         "missing exit completion event:\n{content}"
+    );
+}
+
+#[test]
+fn poll_save_waits_for_truncate_then_write_save_to_settle() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("truncate_save.txt");
+    fs::write(&path, "original\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&path).unwrap();
+    let command = format!("{} launcher", command_arg(&test_editor().to_string_lossy()));
+    let path_for_thread = path.clone();
+    let mut triggered = false;
+
+    onomedit_platform::editor::launch_and_wait(
+        &command,
+        &path,
+        before,
+        true,
+        Duration::from_secs(3),
+        |_| {
+            if !triggered {
+                triggered = true;
+                let target = path_for_thread.clone();
+                std::thread::spawn(move || {
+                    // Simulate a non-atomic editor that truncates to 0 bytes, pauses, then writes.
+                    fs::write(&target, "").unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                    fs::write(&target, "final saved content\n").unwrap();
+                });
+            }
+        },
+    )
+    .expect("poll_save should wait for truncate-then-write to settle");
+
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "final saved content\n",
+        "poll_save returned prematurely on the truncated 0-byte state"
+    );
+}
+
+#[test]
+fn foreground_terminal_editor_is_terminated_on_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let nvim_exe = root
+        .path()
+        .join(if cfg!(windows) { "nvim.exe" } else { "nvim" });
+    fs::copy(test_editor(), &nvim_exe).expect("copy fake editor as nvim");
+
+    let edit_path = root.path().join("edit.txt");
+    fs::write(&edit_path, "original\n").unwrap();
+    let before = onomedit_core::edit_file::signature(&edit_path).unwrap();
+
+    // `delay 0.6` sleeps 600ms before appending `\nsaved`. With a 150ms timeout,
+    // `launch_and_wait` must terminate the foreground nvim child before it writes.
+    let command = format!("{} delay 0.6", command_arg(&nvim_exe.to_string_lossy()));
+    let result = onomedit_platform::editor::launch_and_wait(
+        &command,
+        &edit_path,
+        before,
+        false,
+        Duration::from_millis(150),
+        |_| {},
+    );
+    assert!(
+        matches!(result, Err(onomedit_platform::editor::EditorError::Timeout)),
+        "expected Timeout, got: {result:?}"
+    );
+
+    std::thread::sleep(Duration::from_millis(650));
+    assert_eq!(
+        fs::read_to_string(&edit_path).unwrap(),
+        "original\n",
+        "foreground nvim child was not terminated on timeout"
     );
 }

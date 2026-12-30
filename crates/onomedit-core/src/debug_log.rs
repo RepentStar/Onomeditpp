@@ -295,7 +295,7 @@ fn open_debug_file(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     #[cfg(windows)]
     {
@@ -650,5 +650,24 @@ mod tests {
                 "expected debug.log to contain {needle:?}, got:\n{content}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_debug_log_has_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = TEST_SESSION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("debug.log");
+
+        let guard = start_session(test_options(Some(log_path.clone())));
+        assert!(guard.file_init_error().is_none());
+        drop(guard);
+
+        let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

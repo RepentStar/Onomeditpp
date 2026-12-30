@@ -319,7 +319,9 @@ fn adapt_named_conditionals(pattern: &str) -> String {
 fn adapt_python_pattern(pattern: &str) -> String {
     // fancy-regex 无法关闭 Unicode，因此需展开 Python `(?a)` 的简写类和单词边界。
     let Some((flags, remainder)) = global_flags(pattern) else {
-        return adapt_fragment(pattern, false, false, false, false).0;
+        let mut output = String::with_capacity(pattern.len());
+        adapt_fragment(pattern, false, false, false, &mut output);
+        return output;
     };
     if invalid_python_flags(flags) {
         return pattern.into();
@@ -327,15 +329,22 @@ fn adapt_python_pattern(pattern: &str) -> String {
     let ascii_mode = flags.contains('a');
     let ignore_case = flags.contains('i');
     let verbose_mode = flags.contains('x');
-    let rust_flags: String = flags
-        .chars()
-        .filter(|flag| !matches!(flag, 'a' | 'u'))
-        .collect();
     let mut output = String::with_capacity(pattern.len());
-    if !rust_flags.is_empty() {
-        output.push_str(&format!("(?{rust_flags})"));
+    let has_rust_flags = flags.chars().any(|flag| !matches!(flag, 'a' | 'u'));
+    if has_rust_flags {
+        output.push_str("(?");
+        for flag in flags.chars().filter(|flag| !matches!(flag, 'a' | 'u')) {
+            output.push(flag);
+        }
+        output.push(')');
     }
-    output.push_str(&adapt_fragment(remainder, ascii_mode, ignore_case, verbose_mode, false).0);
+    adapt_fragment(
+        remainder,
+        ascii_mode,
+        ignore_case,
+        verbose_mode,
+        &mut output,
+    );
     output
 }
 
@@ -355,16 +364,15 @@ fn invalid_python_flags(flags: &str) -> bool {
 
 fn adapt_fragment(
     pattern: &str,
-    ascii_mode: bool,
-    ignore_case: bool,
-    verbose_mode: bool,
-    stop_at_close: bool,
-) -> (String, usize) {
+    mut ascii_mode: bool,
+    mut ignore_case: bool,
+    mut verbose_mode: bool,
+    output: &mut String,
+) {
     const WORD_BOUNDARY: &str =
         "(?-i:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))";
     const NON_WORD_BOUNDARY: &str = "(?-i:(?:(?=[\\s\\S])|(?<=[\\s\\S]))(?:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_])))";
-    let mut output = String::with_capacity(pattern.len());
-    let mut ordinary_depth: usize = 0;
+    let mut flag_stack: Vec<(bool, bool, bool)> = Vec::new();
     let mut index = 0;
     while index < pattern.len() {
         let ch = pattern[index..]
@@ -383,7 +391,7 @@ fn adapt_fragment(
         if ch == '[' {
             let Some(class_end) = character_class_end(&pattern[index..]) else {
                 output.push_str(&pattern[index..]);
-                return (output, pattern.len());
+                break;
             };
             let class = &pattern[index..index + class_end];
             if ascii_mode {
@@ -400,7 +408,7 @@ fn adapt_fragment(
             if pattern[index..].starts_with("(?#") {
                 let Some(comment_end) = pattern[index + 3..].find(')') else {
                     output.push_str(&pattern[index..]);
-                    return (output, pattern.len());
+                    break;
                 };
                 output.push_str("(?:)");
                 index += 3 + comment_end + 1;
@@ -409,18 +417,18 @@ fn adapt_fragment(
             if pattern[index..].starts_with("(?P<") {
                 let Some(name_end) = pattern[index + 4..].find('>') else {
                     output.push_str(&pattern[index..]);
-                    return (output, pattern.len());
+                    break;
                 };
                 let header_end = index + 4 + name_end + 1;
                 output.push_str(&pattern[index..header_end]);
-                ordinary_depth += 1;
+                flag_stack.push((ascii_mode, ignore_case, verbose_mode));
                 index = header_end;
                 continue;
             }
             if pattern[index..].starts_with("(?P=") {
                 let Some(backref_end) = pattern[index + 4..].find(')') else {
                     output.push_str(&pattern[index..]);
-                    return (output, pattern.len());
+                    break;
                 };
                 let group_end = index + 4 + backref_end + 1;
                 output.push_str(&pattern[index..group_end]);
@@ -455,42 +463,33 @@ fn adapt_fragment(
                 } else {
                     ignore_case
                 };
-                let rust_flags: String = if invalid {
-                    flags.into()
-                } else {
-                    flags
-                        .chars()
-                        .filter(|flag| !matches!(flag, 'a' | 'u'))
-                        .collect()
-                };
                 output.push_str("(?");
-                output.push_str(&rust_flags);
-                output.push(':');
-                let (body, body_end) = adapt_fragment(
-                    &pattern[body_start..],
-                    inner_ascii,
-                    inner_ignore_case,
-                    inner_verbose,
-                    true,
-                );
-                output.push_str(&body);
-                if body_end == pattern[body_start..].len() {
-                    return (output, pattern.len());
+                if invalid {
+                    output.push_str(flags);
+                } else {
+                    for flag in flags.chars().filter(|flag| !matches!(flag, 'a' | 'u')) {
+                        output.push(flag);
+                    }
                 }
-                output.push(')');
-                index = body_start + body_end + 1;
+                output.push(':');
+                flag_stack.push((ascii_mode, ignore_case, verbose_mode));
+                ascii_mode = inner_ascii;
+                ignore_case = inner_ignore_case;
+                verbose_mode = inner_verbose;
+                index = body_start;
                 continue;
             }
-            ordinary_depth += 1;
+            flag_stack.push((ascii_mode, ignore_case, verbose_mode));
             output.push(ch);
             index += char_len;
             continue;
         }
         if ch == ')' {
-            if ordinary_depth == 0 && stop_at_close {
-                return (output, index);
+            if let Some((prev_ascii, prev_ignore_case, prev_verbose)) = flag_stack.pop() {
+                ascii_mode = prev_ascii;
+                ignore_case = prev_ignore_case;
+                verbose_mode = prev_verbose;
             }
-            ordinary_depth = ordinary_depth.saturating_sub(1);
             output.push(ch);
             index += char_len;
             continue;
@@ -499,7 +498,7 @@ fn adapt_fragment(
             let escaped_start = index + char_len;
             let Some(escaped) = pattern[escaped_start..].chars().next() else {
                 output.push(ch);
-                return (output, pattern.len());
+                break;
             };
             let replacement = if ascii_mode {
                 match escaped {
@@ -546,7 +545,6 @@ fn adapt_fragment(
         }
         index += char_len;
     }
-    (output, pattern.len())
 }
 
 fn scoped_flags(pattern: &str, start: usize) -> Option<(usize, &str)> {
@@ -1148,5 +1146,15 @@ mod tests {
             };
             assert_eq!(apply(input, &rule), expected, "{find} on {input}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_scoped_flags_do_not_overflow_stack_or_blow_up_memory() {
+        let deep = "(?i:".repeat(10_000);
+        assert!(!is_valid_regex(&deep));
+        assert!(compile_python_regex(&deep).is_none());
+
+        let adapted = adapt_python_pattern(&deep);
+        assert_eq!(adapted.len(), deep.len());
     }
 }

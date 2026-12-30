@@ -753,15 +753,11 @@ fn translate_core_line_en(line: &str) -> String {
     if let Some(rest) = line.strip_prefix("第 ")
         && let Some((row, rest)) = rest.split_once(" 行: ")
     {
-        if let Some((paths, reason)) = rest.rsplit_once(": ")
-            && let Some((old, new)) = paths.split_once(" -> ")
-        {
-            return Language::EnUs
-                .text("第 {line} 行: {old} -> {new}: {reason}")
-                .replace("{line}", row)
-                .replace("{old}", old)
-                .replace("{new}", new)
-                .replace("{reason}", &translate_core_line_en(reason));
+        if let Some((old, new, reason)) = split_row_pair_error(rest) {
+            return format!(
+                "Line {row}: {old} -> {new}: {}",
+                translate_core_line_en(reason)
+            );
         }
         return format!("Line {row}: {}", translate_core_line_en(rest));
     }
@@ -932,6 +928,23 @@ fn translate_core_line_en(line: &str) -> String {
     line.to_owned()
 }
 
+fn split_row_pair_error(rest: &str) -> Option<(&str, &str, &str)> {
+    if let Some(after_open) = rest.strip_prefix('"') {
+        let (old_body, after_arrow) = after_open.split_once("\" -> \"")?;
+        let old_end = 1 + old_body.len() + 1;
+        let new_start = old_end + " -> ".len();
+        let (new_body, reason) = after_arrow.split_once("\": ")?;
+        let new_end = new_start + 1 + new_body.len() + 1;
+        return Some((&rest[..old_end], &rest[new_start..new_end], reason));
+    }
+    let (old, after_arrow) = rest.split_once(" -> ")?;
+    if old.contains(": ") {
+        return None;
+    }
+    let (new, reason) = after_arrow.split_once(": ")?;
+    Some((old, new, reason))
+}
+
 pub const ALL_LANGUAGES: [Language; 2] = [Language::ZhCn, Language::EnUs];
 
 pub fn set_current(language: Language) {
@@ -1099,5 +1112,53 @@ mod tests {
             translate_core_message("第 2 条规则无效: 未知规则种类: bogus", Language::EnUs),
             "Rule #2 is invalid: Unknown rule kind: bogus"
         );
+    }
+
+    #[test]
+    fn translate_core_message_localizes_row_errors_when_reason_contains_colon_space() {
+        let cases = [
+            (
+                r#"第 1 行: "C:\a" -> "C:\b": 源目录项已变化或不存在: "C:\a""#,
+                r#"Line 1: "C:\a" -> "C:\b": Source entry changed or does not exist: "C:\a""#,
+            ),
+            (
+                r#"第 1 行: "C:\a" -> "": 源目录项已变化或不存在: "C:\a""#,
+                r#"Line 1: "C:\a" -> "": Source entry changed or does not exist: "C:\a""#,
+            ),
+            (
+                r#"第 1 行: "C:\a" -> "C:\dir\": 源目录项已变化或不存在: "C:\a""#,
+                r#"Line 1: "C:\a" -> "C:\dir\": Source entry changed or does not exist: "C:\a""#,
+            ),
+            (
+                r#"第 2 行: C:\a -> C:\b: 父目录已变化: C:\x"#,
+                r#"Line 2: C:\a -> C:\b: Parent directory changed: C:\x"#,
+            ),
+            (
+                r#"第 3 行: 源目录项已变化或不存在: "C:\a""#,
+                r#"Line 3: Source entry changed or does not exist: "C:\a""#,
+            ),
+            (
+                r#"第 1 行: "/tmp/a -> b: c" -> "/tmp/d": 源目录项已变化或不存在: "/tmp/a -> b: c""#,
+                r#"Line 1: "/tmp/a -> b: c" -> "/tmp/d": Source entry changed or does not exist: "/tmp/a -> b: c""#,
+            ),
+            (
+                r#"第 3 行: 源目录项已变化或不存在: "/tmp/a -> b: c""#,
+                r#"Line 3: Source entry changed or does not exist: "/tmp/a -> b: c""#,
+            ),
+            (
+                r#"第 4 行: "C:\dir\{new}.txt" -> "C:\dir\{reason}.txt": 父目录已变化: "C:\x""#,
+                r#"Line 4: "C:\dir\{new}.txt" -> "C:\dir\{reason}.txt": Parent directory changed: "C:\x""#,
+            ),
+        ];
+        for (input, expected) in cases {
+            let translated = translate_core_message(input, Language::EnUs);
+            assert_eq!(translated, expected, "{input}");
+            assert!(
+                !translated
+                    .chars()
+                    .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)),
+                "CJK leaked into en-US translation: {translated}"
+            );
+        }
     }
 }

@@ -416,3 +416,46 @@ fn absolute_preflight_rejects_cross_filesystem_moves() {
     assert!(!logger.log_dir.exists());
     assert_eq!(fs::read_to_string(&source).unwrap(), "payload");
 }
+
+#[test]
+fn absolute_rejects_redirected_log_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_log_dir = dir.path().join("real-log");
+    let link_log_dir = dir.path().join("link-log");
+    fs::create_dir(&real_log_dir).unwrap();
+
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link_log_dir.to_str().unwrap(),
+                real_log_dir.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&real_log_dir, &link_log_dir).unwrap();
+    }
+
+    let source = dir.path().join("source.txt");
+    let target = dir.path().join("target.txt");
+    fs::write(&source, "payload").unwrap();
+    let logger = RenameLogger::new(&link_log_dir);
+
+    for dry_run in [true, false] {
+        let error = edit(&pipeline(), &[&source], &[&target], dry_run, &logger).unwrap_err();
+        assert!(
+            error.to_string().contains("符号链接") || error.to_string().contains("重解析点"),
+            "unexpected error for dry_run={dry_run}: {error}"
+        );
+        assert!(source.exists());
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(&real_log_dir).unwrap().count(), 0);
+    }
+}
