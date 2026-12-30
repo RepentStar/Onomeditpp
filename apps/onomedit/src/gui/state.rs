@@ -379,7 +379,10 @@ pub(crate) struct RulesDraft {
     pub(crate) preset_store: PresetStore,
     pub(crate) presets_path: PathBuf,
     pub(crate) has_previous_backup: bool,
+    pub(crate) options_open: bool,
     pub(crate) preset_panel_open: bool,
+    pub(crate) preview_open: Option<bool>,
+    pub(crate) expanded_rules: Vec<bool>,
     pub(crate) preset_filter: PresetFilter,
     pub(crate) save_preset_modal: Option<SavePresetForm>,
     pub(crate) confirm_delete_preset: Option<(String, String)>,
@@ -406,7 +409,10 @@ impl RulesDraft {
             preset_store,
             presets_path,
             has_previous_backup: false,
-            preset_panel_open: true,
+            options_open: false,
+            preset_panel_open: false,
+            preview_open: None,
+            expanded_rules: vec![false; config.auto_rules.len()],
             preset_filter: PresetFilter::All,
             save_preset_modal: None,
             confirm_delete_preset: None,
@@ -436,11 +442,16 @@ impl RulesDraft {
             return;
         }
         self.push_undo_snapshot();
+        if replace {
+            self.expanded_rules.clear();
+        }
+        self.expanded_rules.resize(next.len(), false);
         self.config.auto_rules = next;
     }
 
     pub(crate) fn undo_last_apply(&mut self) -> bool {
         if let Some(previous) = self.undo_stack.pop() {
+            self.expanded_rules = vec![false; previous.len()];
             self.config.auto_rules = previous;
             true
         } else {
@@ -454,6 +465,7 @@ impl RulesDraft {
         }
         self.push_undo_snapshot();
         self.config.auto_rules = self.initial_rules.clone();
+        self.expanded_rules = vec![false; self.initial_rules.len()];
         true
     }
 
@@ -463,6 +475,7 @@ impl RulesDraft {
         }
         self.push_undo_snapshot();
         self.config.auto_rules.clear();
+        self.expanded_rules.clear();
         true
     }
 

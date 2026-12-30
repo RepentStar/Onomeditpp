@@ -190,6 +190,7 @@ impl Language {
                 "Line count does not match file count; keep one line per item"
             }
             "自动规则管理" => "Automatic Rules",
+            "规则选项" => "Rule options",
             "保存规则" => "Save rules",
             "添加规则" => "Add rule",
             "规则未更改" => "Rules unchanged",

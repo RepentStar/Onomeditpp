@@ -2559,11 +2559,15 @@ fn apply_theme_syncs_native_viewport_title_bar_theme() {
 }
 
 fn render_empty_main(language: Language, screen: egui::Rect) -> egui::FullOutput {
-    use eframe::App;
-
     let mut app = test_app();
     app.busy = false;
     app.config.language = language.code().into();
+    render_app(&mut app, screen)
+}
+
+fn render_app(app: &mut OnomeditApp, screen: egui::Rect) -> egui::FullOutput {
+    use eframe::App;
+
     let context = egui::Context::default();
     let mut frame = eframe::Frame::_new_kittest();
     let mut render = || {
@@ -2798,9 +2802,7 @@ fn rules_for_drag(count: usize) -> OnomeditApp {
             ..Rule::default()
         })
         .collect();
-    let mut draft = RulesDraft::new(&app.config);
-    draft.preset_panel_open = false;
-    app.view = View::Rules(Box::new(draft));
+    app.view = View::Rules(Box::new(RulesDraft::new(&app.config)));
     app
 }
 
@@ -2840,6 +2842,329 @@ fn rule_list_bottom(ctx: &egui::Context, app: &mut OnomeditApp) -> f32 {
         .expect("first rule badge")
         .clip_rect
         .bottom()
+}
+
+fn click_rules_text(ctx: &egui::Context, app: &mut OnomeditApp, label: &str) {
+    let output = render_rules_frame(ctx, app, Default::default());
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            let egui::Shape::Text(text) = &shape.shape else {
+                return None;
+            };
+            let rect = text.visual_bounding_rect();
+            (text.galley.job.text.starts_with(label) && shape.clip_rect.contains(rect.center()))
+                .then_some(rect.center())
+        })
+        .unwrap_or_else(|| panic!("no visible {label}"));
+    for event in [
+        egui::Event::PointerMoved(pos),
+        rule_pointer(pos, true),
+        rule_pointer(pos, false),
+    ] {
+        render_rules_frame(
+            ctx,
+            app,
+            egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn compact_rules_panels_toggle_independently_without_changing_the_draft() {
+    for language in ALL_LANGUAGES {
+        let ctx = egui::Context::default();
+        super::theme::apply_theme(&ctx, ThemeMode::Light);
+        let mut app = rules_for_drag(3);
+        app.config.language = language.code().into();
+        // Space left in a mini window after the navigation and status bars.
+        let size = [340.0, 250.0];
+        let texts = render_rules_texts(&ctx, &mut app, size);
+        for label in ["添加规则", "保存规则", "预设库", "规则选项", "实时规则预览"]
+        {
+            assert!(
+                texts.iter().any(|t| t == language.text(label)),
+                "{label}: {texts:?}"
+            );
+        }
+        for label in ["常用预设", "撤销套用", "复制", "示例文件名"] {
+            assert!(!texts.iter().any(|t| t == language.text(label)));
+        }
+        assert!(texts.iter().any(|t| t == "#1"));
+        for label in ["预设库", "规则选项"] {
+            click_rules_text(&ctx, &mut app, language.text(label));
+        }
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules")
+        };
+        assert!(draft.options_open && draft.preset_panel_open);
+        for label in ["规则选项", "预设库", "实时规则预览"] {
+            click_rules_text(&ctx, &mut app, language.text(label));
+        }
+        let texts = render_rules_texts(&ctx, &mut app, size);
+        assert!(
+            texts.iter().any(|t| t == language.text("示例文件名")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == language.text("添加规则")));
+        click_rules_text(&ctx, &mut app, language.text("实时规则预览"));
+        render_rules_texts(&ctx, &mut app, size);
+        click_rules_text(&ctx, &mut app, "[name]");
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules")
+        };
+        assert_eq!(draft.expanded_rules, [true, false, false]);
+        assert_eq!(draft.config.auto_rules, app.config.auto_rules);
+        click_rules_text(&ctx, &mut app, "[name]");
+        click_rules_text(&ctx, &mut app, language.text("添加规则"));
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules")
+        };
+        assert_eq!(draft.expanded_rules, [false, false, false, true]);
+        assert_eq!(draft.config.auto_rules.last(), Some(&Rule::default()));
+        for _ in 0..30 {
+            render_rules_frame(&ctx, &mut app, Default::default());
+        }
+        let texts = render_rules_texts(&ctx, &mut app, size);
+        assert!(texts.iter().any(|t| t == "#4"));
+        assert!(texts.iter().any(|t| t == language.text("查找")));
+        let texts = render_rules_texts(&ctx, &mut app, [1020.0, 690.0]);
+        assert!(!texts.iter().any(|t| t == language.text("示例文件名")));
+    }
+}
+
+#[test]
+fn rule_delete_moves_between_header_and_editor_at_mini_thresholds() {
+    for language in ALL_LANGUAGES {
+        let ctx = egui::Context::default();
+        super::theme::apply_theme(&ctx, ThemeMode::Dark);
+        let mut app = rules_for_drag(2);
+        app.config.language = language.code().into();
+        let View::Rules(draft) = &mut app.view else {
+            panic!("expected rules")
+        };
+        draft.config.auto_rules[0].insert = "long rule ".repeat(40);
+        let delete = language.text("删除");
+        for size in [[759.0, 600.0], [1020.0, 519.0]] {
+            let texts = render_rules_texts(&ctx, &mut app, size);
+            assert!(!texts.iter().any(|t| t == delete));
+        }
+        click_rules_text(&ctx, &mut app, "[name]");
+        let texts = render_rules_texts(&ctx, &mut app, [1020.0, 519.0]);
+        assert_eq!(texts.iter().filter(|t| *t == delete).count(), 1);
+
+        for size in [[760.0, 520.0], [1280.0, 690.0]] {
+            let texts = render_rules_texts(&ctx, &mut app, size);
+            assert_eq!(texts.iter().filter(|t| *t == delete).count(), 2);
+            let output = render_rules_frame(&ctx, &mut app, Default::default());
+            let mut summaries = Vec::new();
+            let mut buttons = Vec::new();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    if t.galley.job.text == delete {
+                        buttons.push(t.visual_bounding_rect());
+                    } else if t.galley.job.text.starts_with("[name]") {
+                        summaries.push(t.visual_bounding_rect());
+                    }
+                }
+            }
+            assert_eq!(summaries.len(), 2);
+            for (summary, button) in summaries.iter().zip(buttons) {
+                assert!(summary.right() < button.left());
+                assert!((summary.center().y - button.center().y).abs() < 5.0);
+                assert!(button.right() > size[0] - 60.0 && button.right() < size[0]);
+            }
+        }
+        click_rules_text(&ctx, &mut app, "[name]");
+        click_rules_text(&ctx, &mut app, delete);
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules")
+        };
+        assert_eq!(draft.config.auto_rules, app.config.auto_rules[1..]);
+        assert_eq!(draft.expanded_rules, [false]);
+    }
+}
+
+#[test]
+fn preset_toolbar_and_cards_adapt_to_the_window_width() {
+    for language in ALL_LANGUAGES {
+        for (width, columns) in [(1280.0, 4), (1020.0, 3), (760.0, 2), (420.0, 1), (340.0, 1)] {
+            let mut app = rules_for_drag(2);
+            app.busy = false;
+            app.config.language = language.code().into();
+            let View::Rules(draft) = &mut app.view else {
+                panic!("expected rules")
+            };
+            draft.preset_panel_open = true;
+            draft.has_previous_backup = true;
+            let long = "Very long preset name 很长的自定义预设名称 ".repeat(10);
+            draft.preset_store.presets.push(presets::RulePreset {
+                id: "user.long".into(),
+                name: long.clone(),
+                description: String::new(),
+                favorite: true,
+                rules: vec![Rule::default()],
+            });
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 850.0));
+            let output = render_app(&mut app, screen);
+            let labels = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| {
+                        let egui::Shape::Text(t) = &shape.shape else {
+                            return None;
+                        };
+                        let rect = t.visual_bounding_rect();
+                        (t.galley.job.text == label && shape.clip_rect.contains(rect.center()))
+                            .then_some((rect, t.galley.elided))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for preset in presets::builtin_presets(language.code())
+                .iter()
+                .take(2 * columns - 1)
+            {
+                let cells = labels(&preset.name);
+                assert_eq!(cells.len(), 1, "missing {} at {width}", preset.name);
+                assert!(!cells[0].1, "truncated {} at {width}", preset.name);
+            }
+            let import = labels(language.text("导入…"))[0].0;
+            let export = labels(language.text("导出…"))[0].0;
+            assert!((import.center().y - export.center().y).abs() < 4.0);
+            assert!(import.right() < export.left() && export.right() < width);
+            if columns > 1 {
+                let filter = labels(language.text("我的预设"))[0].0;
+                assert!((filter.center().y - import.center().y).abs() < 4.0);
+                assert!(filter.right() < import.left());
+            }
+
+            let append = labels(language.text("追加"));
+            let replace = labels(language.text("替换"));
+            assert_eq!(
+                append.len(),
+                2 * columns,
+                "{language:?} {width}: {append:?}"
+            );
+            assert_eq!(replace.len(), append.len());
+            let (name, elided) = labels(&long)[0];
+            assert!(elided && name.bottom() < append[0].0.top());
+            assert!(name.left() < replace[0].0.left());
+            for col in 0..columns {
+                let top = append[col].0;
+                let bottom = append[col + columns].0;
+                assert!((top.left() - bottom.left()).abs() < 1.0);
+                assert!((top.top() - append[0].0.top()).abs() < 1.0);
+                assert!(top.bottom() < bottom.top());
+                assert!(top.right() < replace[col].0.left());
+                if col > 0 {
+                    assert!(replace[col - 1].0.right() < top.left());
+                    assert!(name.right() < top.left());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn expanded_rules_remain_reachable_below_presets_in_short_windows() {
+    for (language, size) in [
+        (Language::ZhCn, [340.0, 250.0]),
+        (Language::EnUs, [340.0, 250.0]),
+        (Language::EnUs, [760.0, 520.0]),
+    ] {
+        let ctx = egui::Context::default();
+        super::theme::apply_theme(&ctx, ThemeMode::Dark);
+        let mut app = rules_for_drag(2);
+        app.config.language = language.code().into();
+        let View::Rules(draft) = &mut app.view else {
+            panic!("expected rules")
+        };
+        draft.options_open = true;
+        draft.preset_panel_open = true;
+        draft.preview_open = Some(true);
+        draft.has_previous_backup = true;
+        draft.save_preset_modal = Some(SavePresetForm::default());
+        draft.preset_filter = PresetFilter::User;
+        draft.preset_store.presets.push(presets::RulePreset {
+            id: "user.test".into(),
+            name: "long preset ".repeat(15),
+            description: String::new(),
+            favorite: false,
+            rules: vec![Rule::default()],
+        });
+        draft.expanded_rules[1] = true;
+        draft.config.auto_rules[0].insert = "long summary ".repeat(20);
+        draft.config.auto_rules[1].kind = "replace_icase".into();
+        render_rules_texts(&ctx, &mut app, size);
+        let mut seen = HashSet::new();
+        for _ in 0..50 {
+            let output = render_rules_frame(
+                &ctx,
+                &mut app,
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(egui::pos2(12.0, 80.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -40.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+            let mut visible = Vec::new();
+            for shape in &output.shapes {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    continue;
+                };
+                let rect = text.visual_bounding_rect();
+                let label = &text.galley.job.text;
+                if !shape.clip_rect.contains(rect.center()) || text.galley.rows.len() > 1 {
+                    continue;
+                }
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= size[0],
+                    "{label} at {rect:?}"
+                );
+                for (other, bounds) in &visible {
+                    assert!(
+                        !rect.shrink(1.0).intersects(*bounds),
+                        "{label} at {rect:?} overlaps {other} at {bounds:?}"
+                    );
+                }
+                visible.push((label, rect));
+                seen.insert(label.clone());
+            }
+            assert!(
+                visible
+                    .iter()
+                    .any(|(label, _)| *label == language.text("实时规则预览"))
+            );
+        }
+        for label in [
+            "保存规则",
+            "存为预设",
+            "导入…",
+            "保存预设",
+            "追加",
+            "#1",
+            "#2",
+            "复制",
+            "查找",
+            "条件正则（可选）",
+        ] {
+            assert!(
+                seen.contains(language.text(label)),
+                "missing {label} at {size:?}: {seen:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2927,10 +3252,11 @@ fn holding_rule_handle_at_edge_without_moving_does_not_scroll() {
 fn rule_drag_scrolls_at_list_edge_in_both_layouts() {
     for width in [520.0, 900.0] {
         let ctx = egui::Context::default();
-        let mut app = rules_for_drag(12);
+        let mut app = rules_for_drag(20);
         render_rules_texts(&ctx, &mut app, [width, 720.0]);
         let first = rule_handle(&ctx, 0);
         let edge = egui::pos2(first.x, rule_list_bottom(&ctx, &mut app) - 8.0);
+        assert!(rule_handle(&ctx, 19).y > edge.y + 8.0);
         press_rule_handle(&ctx, &mut app, first);
         render_rules_frame(
             &ctx,
@@ -2969,7 +3295,7 @@ fn open_rules_loads_seven_builtins_without_creating_presets_file() {
             .all(|entry| entry.source == PresetSource::Builtin)
     );
     assert!(!draft.has_previous_backup);
-    assert!(draft.preset_panel_open);
+    assert!(!draft.preset_panel_open);
     assert_eq!(draft.preset_filter, PresetFilter::All);
     assert!(
         !presets_path.exists(),
@@ -3458,6 +3784,7 @@ fn rules_view_with_presets_forms_and_confirmations_renders_cleanly_in_both_langu
                     "live preview must never clip for {language:?} {size:?}: {texts:?}"
                 );
                 let is_compact = size[0] < 560.0 || size[1] < 460.0;
+                assert!(texts.iter().any(|t| t == language.text("重新加载预设库")));
                 if !is_compact {
                     assert!(
                         texts.iter().any(|t| t == language.text("另存副本")),
@@ -3518,7 +3845,7 @@ fn rules_view_with_presets_forms_and_confirmations_renders_cleanly_in_both_langu
                     let _ = render_rules_texts(&context, &mut app, size);
                 }
 
-                // 4. Notice bar remains visible even when preset library panel is collapsed
+                // 4. Success appears only in the bottom status bar with the library closed.
                 {
                     let View::Rules(draft) = &mut app.view else {
                         panic!("expected rules view");
@@ -3534,14 +3861,23 @@ fn rules_view_with_presets_forms_and_confirmations_renders_cleanly_in_both_langu
                         .any(|t| t == language.text("实时规则预览")),
                     "live preview must stay visible when preset panel is collapsed for {language:?} {size:?}"
                 );
-                if size[1] >= 420.0 {
-                    assert!(
-                        collapsed_texts
-                            .iter()
-                            .any(|t| t == language.text("已撤销上一次规则套用")),
-                        "notice bar must stay visible when preset panel is collapsed for {language:?} {size:?}"
-                    );
-                }
+                let notice = language.text("已撤销上一次规则套用");
+                assert!(!collapsed_texts.iter().any(|t| t == notice));
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+                let output = render_app(&mut app, screen);
+                let notices: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == notice => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(notices.len(), 1, "{language:?} {size:?}");
+                assert!(notices[0].top() > screen.bottom() - 34.0);
+                assert!(screen.contains_rect(notices[0]));
             }
         }
     }
