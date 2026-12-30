@@ -244,6 +244,7 @@ impl Language {
                 "Replace all lines with parent folder name plus original stem"
             }
             "启用或停用此规则" => "Enable or disable this rule",
+            "拖动调整规则顺序" => "Drag to reorder rules",
             "转换方式" => "Transform",
             "位置" => "Position",
             "仅当匹配此正则时生效…" => "Apply only when matching this regex…",

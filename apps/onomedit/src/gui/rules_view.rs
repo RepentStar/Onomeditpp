@@ -31,10 +31,92 @@ const SYNTHETIC_SAMPLES: [&str; 3] = [
 ];
 
 enum RuleListOp {
-    MoveUp(usize),
-    MoveDown(usize),
+    Move { from: usize, to: usize },
     Duplicate(usize),
     Delete(usize),
+}
+
+struct DraggedRule(usize);
+
+fn rule_drag_handle(ui: &mut egui::Ui, idx: usize, palette: &Palette, language: Language) {
+    let (_, rect) = ui.allocate_space(egui::vec2(22.0, ui.spacing().interact_size.y));
+    let handle = ui.interact(rect, egui::Id::new(("rule_drag", idx)), egui::Sense::drag());
+    if handle.drag_started_by(egui::PointerButton::Primary) {
+        egui::DragAndDrop::set_payload(ui.ctx(), DraggedRule(idx));
+    }
+    let color = if handle.hovered() || handle.dragged() {
+        palette.accent
+    } else {
+        palette.text_muted
+    };
+    for y in [-5.0, 0.0, 5.0] {
+        for x in [-2.5, 2.5] {
+            ui.painter()
+                .circle_filled(rect.center() + egui::vec2(x, y), 1.6, color);
+        }
+    }
+    handle
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text(language.text("拖动调整规则顺序"));
+}
+
+fn rule_drop(
+    ui: &egui::Ui,
+    cards: &[egui::Rect],
+    from: usize,
+    palette: &Palette,
+) -> Option<RuleListOp> {
+    let source = cards.get(from)?;
+    ui.painter().rect_stroke(
+        *source,
+        10,
+        Stroke::new(1.5_f32, palette.accent),
+        egui::StrokeKind::Inside,
+    );
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    let bounds = cards.first()?.union(*cards.last()?);
+    let pos = ui.input(|i| i.pointer.interact_pos())?;
+    if !ui.rect_contains_pointer(bounds.expand2(egui::vec2(0.0, 6.0))) {
+        return None;
+    }
+
+    // Use actual card heights: fields can wrap differently on narrow windows.
+    let slot = cards.partition_point(|card| card.center().y < pos.y);
+    let to = slot - usize::from(slot > from);
+    if ui.input(|i| i.pointer.primary_released()) {
+        return (from != to).then_some(RuleListOp::Move { from, to });
+    }
+
+    let clip = ui.clip_rect();
+    let edge = 32.0_f32.min(clip.height() / 3.0);
+    let scroll = if bounds.top() < clip.top() && pos.y < clip.top() + edge {
+        clip.top() + edge - pos.y
+    } else if bounds.bottom() > clip.bottom() && pos.y > clip.bottom() - edge {
+        clip.bottom() - edge - pos.y
+    } else {
+        0.0
+    };
+    // Sense::drag starts on press, even if the handle is already at the edge.
+    if scroll != 0.0
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        && origin.distance(pos) > 4.0
+    {
+        let dt = ui.input(|i| i.stable_dt.min(0.05));
+        ui.scroll_with_delta_animation(
+            egui::vec2(0.0, scroll * 16.0 * dt),
+            egui::style::ScrollAnimation::none(),
+        );
+    }
+    if from != to {
+        let y = match slot {
+            0 => bounds.top() - 2.0,
+            n if n == cards.len() => bounds.bottom() + 2.0,
+            n => (cards[n - 1].bottom() + cards[n].top()) / 2.0,
+        };
+        ui.painter()
+            .hline(bounds.x_range(), y, Stroke::new(3.0_f32, palette.accent));
+    }
+    None
 }
 
 enum PresetAction {
@@ -970,17 +1052,22 @@ impl OnomeditApp {
                         });
                     });
                 } else {
+                    let drag = egui::DragAndDrop::payload::<DraggedRule>(context);
+                    let mut cards = Vec::new();
                     for (idx, rule) in draft.config.auto_rules.iter_mut().enumerate() {
                         let frame = if rule.enabled {
                             theme::card_frame(palette)
                         } else {
                             theme::subtle_card_frame(palette)
                         };
-                        frame.show(ui, |ui| {
+                        let card = frame.show(ui, |ui| {
                             ui.push_id(idx, |ui| {
                                 // Rule header row
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
+                                    if total_rules > 1 {
+                                        rule_drag_handle(ui, idx, palette, language);
+                                    }
                                     ui.add(egui::Checkbox::without_text(&mut rule.enabled))
                                         .on_hover_text(language.text("启用或停用此规则"));
 
@@ -1037,21 +1124,6 @@ impl OnomeditApp {
                                             }
                                             if ui.button(language.text("复制")).clicked() {
                                                 list_op = Some(RuleListOp::Duplicate(idx));
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    idx + 1 < total_rules,
-                                                    egui::Button::new("↓"),
-                                                )
-                                                .clicked()
-                                            {
-                                                list_op = Some(RuleListOp::MoveDown(idx));
-                                            }
-                                            if ui
-                                                .add_enabled(idx > 0, egui::Button::new("↑"))
-                                                .clicked()
-                                            {
-                                                list_op = Some(RuleListOp::MoveUp(idx));
                                             }
                                         },
                                     );
@@ -1190,7 +1262,13 @@ impl OnomeditApp {
                                 });
                             });
                         });
+                        if drag.is_some() {
+                            cards.push(card.response.rect);
+                        }
                         ui.add_space(6.0);
+                    }
+                    if let Some(drag) = drag {
+                        list_op = rule_drop(ui, &cards, drag.0, palette);
                     }
                 }
             };
@@ -1223,11 +1301,9 @@ impl OnomeditApp {
 
         if let Some(op) = list_op {
             match op {
-                RuleListOp::MoveUp(idx) if idx > 0 => {
-                    draft.config.auto_rules.swap(idx - 1, idx);
-                }
-                RuleListOp::MoveDown(idx) if idx + 1 < draft.config.auto_rules.len() => {
-                    draft.config.auto_rules.swap(idx, idx + 1);
+                RuleListOp::Move { from, to } => {
+                    let rule = draft.config.auto_rules.remove(from);
+                    draft.config.auto_rules.insert(to, rule);
                 }
                 RuleListOp::Duplicate(idx) => {
                     let copy = draft.config.auto_rules[idx].clone();
@@ -1236,7 +1312,6 @@ impl OnomeditApp {
                 RuleListOp::Delete(idx) => {
                     draft.config.auto_rules.remove(idx);
                 }
-                _ => {}
             }
         }
 

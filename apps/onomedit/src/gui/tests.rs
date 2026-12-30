@@ -2750,12 +2750,24 @@ fn mini_viewport_threshold_and_mini_views_render_cleanly() {
 
 // --- Auto-Rules Presets & Favorites GUI tests ---
 
+fn render_rules_frame(
+    context: &egui::Context,
+    app: &mut OnomeditApp,
+    input: egui::RawInput,
+) -> egui::FullOutput {
+    let palette = app.palette();
+    context.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            app.show_rules(ctx, ui, &palette);
+        });
+    })
+}
+
 fn render_rules_texts(
     context: &egui::Context,
     app: &mut OnomeditApp,
     size: [f32; 2],
 ) -> Vec<String> {
-    let palette = app.palette();
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -2764,16 +2776,8 @@ fn render_rules_texts(
         ..Default::default()
     };
     // Run two frames so egui settles TopBottomPanel::bottom measured height on a fresh context.
-    let _ = context.run(input.clone(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            app.show_rules(ctx, ui, &palette);
-        });
-    });
-    let output = context.run(input, |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            app.show_rules(ctx, ui, &palette);
-        });
-    });
+    let _ = render_rules_frame(context, app, input.clone());
+    let output = render_rules_frame(context, app, input);
     output
         .shapes
         .iter()
@@ -2782,6 +2786,165 @@ fn render_rules_texts(
             _ => None,
         })
         .collect()
+}
+
+fn rules_for_drag(count: usize) -> OnomeditApp {
+    let mut app = test_app();
+    app.config.auto_rules = (0..count)
+        .map(|idx| Rule {
+            kind: "insert".into(),
+            insert: idx.to_string(),
+            enabled: idx != 1,
+            ..Rule::default()
+        })
+        .collect();
+    let mut draft = RulesDraft::new(&app.config);
+    draft.preset_panel_open = false;
+    app.view = View::Rules(Box::new(draft));
+    app
+}
+
+fn rule_handle(ctx: &egui::Context, idx: usize) -> egui::Pos2 {
+    ctx.read_response(egui::Id::new(("rule_drag", idx)))
+        .expect("rule drag handle")
+        .rect
+        .center()
+}
+
+fn rule_pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+fn press_rule_handle(ctx: &egui::Context, app: &mut OnomeditApp, pos: egui::Pos2) {
+    render_rules_frame(
+        ctx,
+        app,
+        egui::RawInput {
+            events: vec![egui::Event::PointerMoved(pos), rule_pointer(pos, true)],
+            ..Default::default()
+        },
+    );
+    assert!(egui::DragAndDrop::has_any_payload(ctx));
+}
+
+fn rule_list_bottom(ctx: &egui::Context, app: &mut OnomeditApp) -> f32 {
+    render_rules_frame(ctx, app, Default::default())
+        .shapes
+        .iter()
+        .find(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == "#1"))
+        .expect("first rule badge")
+        .clip_rect
+        .bottom()
+}
+
+#[test]
+fn rule_drag_moves_whole_rules_only_on_drop_and_updates_preview() {
+    let ctx = egui::Context::default();
+    let mut app = rules_for_drag(3);
+    let size = [900.0, 900.0];
+    let original = app.config.auto_rules.clone();
+    let texts = render_rules_texts(&ctx, &mut app, size);
+    assert!(texts.iter().any(|text| text == "20My Photo 01.JPG"));
+    let first = rule_handle(&ctx, 0);
+    let last = rule_handle(&ctx, 2);
+    let after_last = last + (last - first) * 0.25;
+    let frame = |app: &mut OnomeditApp, events| {
+        render_rules_frame(
+            &ctx,
+            app,
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+        );
+    };
+    let check = |app: &OnomeditApp, order: [usize; 3]| {
+        let View::Rules(draft) = &app.view else {
+            panic!("expected rules view")
+        };
+        assert_eq!(
+            draft.config.auto_rules,
+            order.map(|idx| original[idx].clone())
+        );
+        assert_eq!(app.config.auto_rules, original);
+    };
+
+    press_rule_handle(&ctx, &mut app, first);
+    frame(&mut app, vec![egui::Event::PointerMoved(after_last)]);
+    check(&app, [0, 1, 2]);
+    frame(&mut app, vec![rule_pointer(after_last, false)]);
+    check(&app, [1, 2, 0]);
+    let texts = render_rules_texts(&ctx, &mut app, size);
+    assert!(texts.iter().any(|text| text == "02My Photo 01.JPG"));
+
+    for (end, escape, expected) in [
+        (first, true, [1, 2, 0]),
+        (egui::pos2(2.0, 2.0), false, [1, 2, 0]),
+        (last, false, [1, 2, 0]),
+        (first, false, [0, 1, 2]),
+    ] {
+        press_rule_handle(&ctx, &mut app, last);
+        frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+        if escape {
+            frame(
+                &mut app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        frame(&mut app, vec![rule_pointer(end, false)]);
+        check(&app, expected);
+    }
+}
+
+#[test]
+fn holding_rule_handle_at_edge_without_moving_does_not_scroll() {
+    let ctx = egui::Context::default();
+    let mut app = rules_for_drag(12);
+    render_rules_texts(&ctx, &mut app, [900.0, 720.0]);
+    // Put a handle just inside the auto-scroll zone.
+    let height = 720.0 + rule_handle(&ctx, 3).y + 12.0 - rule_list_bottom(&ctx, &mut app);
+    render_rules_texts(&ctx, &mut app, [900.0, height]);
+    let start = rule_handle(&ctx, 3);
+    press_rule_handle(&ctx, &mut app, start);
+    for _ in 0..20 {
+        render_rules_frame(&ctx, &mut app, Default::default());
+    }
+    assert_eq!(rule_handle(&ctx, 3), start);
+}
+
+#[test]
+fn rule_drag_scrolls_at_list_edge_in_both_layouts() {
+    for width in [520.0, 900.0] {
+        let ctx = egui::Context::default();
+        let mut app = rules_for_drag(12);
+        render_rules_texts(&ctx, &mut app, [width, 720.0]);
+        let first = rule_handle(&ctx, 0);
+        let edge = egui::pos2(first.x, rule_list_bottom(&ctx, &mut app) - 8.0);
+        press_rule_handle(&ctx, &mut app, first);
+        render_rules_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(edge)],
+                ..Default::default()
+            },
+        );
+        for _ in 0..8 {
+            render_rules_frame(&ctx, &mut app, Default::default());
+        }
+        assert!(rule_handle(&ctx, 0).y < first.y - 10.0, "width {width}");
+    }
 }
 
 #[test]
