@@ -397,6 +397,7 @@ impl OnomeditApp {
                     ui.add_sized(
                         [180.0, 22.0],
                         egui::TextEdit::singleline(&mut self.list_search)
+                            .id(egui::Id::new("file_filter"))
                             .hint_text(language.text("筛选文件名…")),
                     );
                     draw_inline_icon(ui, Icon::Search, 14.0, palette.text_muted);

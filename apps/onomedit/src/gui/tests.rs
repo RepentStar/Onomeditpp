@@ -201,6 +201,138 @@ fn refresh_paths_filters_an_ignored_selected_folder_without_expansion() {
     }
 }
 
+fn exercise_filter(mut app: OnomeditApp, size: [f32; 2], hint: &str) -> HashSet<String> {
+    use eframe::App;
+
+    app.busy = false;
+    let ctx = egui::Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut render = |events| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.update(ctx, &mut frame))
+    };
+    render(vec![]);
+    let pos = render(vec![])
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == hint => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {hint}"));
+    render(vec![
+        egui::Event::PointerMoved(pos),
+        rule_pointer(pos, true),
+    ]);
+    render(vec![rule_pointer(pos, false)]);
+    let focus = ctx.memory(|m| m.focused()).expect("filter must have focus");
+    let backspace = egui::Event::Key {
+        key: egui::Key::Backspace,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for event in [
+        egui::Event::Text("z".into()),
+        backspace,
+        egui::Event::Text("a".into()),
+        egui::Event::Text("图".into()),
+    ] {
+        render(vec![event]);
+        render(vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focus), "{hint}");
+    }
+    let texts: HashSet<_> = render(vec![])
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.contains("a图"), "{hint}");
+    texts
+}
+
+#[test]
+fn history_filter_keeps_focus_and_matches_either_path() {
+    let mut app = test_app();
+    app.view = View::History(super::state::HistoryViewState {
+        last_entries: vec![
+            ("A图.jpg".into(), "first.jpg".into()),
+            ("second.jpg".into(), "a图.png".into()),
+            ("other.jpg".into(), "third.jpg".into()),
+        ],
+        history_entries: vec![],
+        show_all_history: false,
+        search: String::new(),
+    });
+    let texts = exercise_filter(app, [1020.0, 690.0], "筛选历史…");
+    assert!(texts.contains("first.jpg") && texts.contains("second.jpg"));
+    assert!(!texts.contains("third.jpg"));
+    assert!(!texts.contains("×"));
+}
+
+#[test]
+fn history_filter_and_actions_fit_narrow_windows() {
+    for language in ALL_LANGUAGES {
+        let mut app = test_app();
+        app.config.language = language.code().into();
+        app.busy = false;
+        app.view = View::History(super::state::HistoryViewState {
+            last_entries: vec![],
+            history_entries: vec![],
+            show_all_history: false,
+            search: String::new(),
+        });
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 440.0));
+        let output = render_app(&mut app, screen);
+        let label_rect = |label: &'static str| {
+            let rect = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == language.text(label) => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            assert!(screen.contains_rect(rect), "{label} clipped: {rect:?}");
+            rect
+        };
+        assert!(label_rect("恢复上次").top() > label_rect("重命名历史").bottom());
+        assert!(label_rect("筛选历史…").top() > label_rect("全部历史").bottom());
+    }
+}
+
+#[test]
+fn file_filter_keeps_focus() {
+    let mut app = test_app();
+    app.shown_paths.push("example.jpg".into());
+    exercise_filter(app, [1020.0, 690.0], "筛选文件名…");
+}
+
+#[test]
+fn mini_filter_keeps_focus() {
+    let mut app = test_app();
+    app.shown_paths.push("example.jpg".into());
+    exercise_filter(app, [400.0, 400.0], "筛选…");
+}
+
+#[test]
+fn plan_filter_keeps_focus() {
+    let (_root, app) = template_confirmation_fixture();
+    exercise_filter(app, [1020.0, 690.0], "筛选计划…");
+}
+
 #[test]
 fn cancelling_clear_history_confirmation_leaves_logger_state_untouched() {
     let root = tempfile::tempdir().unwrap();

@@ -38,6 +38,10 @@ impl OnomeditApp {
                 };
                 theme::badge(ui, &count_text, palette.accent, palette.accent_soft);
 
+                // Keep the three actions together, clear of the title and record count.
+                if ui.available_size_before_wrap().x < 280.0 {
+                    ui.end_row();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(language.text("返回")).clicked() {
                         back_requested = true;
@@ -91,16 +95,21 @@ impl OnomeditApp {
                         });
                     });
 
+                let filter_width = 200.0;
+                let icon_size = 14.0;
+                if ui.available_size_before_wrap().x
+                    < filter_width + icon_size + ui.spacing().item_spacing.x
+                {
+                    ui.end_row();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !state.search.is_empty() && ui.small_button("×").clicked() {
-                        state.search.clear();
-                    }
                     ui.add_sized(
-                        [200.0, 22.0],
+                        [filter_width, 22.0],
                         egui::TextEdit::singleline(&mut state.search)
+                            .id(egui::Id::new("history_filter"))
                             .hint_text(language.text("筛选历史…")),
                     );
-                    draw_inline_icon(ui, Icon::Search, 14.0, palette.text_muted);
+                    draw_inline_icon(ui, Icon::Search, icon_size, palette.text_muted);
                 });
             });
         });

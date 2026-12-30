@@ -132,6 +132,7 @@ impl OnomeditApp {
                     theme::badge(ui, &conflict_badge, palette.warning, palette.warning_soft);
                 }
 
+                let filter_id = egui::Id::new("plan_filter");
                 if ui.available_width() >= 360.0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !confirmation.search.is_empty() && ui.small_button("×").clicked() {
@@ -140,6 +141,7 @@ impl OnomeditApp {
                         ui.add_sized(
                             [170.0, 22.0],
                             egui::TextEdit::singleline(&mut confirmation.search)
+                                .id(filter_id)
                                 .hint_text(language.text("筛选计划…")),
                         );
                         draw_inline_icon(ui, Icon::Search, 14.0, palette.text_muted);
@@ -151,6 +153,7 @@ impl OnomeditApp {
                     ui.add_sized(
                         [120.0, 22.0],
                         egui::TextEdit::singleline(&mut confirmation.search)
+                            .id(filter_id)
                             .hint_text(language.text("筛选计划…")),
                     );
                     if !confirmation.search.is_empty() && ui.small_button("×").clicked() {
