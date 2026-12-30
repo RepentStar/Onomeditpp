@@ -70,12 +70,12 @@ impl OnomeditApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Quick gitignore indicator pill
-                    let gitignore_label = if self.config.respect_gitignore {
+                    let gitignore_label = if self.respect_gitignore {
                         language.text("Git 忽略：开")
                     } else {
                         language.text("Git 忽略：关")
                     };
-                    let (fg, bg) = if self.config.respect_gitignore {
+                    let (fg, bg) = if self.respect_gitignore {
                         (palette.accent, palette.accent_soft)
                     } else {
                         (palette.text_muted, palette.bg_elevated)
@@ -89,7 +89,7 @@ impl OnomeditApp {
                         .on_hover_text(language.text("点击切换本次会话的 .gitignore 过滤"))
                         .clicked()
                     {
-                        self.config.respect_gitignore = !self.config.respect_gitignore;
+                        self.respect_gitignore = !self.respect_gitignore;
                         self.start_refresh_paths(context);
                     }
                 });
@@ -181,24 +181,23 @@ impl OnomeditApp {
                 ui.separator();
 
                 ui.label(RichText::new(language.text("排序:")).color(palette.text_secondary));
-                let previous_sort = self.config.sort_by.clone();
+                let previous_sort = self.sort_by.clone();
                 egui::ComboBox::from_id_salt("main_sort_by")
                     .width(86.0)
-                    .selected_text(sort_label(language, &self.config.sort_by))
+                    .selected_text(sort_label(language, &self.sort_by))
                     .show_ui(ui, |ui| {
                         for value in collection::SORT_BY_CHOICES {
                             ui.selectable_value(
-                                &mut self.config.sort_by,
+                                &mut self.sort_by,
                                 value.to_owned(),
                                 sort_label(language, value),
                             );
                         }
                     });
-                if self.config.sort_by != previous_sort {
-                    self.config.legacy_values.remove("sort_by");
+                if self.sort_by != previous_sort {
                     self.start_refresh_paths(context);
                 }
-                let dir_label = if self.config.sort_reverse {
+                let dir_label = if self.sort_reverse {
                     language.text("降序")
                 } else {
                     language.text("升序")
@@ -208,7 +207,7 @@ impl OnomeditApp {
                     .on_hover_text(language.text("切换正序 / 倒序"))
                     .clicked()
                 {
-                    self.config.sort_reverse = !self.config.sort_reverse;
+                    self.sort_reverse = !self.sort_reverse;
                     self.start_refresh_paths(context);
                 }
             });

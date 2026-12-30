@@ -98,6 +98,9 @@ pub(crate) struct OnomeditApp {
     pub(crate) path_type: PathType,
     pub(crate) expand_subdirs: bool,
     pub(crate) depth: i32,
+    pub(crate) respect_gitignore: bool,
+    pub(crate) sort_by: String,
+    pub(crate) sort_reverse: bool,
     pub(crate) list_search: String,
     pub(crate) status: String,
     pub(crate) busy: bool,
@@ -149,6 +152,9 @@ impl OnomeditApp {
             path_type: config.path_type,
             expand_subdirs: config.expand_subdirs,
             depth: config.subdirs_depth,
+            respect_gitignore: config.respect_gitignore,
+            sort_by: config.sort_by.clone(),
+            sort_reverse: config.sort_reverse,
             config,
             raw_paths: Vec::new(),
             shown_paths: Vec::new(),
@@ -396,10 +402,10 @@ impl OnomeditApp {
             baseline_raw_paths: None,
             expand_subdirs: self.expand_subdirs,
             depth: self.depth,
-            respect_gitignore: self.config.respect_gitignore,
+            respect_gitignore: self.respect_gitignore,
             exclude: self.config.exclude.clone(),
-            sort_by: self.config.sort_by.clone(),
-            sort_reverse: self.config.sort_reverse,
+            sort_by: self.sort_by.clone(),
+            sort_reverse: self.sort_reverse,
         }
     }
 
@@ -681,8 +687,21 @@ impl OnomeditApp {
         settings.path_type = self.path_type;
         settings.expand_subdirs = false;
         settings.subdirs_depth = self.depth;
+        // Preserve the exact pre-collected, pre-filtered, pre-sorted item list and order shown in Main view.
+        settings.sort_by = "default".into();
+        settings.sort_reverse = false;
+        settings.respect_gitignore = false;
+        settings.exclude = config::ExcludeOptions {
+            files: false,
+            dirs: false,
+            symlinks: false,
+            readonly: false,
+            hidden: false,
+            system: false,
+        };
         settings.legacy_values.remove("path_type");
         settings.legacy_values.remove("subdirs_depth");
+        settings.legacy_values.remove("sort_by");
         let language = self.language();
         if let Err(error) = config::validate(&settings) {
             self.status = translate_core_message(&error.to_string(), language);

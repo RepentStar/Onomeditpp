@@ -343,6 +343,9 @@ impl OnomeditApp {
                         self.path_type = self.config.path_type;
                         self.expand_subdirs = self.config.expand_subdirs;
                         self.depth = self.config.subdirs_depth;
+                        self.respect_gitignore = self.config.respect_gitignore;
+                        self.sort_by = self.config.sort_by.clone();
+                        self.sort_reverse = self.config.sort_reverse;
                         self.start_refresh_paths(context);
                         self.view = View::Main;
                         self.status = self.language().text("设置已保存").to_owned();

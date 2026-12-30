@@ -48,6 +48,9 @@ fn test_app() -> OnomeditApp {
         path_type: PathType::Stem,
         expand_subdirs: false,
         depth: 0,
+        respect_gitignore: true,
+        sort_by: "default".into(),
+        sort_reverse: false,
         list_search: String::new(),
         status: String::new(),
         busy: true,
@@ -156,7 +159,7 @@ fn refresh_paths_keeps_ignored_descendants_when_gitignore_is_disabled() {
     )
     .unwrap();
     let mut app = test_app();
-    app.config.respect_gitignore = false;
+    app.respect_gitignore = false;
     app.raw_paths = vec![album.clone()];
     app.expand_subdirs = true;
     app.depth = 2;
@@ -1969,7 +1972,7 @@ fn add_paths_excludes_gitignored_and_duplicate_items_from_status_counts_in_both_
         assert_eq!(app.shown_paths.len(), 2);
         assert_eq!(app.status, expected[5]);
 
-        app.config.respect_gitignore = false;
+        app.respect_gitignore = false;
         app.refresh_paths();
         assert_eq!(app.shown_paths.len(), 6);
     }
@@ -2167,8 +2170,8 @@ fn clipboard_worker_coalesces_clicks_and_uses_existing_refresh() {
     let context = egui::Context::default();
     let mut app = test_app();
     app.busy = false;
-    app.config.sort_by = "name".into();
-    app.config.respect_gitignore = false;
+    app.sort_by = "name".into();
+    app.respect_gitignore = false;
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.txt");
     let b = dir.path().join("b.txt");
@@ -4731,6 +4734,114 @@ fn exit_after_update_clears_close_at_once_and_suppresses_close_while_busy() {
 }
 
 #[test]
+fn start_plan_preserves_shown_paths_order_when_sort_reverse_is_enabled() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a.txt");
+    let b = root.path().join("b.txt");
+    let c = root.path().join("c.txt");
+    fs::write(&a, "1234").unwrap();
+    fs::write(&b, "5678").unwrap();
+    fs::write(&c, "0123456789").unwrap();
+
+    let context = egui::Context::default();
+
+    // 1. sort_by = "default", sort_reverse = true must NOT double-reverse.
+    let mut app = test_app();
+    app.busy = false;
+    app.config.open_editor = false;
+    app.config.skip_confirmation = false;
+    app.config.sort_by = "default".into();
+    app.config.sort_reverse = true;
+    app.sort_by = "default".into();
+    app.sort_reverse = true;
+    app.respect_gitignore = false;
+    app.config.auto_rules = vec![Rule {
+        scope: PathType::Stem,
+        kind: "insert".into(),
+        insert: "${seq(width=2)}-".into(),
+        insert_at: "start".into(),
+        ..Rule::default()
+    }];
+    app.raw_paths = vec![a.clone(), b.clone(), c.clone()];
+    app.refresh_paths();
+    assert_eq!(app.shown_paths, vec![c.clone(), b.clone(), a.clone()]);
+
+    app.start_plan(&context, true, true);
+    wait_for_worker(&mut app);
+    let View::Confirm(confirm) = &app.view else {
+        panic!("expected confirmation view: {}", app.status);
+    };
+    let actual_old: Vec<_> = confirm
+        .rows
+        .iter()
+        .map(|row| row.pair.old.clone())
+        .collect();
+    let actual_new: Vec<_> = confirm
+        .rows
+        .iter()
+        .map(|row| row.pair.requested_new.clone())
+        .collect();
+    assert_eq!(actual_old, vec![c.clone(), b.clone(), a.clone()]);
+    assert_eq!(
+        actual_new,
+        vec![
+            root.path().join("01-c.txt"),
+            root.path().join("02-b.txt"),
+            root.path().join("03-a.txt"),
+        ]
+    );
+    app.join_all_workers();
+
+    // 2. sort_by = "size", sort_reverse = true with equal-size ties preserves exact shown_paths order.
+    let mut tie_app = test_app();
+    tie_app.busy = false;
+    tie_app.config.open_editor = false;
+    tie_app.config.skip_confirmation = false;
+    tie_app.config.sort_by = "size".into();
+    tie_app.config.sort_reverse = true;
+    tie_app.sort_by = "size".into();
+    tie_app.sort_reverse = true;
+    tie_app.respect_gitignore = false;
+    tie_app.config.auto_rules = vec![Rule {
+        scope: PathType::Stem,
+        kind: "insert".into(),
+        insert: "${seq(width=2)}-".into(),
+        insert_at: "start".into(),
+        ..Rule::default()
+    }];
+    tie_app.raw_paths = vec![a.clone(), b.clone(), c.clone()];
+    tie_app.refresh_paths();
+    // Ascending by size: [a (4), b (4), c (10)] -> reversed: [c, b, a].
+    assert_eq!(tie_app.shown_paths, vec![c.clone(), b.clone(), a.clone()]);
+
+    tie_app.start_plan(&context, true, true);
+    wait_for_worker(&mut tie_app);
+    let View::Confirm(confirm) = &tie_app.view else {
+        panic!("expected confirmation view: {}", tie_app.status);
+    };
+    let actual_old: Vec<_> = confirm
+        .rows
+        .iter()
+        .map(|row| row.pair.old.clone())
+        .collect();
+    let actual_new: Vec<_> = confirm
+        .rows
+        .iter()
+        .map(|row| row.pair.requested_new.clone())
+        .collect();
+    assert_eq!(actual_old, tie_app.shown_paths);
+    assert_eq!(
+        actual_new,
+        vec![
+            root.path().join("01-c.txt"),
+            root.path().join("02-b.txt"),
+            root.path().join("03-a.txt"),
+        ]
+    );
+    tie_app.join_all_workers();
+}
+
+#[test]
 fn settings_reset_defaults_preserves_non_settings_fields_and_unknown_legacy_values() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
@@ -4823,6 +4934,56 @@ fn settings_reset_preserves_nested_extensions_with_an_invalid_rule() {
         serde_json::json!({"custom": true})
     );
     assert!(draft.finish().is_err());
+}
+
+#[test]
+fn saving_auto_rules_preserves_main_view_session_gitignore_and_sort_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    init_git_repo(root.path());
+    fs::write(root.path().join(".gitignore"), "*.log\n").unwrap();
+    let config_path = root.path().join("config.json");
+    fs::write(
+        &config_path,
+        r#"{"editor":"notepad","respect_gitignore":true,"sort_by":"default","sort_reverse":false}"#,
+    )
+    .unwrap();
+    let a = root.path().join("a.txt");
+    let ignored = root.path().join("ignored.log");
+    let z = root.path().join("z.txt");
+    for path in [&a, &ignored, &z] {
+        fs::write(path, "payload").unwrap();
+    }
+
+    let mut app = test_app();
+    app.busy = false;
+    app.config = config::try_load_from(&config_path).unwrap();
+    app.respect_gitignore = false;
+    app.sort_by = "name".into();
+    app.sort_reverse = true;
+    app.raw_paths = vec![a.clone(), ignored.clone(), z.clone()];
+    app.refresh_paths();
+    assert_eq!(app.shown_paths, vec![z.clone(), ignored.clone(), a.clone()]);
+
+    app.open_rules(&config_path);
+    let View::Rules(mut draft) = app.view.clone() else {
+        panic!("expected rules view");
+    };
+    draft.config.auto_rules.push(Rule {
+        scope: PathType::Stem,
+        kind: "replace".into(),
+        find: "a".into(),
+        replace: "b".into(),
+        ..Rule::default()
+    });
+    assert!(app.save_rules_to(*draft, &config_path));
+
+    // Main-view session overrides must survive saving Auto Rules.
+    assert!(!app.respect_gitignore);
+    assert_eq!(app.sort_by, "name");
+    assert!(app.sort_reverse);
+    assert_eq!(app.config.auto_rules.len(), 1);
+    app.refresh_paths();
+    assert_eq!(app.shown_paths, vec![z, ignored, a]);
 }
 
 #[test]
