@@ -1750,6 +1750,7 @@ impl OnomeditApp {
         self.busy = false;
         self.close_at = None;
         self.pending_add_status = None;
+        self.refresh_pending = false;
         self.set_failure_notice(error);
     }
 

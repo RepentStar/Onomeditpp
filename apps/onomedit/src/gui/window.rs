@@ -85,22 +85,32 @@ impl WindowSizing {
     }
 
     fn adjust(&mut self, context: &egui::Context, requested: Option<Vec2>) {
-        let Some((area, inner, outer)) = context.input(|input| {
+        let Some((area, inner, outer, maximized, fullscreen)) = context.input(|input| {
             let viewport = input.viewport();
-            if viewport.maximized == Some(true)
-                || viewport.minimized == Some(true)
-                || viewport.fullscreen == Some(true)
-            {
+            let maximized = viewport.maximized == Some(true);
+            let minimized = viewport.minimized == Some(true);
+            let fullscreen = viewport.fullscreen == Some(true);
+            if minimized || (requested.is_none() && (maximized || fullscreen)) {
                 return None;
             }
             Some((
                 WorkArea::current(viewport, input.pixels_per_point()),
                 viewport.inner_rect.unwrap_or(input.screen_rect()).size(),
                 viewport.outer_rect,
+                maximized,
+                fullscreen,
             ))
         }) else {
             return;
         };
+        if requested.is_some() {
+            if fullscreen {
+                context.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+            if maximized {
+                context.send_viewport_cmd(ViewportCommand::Maximized(false));
+            }
+        }
         let Some(area) = area else {
             if let Some(size) = requested {
                 context.send_viewport_cmd(ViewportCommand::InnerSize(size));
@@ -122,7 +132,8 @@ impl WindowSizing {
             None if initial => area.fit(FULL_DEFAULT_SIZE.into(), frame),
             None => area.fit_existing(inner, frame),
         };
-        if (size - inner).abs().max_elem() * area.pixels_per_point >= 0.5 {
+        if maximized || fullscreen || (size - inner).abs().max_elem() * area.pixels_per_point >= 0.5
+        {
             context.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
         if let Some(outer) = outer {
@@ -308,5 +319,64 @@ mod tests {
             render(smaller, manual, false, false)
                 .contains(&ViewportCommand::InnerSize(vec2(1100.0, 510.0)))
         );
+    }
+
+    #[test]
+    fn explicit_resize_exits_maximized_or_fullscreen_before_resizing() {
+        let context = egui::Context::default();
+        let mut sizing = WindowSizing::default();
+        let monitor = vec2(1280.0, 720.0);
+        let run = |sizing: &mut WindowSizing,
+                   maximized: bool,
+                   fullscreen: bool,
+                   minimized: bool,
+                   requested: Option<[f32; 2]>| {
+            let mut input = egui::RawInput::default();
+            let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.monitor_size = Some(monitor);
+            viewport.inner_rect = Some(Rect::from_min_size(Pos2::ZERO, monitor));
+            viewport.maximized = Some(maximized);
+            viewport.fullscreen = Some(fullscreen);
+            viewport.minimized = Some(minimized);
+            let output = context.run(input, |ctx| match requested {
+                Some(size) => sizing.resize(ctx, size),
+                None => sizing.update(ctx),
+            });
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .clone()
+        };
+
+        // Automatic update still skips maximized/fullscreen/minimized windows.
+        assert!(run(&mut sizing, true, false, false, None).is_empty());
+        assert!(run(&mut sizing, false, true, false, None).is_empty());
+        assert!(run(&mut sizing, false, false, true, None).is_empty());
+
+        // Explicit resize skips minimized windows.
+        assert!(run(&mut sizing, false, false, true, Some(MINI_DEFAULT_SIZE)).is_empty());
+
+        // Explicit resize from maximized exits maximized before resizing.
+        let max_cmds = run(&mut sizing, true, false, false, Some(MINI_DEFAULT_SIZE));
+        let unmax_pos = max_cmds
+            .iter()
+            .position(|cmd| *cmd == ViewportCommand::Maximized(false))
+            .expect("Maximized(false) must be sent");
+        let resize_pos = max_cmds
+            .iter()
+            .position(|cmd| *cmd == ViewportCommand::InnerSize(MINI_DEFAULT_SIZE.into()))
+            .expect("InnerSize must be sent");
+        assert!(unmax_pos < resize_pos, "{max_cmds:?}");
+
+        // Explicit resize from fullscreen exits fullscreen before resizing.
+        let fs_cmds = run(&mut sizing, false, true, false, Some(FULL_DEFAULT_SIZE));
+        let unfs_pos = fs_cmds
+            .iter()
+            .position(|cmd| *cmd == ViewportCommand::Fullscreen(false))
+            .expect("Fullscreen(false) must be sent");
+        let fs_resize_pos = fs_cmds
+            .iter()
+            .position(|cmd| matches!(cmd, ViewportCommand::InnerSize(_)))
+            .expect("InnerSize must be sent");
+        assert!(unfs_pos < fs_resize_pos, "{fs_cmds:?}");
     }
 }

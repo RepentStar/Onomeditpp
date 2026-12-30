@@ -5243,6 +5243,27 @@ fn quick_edit_preserves_standalone_carriage_return_while_normalizing_crlf() {
 }
 
 #[test]
+fn show_failure_clears_refresh_pending_and_busy() {
+    let mut app = test_app();
+    app.busy = true;
+    app.refresh_pending = true;
+    app.close_at = Some(Instant::now() + Duration::from_secs(30));
+    app.pending_add_status = Some(PendingAddStatus {
+        generation: 1,
+        baseline: AddBaseline::Shown(Vec::new()),
+    });
+
+    app.show_failure("inline refresh panicked".into());
+
+    assert!(!app.busy);
+    assert!(!app.refresh_pending);
+    assert!(app.close_at.is_none());
+    assert!(app.pending_add_status.is_none());
+    assert_eq!(app.alert.as_deref(), Some("inline refresh panicked"));
+    assert!(is_error_status(&app.status));
+}
+
+#[test]
 fn apply_rules_preview_preserves_template_syntax_and_sanitizes_full_mode_consistent_with_core() {
     use super::rules_view::apply_rules_preview;
     use onomedit_core::rules::compile_rules;
