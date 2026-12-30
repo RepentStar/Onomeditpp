@@ -66,6 +66,13 @@ try {
     Assert-Failure { & $scriptPath -Version '1.2.3-rc' } 'Invalid version'
     Assert-Failure { & $scriptPath -Version '1.2.65536' } 'exceeds'
     Assert-Failure { & $scriptPath -Version $next -Bump major } '.'
+    $cargoToml = Join-Path $root 'Cargo.toml'
+    $originalCargoToml = [IO.File]::ReadAllBytes($cargoToml)
+    [IO.File]::WriteAllText($cargoToml, "[workspace]`nmembers = []`n")
+    Assert-Failure { Get-WorkspaceVersion } 'Expected one \[workspace\.package\]\.version in Cargo\.toml'
+    [IO.File]::WriteAllText($cargoToml, "[workspace.package]`nedition = `"2024`"`n")
+    Assert-Failure { Get-WorkspaceVersion } 'Expected one \[workspace\.package\]\.version in Cargo\.toml'
+    [IO.File]::WriteAllBytes($cargoToml, $originalCargoToml)
     $lock = Join-Path $root 'Cargo.lock'
     $original = [IO.File]::ReadAllText($lock)
     [IO.File]::WriteAllText($lock, $original.Replace("version = `"$current`"", 'version = "0.0.0"'))

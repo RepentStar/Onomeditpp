@@ -1,8 +1,11 @@
 function Get-WorkspaceVersion {
     $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../Cargo.toml'))
     $sections = [regex]::Matches($text, '(?ms)^\[workspace\.package\]\s*$(.*?)(?=^\[|\z)')
+    if ($sections.Count -ne 1) {
+        throw 'Expected one [workspace.package].version in Cargo.toml'
+    }
     $versions = [regex]::Matches($sections[0].Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"\s*$')
-    if ($sections.Count -ne 1 -or $versions.Count -ne 1) {
+    if ($versions.Count -ne 1) {
         throw 'Expected one [workspace.package].version in Cargo.toml'
     }
     $version = $versions[0].Groups[1].Value
