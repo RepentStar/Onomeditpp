@@ -380,20 +380,32 @@ pub fn builtin_presets(language: &str) -> Vec<RulePreset> {
         .collect()
 }
 
+fn normalize_key(value: &str) -> String {
+    value.trim().to_lowercase()
+}
+
 fn find_builtin_spec(id: &str) -> Option<&'static BuiltinSpec> {
+    let target = normalize_key(id);
     builtin_specs()
         .iter()
-        .find(|spec| spec.id.eq_ignore_ascii_case(id))
+        .find(|spec| spec.id.to_lowercase() == target)
 }
 
 fn is_builtin_identifier(value: &str) -> bool {
-    let trimmed = value.trim();
-    trimmed.to_ascii_lowercase().starts_with(BUILTIN_PREFIX)
+    let normalized = normalize_key(value);
+    normalized.starts_with(BUILTIN_PREFIX)
         || builtin_specs().iter().any(|spec| {
             spec.id
                 .strip_prefix(BUILTIN_PREFIX)
-                .is_some_and(|slug| slug.eq_ignore_ascii_case(trimmed))
+                .is_some_and(|slug| slug.to_lowercase() == normalized)
         })
+}
+
+fn is_builtin_name(value: &str) -> bool {
+    let normalized = normalize_key(value);
+    builtin_specs().iter().any(|spec| {
+        spec.zh_name.to_lowercase() == normalized || spec.en_name.to_lowercase() == normalized
+    })
 }
 
 pub fn validate_preset(preset: &RulePreset) -> Result<(), PresetError> {
@@ -468,7 +480,7 @@ pub fn apply_preset_rules(current: &[Rule], preset_rules: &[Rule], replace: bool
 fn generate_unique_user_id(used_ids_lower: &HashSet<String>) -> String {
     loop {
         let candidate = format!("{USER_PREFIX}{}", Uuid::new_v4());
-        if !used_ids_lower.contains(&candidate.to_ascii_lowercase()) {
+        if !used_ids_lower.contains(&normalize_key(&candidate)) {
             return candidate;
         }
     }
@@ -543,16 +555,16 @@ impl PresetStore {
     }
 
     pub fn is_favorite(&self, id: &str) -> bool {
-        let trimmed = id.trim();
-        if trimmed.to_ascii_lowercase().starts_with(BUILTIN_PREFIX) {
+        let target = normalize_key(id);
+        if target.starts_with(BUILTIN_PREFIX) {
             return self
                 .favorite_builtins
                 .iter()
-                .any(|fav| fav.eq_ignore_ascii_case(trimmed));
+                .any(|fav| normalize_key(fav) == target);
         }
         self.presets
             .iter()
-            .find(|preset| preset.id.eq_ignore_ascii_case(trimmed))
+            .find(|preset| normalize_key(&preset.id) == target)
             .is_some_and(|preset| preset.favorite)
     }
 
@@ -563,29 +575,29 @@ impl PresetStore {
         language: &str,
     ) -> Result<PresetEntry, PresetError> {
         let mut entry = self.resolve(query, language)?;
+        let target_id = normalize_key(&entry.preset.id);
         match entry.source {
             PresetSource::Builtin => {
                 if favorite {
                     if !self
                         .favorite_builtins
                         .iter()
-                        .any(|fav| fav.eq_ignore_ascii_case(&entry.preset.id))
+                        .any(|fav| normalize_key(fav) == target_id)
                     {
                         self.favorite_builtins.push(entry.preset.id.clone());
                     }
                 } else {
                     self.favorite_builtins
-                        .retain(|fav| !fav.eq_ignore_ascii_case(&entry.preset.id));
+                        .retain(|fav| normalize_key(fav) != target_id);
                 }
                 entry.preset.favorite = favorite;
                 Ok(entry)
             }
             PresetSource::User => {
-                let target_id = entry.preset.id.clone();
                 let preset = self
                     .presets
                     .iter_mut()
-                    .find(|preset| preset.id.eq_ignore_ascii_case(&target_id))
+                    .find(|preset| normalize_key(&preset.id) == target_id)
                     .ok_or_else(|| PresetError::NotFound(query.trim().to_owned()))?;
                 preset.favorite = favorite;
                 entry.preset.favorite = favorite;
@@ -653,7 +665,7 @@ impl PresetStore {
                     let used_ids: HashSet<String> = self
                         .presets
                         .iter()
-                        .map(|preset| preset.id.to_ascii_lowercase())
+                        .map(|preset| normalize_key(&preset.id))
                         .collect();
                     let copy_name = next_copy_name(&existing_names, trimmed_name);
                     let saved = RulePreset {
@@ -676,7 +688,7 @@ impl PresetStore {
         let used_ids: HashSet<String> = self
             .presets
             .iter()
-            .map(|preset| preset.id.to_ascii_lowercase())
+            .map(|preset| normalize_key(&preset.id))
             .collect();
         let saved = RulePreset {
             id: generate_unique_user_id(&used_ids),
@@ -707,10 +719,11 @@ impl PresetStore {
         if trimmed_name.is_empty() {
             return Err(PresetError::Invalid("预设名称不能为空".into()));
         }
+        let target_id = normalize_key(trimmed_id);
         let index = self
             .presets
             .iter()
-            .position(|preset| preset.id.eq_ignore_ascii_case(trimmed_id))
+            .position(|preset| normalize_key(&preset.id) == target_id)
             .ok_or_else(|| PresetError::NotFound(trimmed_id.to_owned()))?;
         let target_lower = trimmed_name.to_lowercase();
         let duplicate = self
@@ -736,10 +749,11 @@ impl PresetStore {
         if entry.source == PresetSource::Builtin {
             return Err(PresetError::ReadOnlyBuiltin(entry.preset.id));
         }
+        let target_id = normalize_key(&entry.preset.id);
         let index = self
             .presets
             .iter()
-            .position(|preset| preset.id.eq_ignore_ascii_case(&entry.preset.id))
+            .position(|preset| normalize_key(&preset.id) == target_id)
             .ok_or_else(|| PresetError::NotFound(query.trim().to_owned()))?;
         Ok(self.presets.remove(index))
     }
@@ -758,13 +772,13 @@ impl PresetStore {
         let mut existing_lower: HashSet<String> = self
             .presets
             .iter()
-            .map(|preset| preset.name.trim().to_lowercase())
+            .map(|preset| normalize_key(&preset.name))
             .collect();
         let mut next_copy_indices: HashMap<String, usize> = HashMap::new();
         let mut used_ids: HashSet<String> = self
             .presets
             .iter()
-            .map(|preset| preset.id.to_ascii_lowercase())
+            .map(|preset| normalize_key(&preset.id))
             .collect();
 
         let mut prepared = Vec::with_capacity(incoming.len());
@@ -775,18 +789,23 @@ impl PresetStore {
             let base_lower = original_name.to_lowercase();
             let next_index = next_copy_indices.entry(base_lower).or_insert(2);
             let saved_name = next_copy_name_in_set(&existing_lower, &original_name, next_index);
-            existing_lower.insert(saved_name.to_lowercase());
 
             let trimmed_id = preset.id.trim().to_owned();
+            let id_key = normalize_key(&trimmed_id);
             let needs_fresh_id = trimmed_id.is_empty()
+                || !id_key.starts_with(USER_PREFIX)
+                || id_key.len() == USER_PREFIX.len()
                 || is_builtin_identifier(&trimmed_id)
-                || used_ids.contains(&trimmed_id.to_ascii_lowercase());
+                || is_builtin_name(&trimmed_id)
+                || used_ids.contains(&id_key)
+                || existing_lower.contains(&id_key);
+            existing_lower.insert(normalize_key(&saved_name));
             let assigned_id = if needs_fresh_id {
                 generate_unique_user_id(&used_ids)
             } else {
                 trimmed_id
             };
-            used_ids.insert(assigned_id.to_ascii_lowercase());
+            used_ids.insert(normalize_key(&assigned_id));
 
             let regex_warning_rules = collect_regex_warnings(&preset);
             let rule_count = preset.rules.len();
@@ -828,7 +847,7 @@ fn from_value(value: Value) -> Result<PresetStore, PresetError> {
                 let mut seen = HashSet::new();
                 store.favorite_builtins = raw
                     .into_iter()
-                    .filter(|item| seen.insert(item.to_ascii_lowercase()))
+                    .filter(|item| seen.insert(normalize_key(item)))
                     .collect();
             }
             "presets" => {
@@ -1782,5 +1801,139 @@ mod tests {
 
         let existing: Vec<String> = store.presets.iter().map(|p| p.name.clone()).collect();
         assert_eq!(next_copy_name(&existing, "FOO"), "FOO (2001)");
+    }
+
+    #[test]
+    fn unicode_case_folding_is_consistent_across_id_operations_and_imports() {
+        let mut store = PresetStore::default();
+        let report = store
+            .import_as_copies(vec![
+                RulePreset {
+                    id: "user.Ä".into(),
+                    name: "Alpha".into(),
+                    rules: vec![sample_rule("a", "b")],
+                    ..RulePreset::default()
+                },
+                RulePreset {
+                    id: "user.ä".into(),
+                    name: "Beta".into(),
+                    rules: vec![sample_rule("c", "d")],
+                    ..RulePreset::default()
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(report.items.len(), 2);
+        assert_eq!(report.items[0].id, "user.Ä");
+        assert_ne!(report.items[1].id, "user.ä");
+        assert_ne!(report.items[1].id, "user.Ä");
+        assert!(report.items[1].id.starts_with(USER_PREFIX));
+
+        let resolved = store.resolve("user.ä", "en-US").unwrap();
+        assert_eq!(resolved.preset.id, "user.Ä");
+        assert_eq!(resolved.preset.name, "Alpha");
+
+        let fav = store.set_favorite("user.ä", true, "en-US").unwrap();
+        assert!(fav.preset.favorite);
+        assert!(store.is_favorite("user.ä"));
+        assert!(store.is_favorite("USER.Ä"));
+
+        let renamed = store
+            .rename_user_preset("user.ä", "Alpha Renamed", "updated")
+            .unwrap();
+        assert_eq!(renamed.id, "user.Ä");
+        assert_eq!(renamed.name, "Alpha Renamed");
+
+        let deleted = store.delete_user_preset("user.ä", "en-US").unwrap();
+        assert_eq!(deleted.id, "user.Ä");
+        assert_eq!(store.presets.len(), 1);
+        assert_eq!(store.presets[0].name, "Beta");
+    }
+
+    #[test]
+    fn import_sanitizes_ids_attempting_to_shadow_builtins_or_existing_names() {
+        let mut store = PresetStore::default();
+        let existing = store
+            .save_user_preset(
+                "user.ExistingName",
+                "orig",
+                vec![sample_rule("a", "b")],
+                false,
+                DuplicatePolicy::Reject,
+            )
+            .unwrap()
+            .preset;
+
+        let report = store
+            .import_as_copies(vec![
+                RulePreset {
+                    id: "Lowercase extension".into(),
+                    name: "Shadow EN".into(),
+                    rules: vec![sample_rule("x", "y")],
+                    ..RulePreset::default()
+                },
+                RulePreset {
+                    id: "扩展名统一小写".into(),
+                    name: "Shadow ZH Exact".into(),
+                    rules: vec![sample_rule("x", "y")],
+                    ..RulePreset::default()
+                },
+                RulePreset {
+                    id: "扩展名小写".into(),
+                    name: "Shadow ZH Short".into(),
+                    rules: vec![sample_rule("x", "y")],
+                    ..RulePreset::default()
+                },
+                RulePreset {
+                    id: "url_decode".into(),
+                    name: "Shadow Slug".into(),
+                    rules: vec![sample_rule("x", "y")],
+                    ..RulePreset::default()
+                },
+                RulePreset {
+                    id: "user.".into(),
+                    name: "Empty Suffix".into(),
+                    rules: vec![sample_rule("x", "y")],
+                    ..RulePreset::default()
+                },
+                RulePreset {
+                    id: "user.existingname".into(),
+                    name: "Shadow User Name".into(),
+                    rules: vec![sample_rule("x", "y")],
+                    ..RulePreset::default()
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(report.items.len(), 6);
+        for item in &report.items {
+            assert!(item.id.starts_with(USER_PREFIX), "{}", item.id);
+            assert!(item.id.len() > USER_PREFIX.len(), "{}", item.id);
+        }
+        assert_ne!(report.items[5].id.to_lowercase(), "user.existingname");
+
+        assert_eq!(
+            store
+                .resolve("Lowercase extension", "en-US")
+                .unwrap()
+                .source,
+            PresetSource::Builtin
+        );
+        assert_eq!(
+            store.resolve("扩展名统一小写", "zh-CN").unwrap().source,
+            PresetSource::Builtin
+        );
+        assert_eq!(
+            store.resolve("url_decode", "en-US").unwrap().source,
+            PresetSource::Builtin
+        );
+        assert_eq!(
+            store
+                .resolve("user.existingname", "en-US")
+                .unwrap()
+                .preset
+                .id,
+            existing.id
+        );
     }
 }
