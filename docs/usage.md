@@ -76,6 +76,8 @@ onomedit rename './**/*.txt' --depth 0 --dry-run
 - `1` 用直接子项替换目录
 - `N` 用第 1 到第 `N` 层的子项替换目录
 
+直接指定或通过通配符匹配到的目录符号链接和 Windows 目录联接都不会展开。默认排除链接，关闭 `exclude.symlinks` 后可处理链接本身
+
 ```powershell
 onomedit rename .\照片                       # 使用配置中的展开设置
 onomedit rename .\照片 --depth 1             # 只处理直接子项
@@ -222,14 +224,14 @@ onomedit rename "*.jpg" --timeout 30.5
 
 决定临时文件的行顺序，也决定 `${seq()}` 编号顺序
 
-| 键        | 顺序                               | 示例                                            |
-| --------- | ---------------------------------- | ----------------------------------------------- |
-| `default` | 保持收集顺序                       | `onomedit rename a.txt b.txt --sort-by default` |
-| `name`    | 文件名，不区分大小写               | `onomedit rename . --depth 1 --sort-by name`    |
-| `path`    | 完整路径                           | `onomedit rename . --depth 2 --sort-by path`    |
-| `mtime`   | 修改时间，旧到新                   | `onomedit rename . --depth 1 --sort-by mtime`   |
+| 键        | 顺序                                           | 示例                                            |
+| --------- | ---------------------------------------------- | ----------------------------------------------- |
+| `default` | 保持收集顺序                                   | `onomedit rename a.txt b.txt --sort-by default` |
+| `name`    | 文件名，不区分大小写                           | `onomedit rename . --depth 1 --sort-by name`    |
+| `path`    | 完整路径                                       | `onomedit rename . --depth 2 --sort-by path`    |
+| `mtime`   | 修改时间，旧到新                               | `onomedit rename . --depth 1 --sort-by mtime`   |
 | `ctime`   | 创建时间，旧到新（系统不支持时回退为修改时间） | `onomedit rename . --depth 1 --sort-by ctime`   |
-| `size`    | 文件大小，小到大；目录大小以系统返回值为准 | `onomedit rename . --depth 1 --sort-by size`    |
+| `size`    | 文件大小，小到大；目录大小以系统返回值为准     | `onomedit rename . --depth 1 --sort-by size`    |
 
 持久设置：
 

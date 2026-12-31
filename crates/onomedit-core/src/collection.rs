@@ -401,7 +401,7 @@ pub(crate) fn expand(items: Vec<PathItem>, depth: i32, absolute: bool) -> Vec<Pa
     }
     let mut output = Vec::new();
     for item in items {
-        if item.is_dir() && !(absolute && is_link(item.full())) {
+        if item.is_dir() && !is_link(item.full()) {
             expand_directory(item.full(), 1, depth, &mut output);
         } else {
             output.push(item);
@@ -2128,6 +2128,27 @@ mod tests {
         fs::write(&b, "b").unwrap();
         let items = vec![PathItem::new(&a), PathItem::new(&b)];
         assert_eq!(filter_overlapping_directories(items.clone()), items);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn top_level_directory_link_is_never_expanded_after_glob_or_literal_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("selected");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let child = outside.join("external.txt");
+        fs::write(&child, "external").unwrap();
+        let link = root.join("linked");
+        assert!(create_dir_link(&link, &outside));
+        for input in [root.join("*"), link.clone()] {
+            let paths = collect_paths(&[input.to_string_lossy().into_owned()], false);
+            let items = expand_subdirs(paths.into_iter().map(PathItem::new).collect(), 1);
+            assert_eq!(items, [PathItem::new(&link)]);
+            assert!(apply_excludes(items, &ExcludeOptions::default()).is_empty());
+        }
+        assert_eq!(fs::read(child).unwrap(), b"external");
     }
 
     #[cfg(windows)]
