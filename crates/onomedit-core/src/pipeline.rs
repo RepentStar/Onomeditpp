@@ -2723,7 +2723,14 @@ pub fn rename_ensure_parent(old: &Path, new: &Path) -> io::Result<()> {
                 "rename_ensure_parent create_dir_all parent={:?}",
                 parent.display()
             );
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(|error| {
+                // A collision in the parent cannot be resolved by numbering the leaf.
+                if occupied(&error) {
+                    io::Error::new(io::ErrorKind::NotADirectory, error)
+                } else {
+                    error
+                }
+            })?;
             rename_no_replace(old, new)
         }
         Err(error) => Err(error),
@@ -5522,6 +5529,32 @@ mod tests {
             fs::read_to_string(dir.path().join("b (1).txt")).unwrap(),
             "A"
         );
+    }
+
+    #[test]
+    fn ordinary_log_preflight_preserves_independent_moves_when_a_parent_is_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(dir.path().join("log"));
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let blocker = dir.path().join("blocker");
+        let target = dir.path().join("ok");
+        fs::write(&first, "1").unwrap();
+        fs::write(&second, "2").unwrap();
+        fs::write(&blocker, "blocker").unwrap();
+        let result = Renamer::run_checked(
+            &[pair(&first, &blocker.join("child")), pair(&second, &target)],
+            Some(logger.clone()),
+        )
+        .unwrap();
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].0, first);
+        assert_eq!(result.success, [(second.clone(), target.clone())]);
+        assert_eq!(logger.read_last(), result.success);
+        assert_eq!(fs::read(&first).unwrap(), b"1");
+        assert_eq!(fs::read(&blocker).unwrap(), b"blocker");
+        assert_eq!(fs::read(&target).unwrap(), b"2");
+        assert!(!second.exists());
     }
 
     #[test]

@@ -59,7 +59,7 @@ impl LogProtection {
                         match native_move::identity(path, true) {
                             Ok(referent) => log_entries.push(referent),
                             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(error.into()),
+                            Err(error) => return Err(error),
                         }
                     }
                 }
@@ -100,7 +100,13 @@ pub(crate) fn check_log_conflicts(pairs: &[RenamePair], logger: &RenameLogger) -
             let parent = match parents.entry(parent.to_owned()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(Parent::read(parent)?)
+                    match Parent::read(parent) {
+                        Ok(parent) => entry.insert(parent),
+                        // No entry can exist beneath a regular file. Leave that
+                        // move to fail individually without cancelling its peers.
+                        Err(error) if error.kind() == io::ErrorKind::NotADirectory => continue,
+                        Err(error) => return Err(error),
+                    }
                 }
             };
             if protection.conflicts(&path, parent, entry_identity(&path)?) {
