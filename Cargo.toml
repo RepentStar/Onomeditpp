@@ -14,9 +14,9 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "usage", "error-context"] }
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-fancy-regex = "0.16"
+fancy-regex = { version = "0.16", default-features = false, features = ["std", "unicode"] }
 glob = "0.3"
 kamadak-exif = "0.6"
 libc = "0.2"
@@ -34,6 +34,7 @@ walkdir = "2"
 windows-sys = "0.61"
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = true

@@ -41,6 +41,7 @@ use state::{
 use theme::{Palette, ThemeMode};
 
 const WINDOW_TITLE: &str = "Onomedit - 批量重命名";
+pub static LOGO_PNG: &[u8] = include_bytes!("../../assets/onomedit.png");
 
 #[cfg(all(test, windows))]
 #[path = "../../tests/support/restore_failure.rs"]
@@ -62,7 +63,7 @@ pub fn run() -> eframe::Result<()> {
         config.subdirs_depth,
         config.respect_gitignore
     );
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/onomedit.png"))
+    let icon = eframe::icon_data::from_png_bytes(LOGO_PNG)
         .expect("the embedded Onomedit window icon must be a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

@@ -84,7 +84,7 @@ cp target/x86_64-unknown-linux-musl/release/onomedit-cli stage/onomedit-cli
 chmod 0755 stage/onomedit-cli
 cp LICENSE stage/LICENSE
 chmod 0644 stage/LICENSE
-tar --sort=name --owner=0 --group=0 --numeric-owner -czf dist/onomedit-cli-linux-x86_64.tar.gz -C stage onomedit-cli LICENSE
+tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C stage onomedit-cli LICENSE | gzip -9n > dist/onomedit-cli-linux-x86_64.tar.gz
 EXPECT_STATIC=1 bash scripts/e2e_release_unix.sh dist/onomedit-cli-linux-x86_64.tar.gz
 ```
 

@@ -69,7 +69,7 @@ fn main() {
     });
 
     let exit_code = if std::env::var_os("ONOMEDIT_GUI_SMOKE").is_some() {
-        let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/onomedit.png"));
+        let icon = eframe::icon_data::from_png_bytes(onomedit::gui::LOGO_PNG);
         let code = if icon.is_ok() { 0 } else { 1 };
         onomedit_core::debug_event!("gui.smoke", "icon_ok={} exit_code={}", icon.is_ok(), code);
         code

@@ -118,7 +118,7 @@ jobs:
           cp LICENSE stage/LICENSE
           chmod 0644 stage/LICENSE
           archive="onomedit-cli-linux-x86_64.tar.gz"
-          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "dist/${archive}" -C stage onomedit-cli LICENSE
+          tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C stage onomedit-cli LICENSE | gzip -9n > "dist/${archive}"
           EXPECT_STATIC=1 bash scripts/e2e_release_unix.sh "dist/${archive}" "$EXPECTED_VERSION"
           sha="$(sha256sum "dist/${archive}" | awk '{print $1}')"
           echo "archive_sha256=${sha}" >> "$GITHUB_OUTPUT"
@@ -165,7 +165,7 @@ jobs:
           cp LICENSE stage/LICENSE
           chmod 0644 stage/LICENSE
           archive="onomedit-cli-linux-aarch64.tar.gz"
-          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "dist/${archive}" -C stage onomedit-cli LICENSE
+          tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C stage onomedit-cli LICENSE | gzip -9n > "dist/${archive}"
           EXPECT_STATIC=1 bash scripts/e2e_release_unix.sh "dist/${archive}" "$EXPECTED_VERSION"
           sha="$(sha256sum "dist/${archive}" | awk '{print $1}')"
           echo "archive_sha256=${sha}" >> "$GITHUB_OUTPUT"

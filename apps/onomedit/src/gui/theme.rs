@@ -436,8 +436,7 @@ pub(crate) fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
 }
 
 pub(crate) fn load_logo_texture(context: &egui::Context) -> Option<egui::TextureHandle> {
-    let icon =
-        eframe::icon_data::from_png_bytes(include_bytes!("../../assets/onomedit.png")).ok()?;
+    let icon = eframe::icon_data::from_png_bytes(super::LOGO_PNG).ok()?;
     let image = egui::ColorImage::from_rgba_unmultiplied(
         [icon.width as usize, icon.height as usize],
         &icon.rgba,
