@@ -964,6 +964,28 @@ fn absolute_cli_edit_move_and_restore_from_another_directory() {
     assert_eq!(fs::read_to_string(&source).unwrap(), "payload");
     assert!(!target.exists());
     assert_eq!(fs::read(config_path).unwrap(), config);
+
+    // Ordinary full mode keeps the relative source in history, but undo must
+    // resolve it against the original directory, including after archival.
+    for archive in [false, true] {
+        let applied = cli(&origin, &["rename", "original.txt"], None);
+        assert!(applied.status.success(), "{applied:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+        let logger = onomedit_core::journal::RenameLogger::new(config_dir.join("log"));
+        assert_eq!(
+            logger.read_last(),
+            [(PathBuf::from("original.txt"), target.clone())]
+        );
+        if archive {
+            logger.begin_session().unwrap();
+        }
+        let restored = cli(dir.path(), &["restore", "--yes"], None);
+        assert!(restored.status.success(), "{restored:?}");
+        assert_eq!(fs::read(&source).unwrap(), b"payload");
+        assert!(!dir.path().join("original.txt").exists());
+        assert!(!target.exists());
+        assert!(logger.snapshot(true).unwrap().entries().is_empty());
+    }
 }
 
 fn fnv1a64(data: &[u8]) -> String {

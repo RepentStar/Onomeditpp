@@ -61,6 +61,45 @@ struct UndoEntry {
     identity: Option<[u64; 4]>,
     #[serde(default)]
     legacy_identity: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    absolute_paths: Option<AbsolutePaths>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "[PathBuf; 2]")]
+struct AbsolutePaths([PathBuf; 2]);
+
+impl TryFrom<[PathBuf; 2]> for AbsolutePaths {
+    type Error = io::Error;
+
+    fn try_from(paths: [PathBuf; 2]) -> io::Result<Self> {
+        if !paths.iter().all(|path| path.is_absolute()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "撤销路径必须为绝对路径",
+            ));
+        }
+        check_source_log_safety(&paths[0])?;
+        check_source_log_safety(&paths[1])?;
+        Ok(Self(paths))
+    }
+}
+
+fn restore_paths(old: &Path, new: &Path, saved: Option<&AbsolutePaths>) -> (PathBuf, PathBuf) {
+    // Preserve relative spellings for partial selection when they still resolve as recorded.
+    if let Some(AbsolutePaths([from, to])) = saved
+        && (!std::path::absolute(old).is_ok_and(|path| path == *from)
+            || !std::path::absolute(new).is_ok_and(|path| path == *to))
+    {
+        return (from.clone(), to.clone());
+    }
+    (old.to_owned(), new.to_owned())
+}
+
+#[derive(Debug, Clone, Default)]
+struct RecordedIdentity {
+    identity: Option<Identity>,
+    absolute_paths: Option<AbsolutePaths>,
 }
 
 /// Return the original occurrences retained by an editor. Compare text exactly:
@@ -327,7 +366,11 @@ impl RenameLogger {
                 legacy_history_sessions.insert(session.id);
             }
             for entry in &session.entries {
-                entries.push((entry.old.clone(), entry.new.clone()));
+                entries.push(restore_paths(
+                    &entry.old,
+                    &entry.new,
+                    entry.absolute_paths.as_ref(),
+                ));
                 entry_refs.push(SnapshotEntryRef::Archived(RestoreEntryRef {
                     session_id: session.id,
                     entry_id: entry.id,
@@ -341,17 +384,17 @@ impl RenameLogger {
         };
 
         if all_history && !undo_initialized {
-            let history = parse_pairs_checked(history_bytes.as_deref().unwrap_or_default())?;
+            let mut history = parse_pairs_checked(history_bytes.as_deref().unwrap_or_default())?;
             if !history.is_empty() {
                 entry_refs.extend((0..history.len() as u64).map(SnapshotEntryRef::Legacy));
-                identities.extend(self.read_identities(&history)?.0);
+                identities.extend(self.snapshot_identities(&mut history)?);
                 entries.extend(history);
                 legacy_source = Some(LegacySource::History);
             } else {
-                let last = parse_pairs_checked(last_bytes.as_deref().unwrap_or_default())?;
+                let mut last = parse_pairs_checked(last_bytes.as_deref().unwrap_or_default())?;
                 if !last.is_empty() {
                     entry_refs.extend((0..last.len() as u64).map(SnapshotEntryRef::Legacy));
-                    identities.extend(self.read_identities(&last)?.0);
+                    identities.extend(self.snapshot_identities(&mut last)?);
                     entries.extend(last);
                     legacy_source = Some(LegacySource::Last);
                 }
@@ -364,10 +407,10 @@ impl RenameLogger {
             }
             match undo.cursor {
                 UndoCursor::Last => {
-                    let last = parse_pairs_checked(last_bytes.as_deref().unwrap_or_default())?;
+                    let mut last = parse_pairs_checked(last_bytes.as_deref().unwrap_or_default())?;
                     if !last.is_empty() {
                         entry_refs.extend((0..last.len() as u64).map(SnapshotEntryRef::Legacy));
-                        identities.extend(self.read_identities(&last)?.0);
+                        identities.extend(self.snapshot_identities(&mut last)?);
                         entries.extend(last);
                         legacy_source = Some(LegacySource::Last);
                     } else if !all_history && let Some(session) = undo.sessions.last() {
@@ -445,7 +488,7 @@ impl RenameLogger {
     fn push_session(
         state: &mut UndoState,
         pairs: Vec<(PathBuf, PathBuf)>,
-        identities: Vec<Option<Identity>>,
+        identities: Vec<RecordedIdentity>,
         legacy_history: bool,
     ) -> Option<u64> {
         if pairs.is_empty() {
@@ -459,12 +502,13 @@ impl RenameLogger {
                 .into_iter()
                 .zip(identities)
                 .enumerate()
-                .map(|(index, ((old, new), identity))| UndoEntry {
+                .map(|(index, ((old, new), record))| UndoEntry {
                     id: index as u64,
                     old,
                     new,
-                    identity: identity.map(Identity::components),
-                    legacy_identity: Some(identity.is_none()),
+                    identity: record.identity.map(Identity::components),
+                    legacy_identity: Some(record.identity.is_none()),
+                    absolute_paths: record.absolute_paths,
                 })
                 .collect(),
             legacy_history,
@@ -574,10 +618,27 @@ impl RenameLogger {
         Ok(id)
     }
 
-    pub(crate) fn read_identities(
+    fn snapshot_identities(
+        &self,
+        pairs: &mut [(PathBuf, PathBuf)],
+    ) -> io::Result<Vec<Option<Identity>>> {
+        let records = self.read_identities(pairs)?.0;
+        Ok(pairs
+            .iter_mut()
+            .zip(records)
+            .map(|(pair, record)| {
+                if let Some(saved) = &record.absolute_paths {
+                    *pair = restore_paths(&pair.0, &pair.1, Some(saved));
+                }
+                record.identity
+            })
+            .collect())
+    }
+
+    fn read_identities(
         &self,
         pairs: &[(PathBuf, PathBuf)],
-    ) -> io::Result<(Vec<Option<Identity>>, Vec<String>)> {
+    ) -> io::Result<(Vec<RecordedIdentity>, Vec<String>)> {
         self.parse_identities(pairs).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -589,12 +650,12 @@ impl RenameLogger {
     fn parse_identities(
         &self,
         pairs: &[(PathBuf, PathBuf)],
-    ) -> io::Result<(Vec<Option<Identity>>, Vec<String>)> {
+    ) -> io::Result<(Vec<RecordedIdentity>, Vec<String>)> {
         let Some(bytes) = read_optional(&self.identity_path)
             .map_err(|error| io::Error::new(error.kind(), format!("身份侧车无法读取: {error}")))?
         else {
             return Ok((
-                vec![None; pairs.len()],
+                vec![RecordedIdentity::default(); pairs.len()],
                 if pairs.is_empty() {
                     Vec::new()
                 } else {
@@ -608,9 +669,9 @@ impl RenameLogger {
                 format!("身份侧车无法读取: {error}"),
             )
         })?;
-        let mut records = Vec::<(PathBuf, PathBuf, Option<Identity>)>::new();
+        let mut records = Vec::new();
         for line in contents.lines().filter(|line| !line.is_empty()) {
-            let parsed: io::Result<(PathBuf, PathBuf, Option<Identity>)> = (|| {
+            let parsed: io::Result<(PathBuf, PathBuf, RecordedIdentity)> = (|| {
                 let value: serde_json::Value = serde_json::from_str(line)?;
                 if value["version"].as_u64() != Some(1) {
                     return Err(io::Error::new(
@@ -634,7 +695,19 @@ impl RenameLogger {
                         io::Error::new(io::ErrorKind::InvalidData, "身份记录格式无效")
                     })?)
                 };
-                Ok((old, new, identity))
+                let absolute_paths = value
+                    .get("absolute_paths")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                Ok((
+                    old,
+                    new,
+                    RecordedIdentity {
+                        identity,
+                        absolute_paths,
+                    },
+                ))
             })();
             match parsed {
                 Ok(record) => records.push(record),
@@ -646,7 +719,7 @@ impl RenameLogger {
                 }
             }
         }
-        let mut found = vec![None; pairs.len()];
+        let mut found = vec![RecordedIdentity::default(); pairs.len()];
         let mut matched = vec![false; pairs.len()];
         let mut cursor = records.len();
         for index in (0..pairs.len()).rev() {
@@ -654,7 +727,7 @@ impl RenameLogger {
                 .iter()
                 .rposition(|(old, new, _)| (&pairs[index].0, &pairs[index].1) == (old, new))
             {
-                found[index] = records[position].2;
+                found[index] = std::mem::take(&mut records[position].2);
                 matched[index] = true;
                 cursor = position;
             }
@@ -665,7 +738,7 @@ impl RenameLogger {
                 "身份侧车缺少对应记录",
             ));
         }
-        let warnings = if found.iter().any(Option::is_none) {
+        let warnings = if found.iter().any(|record| record.identity.is_none()) {
             vec!["旧日志兼容方式：缺少身份数据的记录按路径恢复".to_owned()]
         } else {
             Vec::new()
@@ -841,12 +914,18 @@ impl CheckedSession {
         let Some(identity) = entry_identity(actual)? else {
             return Err(io::Error::other("移动后的目录项不存在，无法记录身份"));
         };
-        let record = serde_json::json!({
+        let mut record = serde_json::json!({
             "version": 1,
             "old": old.to_str().expect("validated log path"),
             "new": actual.to_str().expect("validated log path"),
             "identity": identity.components(),
         });
+        if old.is_relative() || actual.is_relative() {
+            record["absolute_paths"] = serde_json::to_value(AbsolutePaths::try_from([
+                std::path::absolute(old)?,
+                std::path::absolute(actual)?,
+            ])?)?;
+        }
         write_line(
             self.identity
                 .as_mut()
@@ -1019,6 +1098,14 @@ fn open_log(path: &Path, append: bool) -> io::Result<File> {
 }
 
 pub(crate) fn check_source_log_safety(source: &Path) -> io::Result<()> {
+    check_source_text(source)?;
+    if source.is_relative() {
+        check_source_text(&std::path::absolute(source)?)?;
+    }
+    Ok(())
+}
+
+fn check_source_text(source: &Path) -> io::Result<()> {
     let text = source
         .to_str()
         .ok_or_else(|| io::Error::other("路径无法编码为 UTF-8"))?;
@@ -1046,6 +1133,9 @@ pub(crate) fn check_target_log_safety(target: &Path) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             format!("目标路径包含日志分隔符 {SEPARATOR}，无法安全写入日志"),
         ));
+    }
+    if target.is_relative() {
+        check_source_text(&std::path::absolute(target)?)?;
     }
     Ok(())
 }
@@ -1168,7 +1258,7 @@ mod tests {
         session.record(&source, &target).unwrap();
         let (identities, warnings) = logger.read_identities(&logger.read_last()).unwrap();
         assert!(warnings.is_empty());
-        assert!(identities[0].is_some());
+        assert!(identities[0].identity.is_some());
         let record: serde_json::Value =
             serde_json::from_str(fs::read_to_string(&logger.identity_path).unwrap().trim())
                 .unwrap();
@@ -1238,7 +1328,7 @@ mod tests {
         let (identities, warnings) = logger.read_identities(&logger.read_last()).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(identities.len(), 2);
-        assert_ne!(identities[0], identities[1]);
+        assert_ne!(identities[0].identity, identities[1].identity);
     }
 
     #[test]
@@ -1331,7 +1421,8 @@ mod tests {
         drop(session);
         let (identities, warnings) = logger.read_identities(&logger.read_last()).unwrap();
         assert!(warnings.is_empty());
-        assert_eq!(identities, [entry_identity(&b).unwrap()]);
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].identity, entry_identity(&b).unwrap());
         assert!(logger.log_dir.join("history.1.log").exists());
     }
 
