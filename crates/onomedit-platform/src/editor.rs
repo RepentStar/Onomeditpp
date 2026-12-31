@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use onomedit_core::edit_file::{Signature, signature};
 use thiserror::Error;
 
+mod terminal;
+
 pub const QUICK_EXIT: Duration = Duration::from_secs(2);
 pub const POLL_INTERVAL: Duration = Duration::from_millis(300);
 pub const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -169,7 +171,7 @@ impl ChildGuard {
         Ok(status)
     }
 
-    fn terminate_foreground(&mut self) {
+    fn terminate_foreground(&mut self, terminal: terminal::State) {
         if self.exited {
             return;
         }
@@ -200,8 +202,13 @@ impl ChildGuard {
                 }
                 let grace_deadline = Instant::now() + GRACEFUL_WAIT;
                 loop {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        use std::os::unix::process::ExitStatusExt;
                         self.exited = true;
+                        // An editor that handled SIGTERM can do its own cleanup.
+                        if status.signal().is_some() {
+                            terminal.restore();
+                        }
                         return;
                     }
                     let remaining = grace_deadline.saturating_duration_since(Instant::now());
@@ -212,8 +219,10 @@ impl ChildGuard {
                 }
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        let killed = child.kill().is_ok();
+        if child.wait().is_ok() && killed {
+            terminal.restore();
+        }
         self.exited = true;
     }
 }
@@ -257,6 +266,9 @@ pub fn launch_and_wait(
             return Err(EditorError::NotFound(args[0].clone()));
         }
     };
+    let foreground_process_editor = is_foreground_process_editor(&executable)
+        || (!graphical_vim && is_gui_vim_executable(Path::new(&args[0])));
+    let terminal = (foreground_process_editor && !graphical_vim).then(terminal::State::capture);
     let started = Instant::now();
     let deadline = compute_deadline(started, timeout);
     let child = spawn(&executable, &args[1..], edit_path).map_err(|source| {
@@ -274,8 +286,6 @@ pub fn launch_and_wait(
     })?;
     let pid = child.id();
     let mut process = ChildGuard::new(child);
-    let foreground_process_editor = is_foreground_process_editor(&executable)
-        || (!graphical_vim && is_gui_vim_executable(Path::new(&args[0])));
     let explicit_wait = !multi_tab
         && (has_explicit_wait_flag(&args[1..]) || graphical_vim_blocks(graphical_vim, &args[1..]));
     let save_polling_editor = uses_save_polling(&executable);
@@ -326,8 +336,8 @@ pub fn launch_and_wait(
         });
         let status = match observed {
             Err(EditorError::Timeout) => {
-                if foreground_process_editor && !graphical_vim {
-                    process.terminate_foreground();
+                if let Some(terminal) = terminal {
+                    process.terminate_foreground(terminal);
                 }
                 onomedit_core::debug_warn!(
                     "platform.editor",

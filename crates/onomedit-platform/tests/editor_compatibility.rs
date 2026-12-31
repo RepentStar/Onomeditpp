@@ -934,6 +934,30 @@ fn poll_save_waits_for_truncate_then_write_save_to_settle() {
 
 #[test]
 fn foreground_terminal_editor_is_terminated_on_timeout() {
+    // Keep the simulated timeout away from the developer's own terminal and
+    // verify that cleanup does not leak control sequences into either pipe.
+    const CHILD: &str = "ONOMEDIT_TEST_REDIRECTED_EDITOR";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "foreground_terminal_editor_is_terminated_on_timeout",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert!(!output.stdout.contains(&0x1b));
+        assert!(!output.stderr.contains(&0x1b));
+        return;
+    }
+
     let root = tempfile::tempdir().unwrap();
     let nvim_exe = named_test_editor(root.path(), if cfg!(windows) { "nvim.exe" } else { "nvim" });
 
