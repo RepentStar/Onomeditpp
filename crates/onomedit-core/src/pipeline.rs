@@ -532,6 +532,7 @@ impl RenamePipeline {
                 pairs.len(),
                 compile_eval_ms
             );
+            check_ordinary_dependencies(&pairs)?;
             Ok(PlanOutcome::Ordinary(pairs))
         }
     }
@@ -1294,6 +1295,41 @@ fn materialize_ordinary_target(
     }
 }
 
+// A later move must not relocate a previous result or claim a directory
+// created for another row. Reserve those directories for suffix allocation too.
+fn ordinary_ancestors(pairs: &[RenamePair]) -> HashSet<String> {
+    let mut parents = HashSet::new();
+    for pair in pairs.iter().filter(|pair| pair.old != pair.requested_new) {
+        for path in [&pair.old, &pair.requested_new] {
+            let key = path_key(path);
+            for parent in Path::new(&key).ancestors().skip(1) {
+                if !parents.insert(parent.to_string_lossy().into_owned()) {
+                    break;
+                }
+            }
+        }
+    }
+    parents
+}
+
+fn check_ordinary_dependencies(pairs: &[RenamePair]) -> io::Result<()> {
+    let parents = ordinary_ancestors(pairs);
+    for (index, pair) in pairs.iter().enumerate() {
+        if pair.old != pair.requested_new
+            && (parents.contains(&path_key(&pair.old))
+                || parents.contains(&path_key(&pair.requested_new)))
+        {
+            return Err(io::Error::other(absolute_path::row_error(
+                index + 1,
+                &pair.old,
+                &pair.requested_new,
+                "存在目录依赖，请拆成多次执行",
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_target_source_dependencies(
     pairs: &[RenamePair],
     source_keys: &HashSet<String>,
@@ -1695,6 +1731,24 @@ impl Renamer {
         move_entry: impl FnMut(&Path, &Path) -> io::Result<()>,
     ) -> Result<RenameResult, DuplicateTargetError> {
         check_duplicate_targets(pairs)?;
+        if self.checked_log.is_none()
+            && !self.exact_targets
+            && let Err(error) = check_ordinary_dependencies(pairs)
+        {
+            return Ok(RenameResult {
+                failed: pairs
+                    .iter()
+                    .map(|pair| {
+                        (
+                            pair.old.clone(),
+                            pair.requested_new.clone(),
+                            error.to_string(),
+                        )
+                    })
+                    .collect(),
+                ..RenameResult::default()
+            });
+        }
         if let Some(logger) = self.logger.take() {
             match logger.begin_checked_session(false) {
                 Ok(log) => self.checked_log = Some(log),
@@ -1800,6 +1854,9 @@ impl Renamer {
             .iter()
             .flat_map(|pair| [path_key(&pair.old), path_key(&pair.requested_new)])
             .collect();
+        if !is_restore && !self.exact_targets {
+            reserved.extend(ordinary_ancestors(pairs));
+        }
         let mut done = vec![false; pairs.len()];
         let mut failed_deps = HashSet::new();
 
@@ -2514,6 +2571,7 @@ impl Renamer {
         logger: Option<RenameLogger>,
     ) -> Result<RenameResult, PipelineError> {
         check_duplicate_targets(pairs)?;
+        check_ordinary_dependencies(pairs)?;
         if logger.is_some() {
             for pair in pairs {
                 if pair.old != pair.requested_new {
@@ -2535,6 +2593,7 @@ impl Renamer {
         snapshot: IdentitySnapshot,
     ) -> Result<RenameResult, PipelineError> {
         check_duplicate_targets(pairs)?;
+        check_ordinary_dependencies(pairs)?;
         if logger.is_some() {
             for pair in pairs {
                 if pair.old != pair.requested_new {
@@ -5461,6 +5520,79 @@ mod tests {
             fs::read_to_string(dir.path().join("b (1).txt")).unwrap(),
             "A"
         );
+    }
+
+    #[test]
+    fn ordinary_directory_dependencies_abort_before_resetting_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        let folder = dir.path().join("D");
+        let target = dir.path().join("E");
+        fs::write(&file, "payload").unwrap();
+        fs::create_dir(&folder).unwrap();
+        let logger = RenameLogger::new(dir.path().join("log"));
+        logger
+            .record(&dir.path().join("before"), &dir.path().join("after"))
+            .unwrap();
+        let history = logger.read_last();
+        let pipeline = RenamePipeline::new(Config {
+            path_type: PathType::Full,
+            respect_gitignore: false,
+            ..Config::default()
+        });
+        for parent in [&folder, &target] {
+            let child = parent.join("f.txt");
+            for dry_run in [false, true] {
+                let session = pipeline
+                    .prepare(&[file.display().to_string(), folder.display().to_string()])
+                    .unwrap();
+                fs::write(
+                    session.edit_path(),
+                    format!("{}\n{}\n", child.display(), target.display()),
+                )
+                .unwrap();
+                let error = pipeline
+                    .complete(session, dry_run, Some(logger.clone()))
+                    .unwrap_err();
+                assert!(error.to_string().contains("存在目录依赖"), "{error}");
+            }
+            assert!(
+                Renamer::run_checked(
+                    &[pair(&folder, &target), pair(&file, &child)],
+                    Some(logger.clone())
+                )
+                .is_err()
+            );
+            assert_eq!(logger.read_last(), history);
+            assert_eq!(fs::read(&file).unwrap(), b"payload");
+            assert!(folder.is_dir() && !target.exists() && !child.exists());
+        }
+    }
+
+    #[test]
+    fn ordinary_numbering_reserves_future_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let occupied = dir.path().join("out");
+        let child = dir.path().join("out (1)/child");
+        let file = dir.path().join("file");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&occupied).unwrap();
+        fs::write(&file, "payload").unwrap();
+        let logger = RenameLogger::new(dir.path().join("log"));
+        let result = Renamer::run_checked(
+            &[pair(&src, &occupied), pair(&file, &child)],
+            Some(logger.clone()),
+        )
+        .unwrap();
+        let actual = dir.path().join("out (2)");
+        assert_eq!(
+            result.success,
+            [(src, actual.clone()), (file, child.clone())]
+        );
+        assert_eq!(logger.read_last(), result.success);
+        assert!(actual.is_dir() && occupied.is_dir());
+        assert_eq!(fs::read(child).unwrap(), b"payload");
     }
 
     #[test]
