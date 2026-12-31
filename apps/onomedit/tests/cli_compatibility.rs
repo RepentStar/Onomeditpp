@@ -978,6 +978,16 @@ fn absolute_cli_edit_move_and_restore_from_another_directory() {
         );
         if archive {
             logger.begin_session().unwrap();
+            let saved = origin.join("saved.txt");
+            fs::rename(&target, &saved).unwrap();
+            fs::write(&target, b"replacement").unwrap();
+            let rejected = cli(dir.path(), &["restore", "--all", "--yes"], None);
+            assert!(!rejected.status.success(), "{rejected:?}");
+            assert_eq!(fs::read(&target).unwrap(), b"replacement");
+            assert!(!source.exists() && !dir.path().join("original.txt").exists());
+            assert_eq!(logger.snapshot(true).unwrap().entries().len(), 1);
+            fs::remove_file(&target).unwrap();
+            fs::rename(&saved, &target).unwrap();
         }
         let restored = cli(dir.path(), &["restore", "--yes"], None);
         assert!(restored.status.success(), "{restored:?}");

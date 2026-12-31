@@ -76,7 +76,7 @@ impl TryFrom<[PathBuf; 2]> for AbsolutePaths {
         if !paths.iter().all(|path| path.is_absolute()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "撤销路径必须为绝对路径",
+                "身份记录格式无效",
             ));
         }
         check_source_log_safety(&paths[0])?;
@@ -161,6 +161,7 @@ enum LegacySource {
 #[derive(Debug, Clone)]
 pub struct RestoreSnapshot {
     entries: Vec<(PathBuf, PathBuf)>,
+    relative_base: Option<PathBuf>,
     entry_refs: Vec<SnapshotEntryRef>,
     identities: Vec<Option<Identity>>,
     legacy_source: Option<LegacySource>,
@@ -228,7 +229,11 @@ impl RestoreSnapshot {
     }
 
     pub(crate) fn verify(&self, logger: &RenameLogger) -> io::Result<()> {
-        if read_optional(&logger.last_path)? != self.last_bytes
+        if self
+            .relative_base
+            .as_ref()
+            .is_some_and(|base| !std::env::current_dir().is_ok_and(|current| current == *base))
+            || read_optional(&logger.last_path)? != self.last_bytes
             || read_optional(&logger.history_path)? != self.history_bytes
             || read_optional(&logger.identity_path)? != self.identity_bytes
             || logger.read_undo_bytes()? != self.undo_bytes
@@ -441,6 +446,11 @@ impl RenameLogger {
             legacy_source
         );
         Ok(RestoreSnapshot {
+            relative_base: entries
+                .iter()
+                .any(|(old, new)| old.is_relative() || new.is_relative())
+                .then(std::env::current_dir)
+                .transpose()?,
             entries,
             entry_refs,
             identities,
@@ -1297,6 +1307,37 @@ mod tests {
         fs::hard_link(&referent, &logger.last_path).unwrap();
         assert!(logger.begin_checked_session(true).is_err());
         assert_eq!(fs::read_to_string(&referent).unwrap(), "preserve\n");
+    }
+
+    #[test]
+    fn relative_undo_rejects_invalid_absolute_paths_and_changed_confirmation_base() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let relative = dir
+            .path()
+            .strip_prefix(std::env::current_dir().unwrap())
+            .unwrap();
+        let logger = RenameLogger::new(dir.path().join("log"));
+        let old = relative.join("before");
+        let new = relative.join("after");
+        fs::write(&old, "payload").unwrap();
+        crate::Renamer::run_checked(&[crate::RenamePair::new(&old, &new)], Some(logger.clone()))
+            .unwrap();
+        let mut snapshot = logger.snapshot(false).unwrap();
+        assert_eq!(
+            snapshot.relative_base.as_deref(),
+            Some(std::env::current_dir().unwrap().as_path())
+        );
+        // Simulate a different working directory without changing the test process.
+        snapshot.relative_base = Some(dir.path().to_owned());
+        assert!(crate::pipeline::restore_snapshot(&logger, &snapshot, None).is_err());
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&logger.identity_path).unwrap()).unwrap();
+        record["absolute_paths"][0] = serde_json::json!("relative");
+        fs::write(&logger.identity_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(logger.snapshot(false).is_err());
+        assert!(!old.exists());
+        assert_eq!(fs::read(&new).unwrap(), b"payload");
+        assert_eq!(logger.read_last(), [(old, new)]);
     }
 
     #[test]
