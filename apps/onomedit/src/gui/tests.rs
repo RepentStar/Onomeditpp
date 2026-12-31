@@ -2420,6 +2420,7 @@ fn quick_edit_date_buttons_apply_distinct_templates_to_all_rows() {
     app.view = View::QuickEdit(QuickEditState::new(
         vec![root.path().join("a.jpg"), root.path().join("b.tif")],
         PathType::Stem,
+        IdentitySnapshot::default(),
     ));
     let context = egui::Context::default();
     let palette = app.palette();
@@ -2471,7 +2472,11 @@ fn quick_edit_find_replace_and_template_plan_requires_confirmation() {
     fs::write(&a, "a").unwrap();
     fs::write(&b, "b").unwrap();
 
-    let mut state = QuickEditState::new(vec![a.clone(), b.clone()], PathType::Stem);
+    let mut state = QuickEditState::new(
+        vec![a.clone(), b.clone()],
+        PathType::Stem,
+        IdentitySnapshot::default(),
+    );
     assert_eq!(state.line_count(), 2);
     state.find_text = "photo-".into();
     state.replace_text = "trip-".into();
@@ -2496,6 +2501,7 @@ fn quick_edit_find_replace_and_template_plan_requires_confirmation() {
         &context,
         vec![a.clone(), b.clone()],
         PathType::Stem,
+        IdentitySnapshot::capture(app.raw_paths.iter().map(|path| path.as_path())).unwrap(),
         "${seq(width=3)}-img\n${seq(width=3)}-img".into(),
         false,
     );
@@ -2574,7 +2580,8 @@ fn all_refactored_views_render_cleanly_in_dark_and_light_modes() {
         });
 
         // Quick edit view
-        app.open_quick_edit();
+        app.open_quick_edit(&egui::Context::default());
+        wait_for_worker(&mut app);
         assert!(matches!(app.view, View::QuickEdit(_)));
         let _ = context.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -2664,7 +2671,11 @@ fn quick_edit_preserves_trailing_empty_line_and_crlf_and_exact_item_order() {
     fs::write(&b, "b").unwrap();
 
     // 1. Ext mode with trailing empty line (extensionless file) must plan cleanly without LineCount mismatch.
-    let mut state = QuickEditState::new(vec![a.clone(), b.clone()], PathType::Ext);
+    let mut state = QuickEditState::new(
+        vec![a.clone(), b.clone()],
+        PathType::Ext,
+        IdentitySnapshot::default(),
+    );
     assert_eq!(state.buffer, ".txt\n");
     assert_eq!(state.line_count(), 2);
 
@@ -2686,6 +2697,7 @@ fn quick_edit_preserves_trailing_empty_line_and_crlf_and_exact_item_order() {
         &context,
         vec![a.clone(), b.clone()],
         PathType::Ext,
+        IdentitySnapshot::capture(app.raw_paths.iter().map(|path| path.as_path())).unwrap(),
         ".md\r\n".into(),
         true,
     );
@@ -2705,6 +2717,53 @@ fn quick_edit_preserves_trailing_empty_line_and_crlf_and_exact_item_order() {
 }
 
 #[test]
+fn quick_edit_rejects_replacement_between_open_and_submit() {
+    for (language, expected) in [("zh-CN", "身份已变化"), ("en-US", "identity changed")] {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("a.txt");
+        let moved = root.path().join("saved.txt");
+        let other = root.path().join("other.txt");
+        fs::write(&original, "original").unwrap();
+        fs::write(&other, "unchanged").unwrap();
+        let context = egui::Context::default();
+        let mut app = test_app();
+        app.logger = RenameLogger::new(root.path().join("logs"));
+        app.config.language = language.into();
+        app.busy = false;
+        app.add_paths([original.clone(), other.clone()]);
+        app.open_quick_edit(&context);
+        wait_for_worker(&mut app);
+        let View::QuickEdit(state) = app.view.clone() else {
+            panic!("missing editor")
+        };
+        fs::rename(&original, &moved).unwrap();
+        fs::write(&original, "replacement").unwrap();
+        app.start_quick_edit_plan(
+            &context,
+            state.paths,
+            state.path_type,
+            state.identities,
+            "changed\nchanged-other".into(),
+            false,
+        );
+        wait_until_idle(&mut app);
+        assert!(
+            app.alert
+                .as_deref()
+                .is_some_and(|message| message.contains(expected)),
+            "{:?}",
+            app.alert
+        );
+        assert!(matches!(app.view, View::QuickEdit(_)));
+        assert_eq!(fs::read(original).unwrap(), b"replacement");
+        assert_eq!(fs::read(moved).unwrap(), b"original");
+        assert_eq!(fs::read(other).unwrap(), b"unchanged");
+        assert!(!app.logger.log_dir.exists());
+        app.join_all_workers();
+    }
+}
+
+#[test]
 fn open_quick_edit_flushes_pending_refresh_before_capturing_paths() {
     let root = tempfile::tempdir().unwrap();
     let a = root.path().join("alpha.txt");
@@ -2715,7 +2774,8 @@ fn open_quick_edit_flushes_pending_refresh_before_capturing_paths() {
     app.shown_paths.clear();
     app.refresh_pending = true;
 
-    app.open_quick_edit();
+    app.open_quick_edit(&egui::Context::default());
+    wait_for_worker(&mut app);
     assert!(!app.refresh_pending);
     let View::QuickEdit(state) = &app.view else {
         panic!("expected quick edit view: {}", app.status);
@@ -2927,7 +2987,8 @@ fn mini_viewport_threshold_and_mini_views_render_cleanly() {
                 app.show_main_mini(ctx, ui, &palette);
             });
         });
-        app.open_quick_edit();
+        app.open_quick_edit(&egui::Context::default());
+        wait_for_worker(&mut app);
         let _ = context.run(mini_input.clone(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 app.show_quick_edit(ctx, ui, &palette);
@@ -4396,6 +4457,7 @@ fn vanished_glob_like_selection_does_not_match_unrelated_files_in_gui_planning()
     fs::write(&vanished, "vanished").unwrap();
     fs::write(&unrelated, "unrelated").unwrap();
     fs::write(&kept, "kept").unwrap();
+    let vanished_snapshot = IdentitySnapshot::capture([vanished.as_path()]).unwrap();
     fs::remove_file(&vanished).unwrap();
 
     let context = egui::Context::default();
@@ -4439,6 +4501,7 @@ fn vanished_glob_like_selection_does_not_match_unrelated_files_in_gui_planning()
         &context,
         vec![vanished],
         PathType::Stem,
+        vanished_snapshot,
         "renamed".into(),
         true,
     );
@@ -4631,7 +4694,8 @@ fn followup_user_actions_clear_exit_after_timer() {
     wait_for_refresh(&mut app);
 
     arm(&mut app);
-    app.open_quick_edit();
+    app.open_quick_edit(&egui::Context::default());
+    wait_for_worker(&mut app);
     assert!(app.close_at.is_none());
 
     arm(&mut app);
@@ -4639,6 +4703,7 @@ fn followup_user_actions_clear_exit_after_timer() {
         &context,
         vec![file_a.clone()],
         PathType::Stem,
+        IdentitySnapshot::capture(app.raw_paths.iter().map(|path| path.as_path())).unwrap(),
         "b".into(),
         true,
     );
@@ -4990,6 +5055,7 @@ fn template_confirmation_blocks_an_unchecked_chain_before_starting_a_worker() {
         &context,
         app.raw_paths.clone(),
         PathType::Name,
+        IdentitySnapshot::capture(app.raw_paths.iter().map(|path| path.as_path())).unwrap(),
         "b${ext}\nc${ext}".into(),
         false,
     );
@@ -5184,7 +5250,11 @@ fn saving_auto_rules_preserves_main_view_session_gitignore_and_sort_overrides() 
 
 #[test]
 fn quick_edit_preserves_a_literal_carriage_return_before_a_row_separator() {
-    let mut state = QuickEditState::new(vec!["Icon\r".into(), "second.txt".into()], PathType::Name);
+    let mut state = QuickEditState::new(
+        vec!["Icon\r".into(), "second.txt".into()],
+        PathType::Name,
+        IdentitySnapshot::default(),
+    );
     assert_eq!(state.normalized_buffer(), "Icon\r\nsecond.txt");
     state.prefix_text = "pre-".into();
     state.apply_prefix_suffix();
@@ -5209,6 +5279,7 @@ fn quick_edit_plan_keeps_unchanged_carriage_return_row_when_renaming_a_sibling()
         &egui::Context::default(),
         app.raw_paths.clone(),
         PathType::Name,
+        IdentitySnapshot::capture(app.raw_paths.iter().map(|path| path.as_path())).unwrap(),
         "Icon\r\nrenamed.txt".into(),
         true,
     );
@@ -5226,7 +5297,11 @@ fn quick_edit_plan_keeps_unchanged_carriage_return_row_when_renaming_a_sibling()
 
 #[test]
 fn quick_edit_preserves_standalone_carriage_return_while_normalizing_crlf() {
-    let mut state = QuickEditState::new(vec![std::path::PathBuf::from("Icon\r")], PathType::Name);
+    let mut state = QuickEditState::new(
+        vec![std::path::PathBuf::from("Icon\r")],
+        PathType::Name,
+        IdentitySnapshot::default(),
+    );
     assert_eq!(state.normalized_buffer(), "Icon\r");
     assert_eq!(state.line_count(), 1);
 

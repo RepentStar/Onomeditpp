@@ -21,6 +21,7 @@ pub(crate) enum Operation {
 
 pub(crate) enum WorkerEvent {
     Status(String),
+    QuickEditReady(Box<QuickEditState>),
     ClipboardRead {
         generation: u64,
         paths: Vec<PathBuf>,
@@ -272,6 +273,7 @@ impl SettingsDraft {
 
 #[derive(Debug, Clone)]
 pub(crate) struct QuickEditState {
+    pub(crate) identities: IdentitySnapshot,
     pub(crate) path_type: PathType,
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) originals: Vec<String>,
@@ -286,13 +288,18 @@ pub(crate) struct QuickEditState {
 }
 
 impl QuickEditState {
-    pub(crate) fn new(paths: Vec<PathBuf>, path_type: PathType) -> Self {
+    pub(crate) fn new(
+        paths: Vec<PathBuf>,
+        path_type: PathType,
+        identities: IdentitySnapshot,
+    ) -> Self {
         let originals: Vec<String> = paths
             .iter()
             .map(|path| PathItem::new(path).serialize(path_type))
             .collect();
         let buffer = originals.join("\n");
         Self {
+            identities,
             path_type,
             paths,
             originals,

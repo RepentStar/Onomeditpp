@@ -27,8 +27,8 @@ use onomedit_core::config::{self, Config};
 use onomedit_core::journal::{RenameLogger, RestoreSnapshot};
 use onomedit_core::path::{PathItem, PathType};
 use onomedit_core::pipeline::{
-    DuplicateTargetError, RenamePipeline, RenameResult, Renamer, find_duplicate_targets,
-    restore_snapshot,
+    DuplicateTargetError, IdentitySnapshot, RenamePipeline, RenameResult, Renamer,
+    find_duplicate_targets, restore_snapshot,
 };
 use onomedit_core::presets::{self, DuplicatePolicy, PresetError, PresetStore};
 use onomedit_platform::{clipboard, editor};
@@ -498,7 +498,7 @@ impl OnomeditApp {
         self.worker_handles.push(handle);
     }
 
-    pub(crate) fn open_quick_edit(&mut self) {
+    pub(crate) fn open_quick_edit(&mut self, context: &egui::Context) {
         if self.busy || self.clipboard_pending() {
             return;
         }
@@ -517,10 +517,20 @@ impl OnomeditApp {
             self.shown_paths.len(),
             self.path_type
         );
-        self.view = View::QuickEdit(QuickEditState::new(
-            self.shown_paths.clone(),
-            self.path_type,
-        ));
+        let paths = self.shown_paths.clone();
+        let path_type = self.path_type;
+        self.busy = true;
+        self.status = self
+            .language()
+            .text("后台线程：正在生成内置编辑计划…")
+            .to_owned();
+        self.spawn_busy_worker(context, move |_, _| {
+            let identities = IdentitySnapshot::capture(paths.iter().map(PathBuf::as_path))
+                .map_err(|error| error.to_string())?;
+            Ok(WorkerEvent::QuickEditReady(Box::new(QuickEditState::new(
+                paths, path_type, identities,
+            ))))
+        });
     }
 
     pub(crate) fn start_quick_edit_plan(
@@ -528,6 +538,7 @@ impl OnomeditApp {
         context: &egui::Context,
         paths: Vec<PathBuf>,
         path_type: PathType,
+        identities: IdentitySnapshot,
         edited_buffer: String,
         dry_run: bool,
     ) {
@@ -608,7 +619,13 @@ impl OnomeditApp {
                     .zip(&paths)
                     .any(|(item, expected)| item.full() != expected.as_path())
             {
-                return Err(language.text("源目录项与编辑计划不匹配").to_owned());
+                return Err(translate_core_message("源目录项与编辑计划不匹配", language));
+            }
+            if session.identity_snapshot() != identities {
+                return Err(translate_core_message(
+                    "源目录项身份已变化，已跳过",
+                    language,
+                ));
             }
             let mut content = if edited_buffer.contains("\r\n") {
                 let originals: Vec<_> = session
@@ -647,7 +664,7 @@ impl OnomeditApp {
             // Built-in editor always goes to Confirmation/Preview so users review changes safely.
             Ok(WorkerEvent::Planned {
                 pairs,
-                identities: session.identity_snapshot(),
+                identities,
                 base,
                 config: Box::new(settings),
                 dry_run,
@@ -1644,6 +1661,11 @@ impl OnomeditApp {
                             self.refresh_generation
                         );
                     }
+                }
+                WorkerEvent::QuickEditReady(state) => {
+                    self.busy = false;
+                    self.status = language.text("内置编辑").to_owned();
+                    self.view = View::QuickEdit(*state);
                 }
                 WorkerEvent::Planned {
                     pairs,

@@ -202,7 +202,7 @@ impl OnomeditApp {
                             if theme::tinted_button(ui, palette, language.text("内置编辑"))
                                 .clicked()
                             {
-                                self.open_quick_edit();
+                                self.open_quick_edit(context);
                             }
                             if ui
                                 .button(language.text("应用规则"))

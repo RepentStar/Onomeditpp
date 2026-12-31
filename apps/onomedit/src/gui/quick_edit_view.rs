@@ -331,7 +331,8 @@ impl OnomeditApp {
             let paths = state.paths.clone();
             let path_type = state.path_type;
             let buffer = state.buffer.clone();
-            self.start_quick_edit_plan(context, paths, path_type, buffer, dry_run);
+            let identities = state.identities.clone();
+            self.start_quick_edit_plan(context, paths, path_type, identities, buffer, dry_run);
         } else if go_back {
             self.view = View::Main;
         }

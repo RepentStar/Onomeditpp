@@ -84,10 +84,22 @@ pub struct PlanSession {
     clipboard_loader: Option<ClipboardLoader>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdentitySnapshot(HashMap<PathBuf, Identity>);
 
 impl IdentitySnapshot {
+    pub fn capture<'a>(paths: impl IntoIterator<Item = &'a Path>) -> io::Result<Self> {
+        paths
+            .into_iter()
+            .map(|path| {
+                entry_identity(path)?
+                    .map(|identity| (path.to_owned(), identity))
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "源目录项不存在"))
+            })
+            .collect::<io::Result<HashMap<_, _>>>()
+            .map(Self)
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -272,18 +284,7 @@ impl RenamePipeline {
         let source_identities = if self.absolute {
             None
         } else {
-            Some(
-                items
-                    .iter()
-                    .map(|item| {
-                        entry_identity(item.full())?
-                            .map(|identity| (item.full().to_owned(), identity))
-                            .ok_or_else(|| {
-                                io::Error::new(io::ErrorKind::NotFound, "源目录项不存在")
-                            })
-                    })
-                    .collect::<io::Result<HashMap<_, _>>>()?,
-            )
+            Some(IdentitySnapshot::capture(items.iter().map(PathItem::full))?.0)
         };
         let batch_now = Local::now().fixed_offset();
         let metadata = items
