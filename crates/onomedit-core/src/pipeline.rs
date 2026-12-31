@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::absolute_path::{self, Source};
-use crate::absolute_rename::MovePlan;
+use crate::absolute_rename::{MovePlan, check_log_conflicts};
 use crate::collection::{self, path_key};
 use crate::config::Config;
 use crate::diff::{diff_text, levenshtein};
@@ -360,7 +360,7 @@ impl RenamePipeline {
         self.finish_plan_outcome_with_logger(session, None)
     }
 
-    fn finish_plan_outcome_with_logger(
+    pub fn finish_plan_outcome_with_logger(
         &self,
         session: &PlanSession,
         logger: Option<&RenameLogger>,
@@ -532,7 +532,7 @@ impl RenamePipeline {
                 pairs.len(),
                 compile_eval_ms
             );
-            check_ordinary_dependencies(&pairs)?;
+            check_ordinary_plan(&pairs, logger)?;
             Ok(PlanOutcome::Ordinary(pairs))
         }
     }
@@ -885,6 +885,9 @@ impl RenamePipeline {
                     pair.requested_new.display()
                 )));
             }
+        }
+        if let Some(log) = &logger {
+            check_log_conflicts(&pairs, log)?;
         }
         let checked = logger
             .as_ref()
@@ -1312,7 +1315,7 @@ fn ordinary_ancestors(pairs: &[RenamePair]) -> HashSet<String> {
     parents
 }
 
-fn check_ordinary_dependencies(pairs: &[RenamePair]) -> io::Result<()> {
+fn check_ordinary_plan(pairs: &[RenamePair], logger: Option<&RenameLogger>) -> io::Result<()> {
     let parents = ordinary_ancestors(pairs);
     for (index, pair) in pairs.iter().enumerate() {
         if pair.old != pair.requested_new
@@ -1326,6 +1329,13 @@ fn check_ordinary_dependencies(pairs: &[RenamePair]) -> io::Result<()> {
                 "存在目录依赖，请拆成多次执行",
             )));
         }
+    }
+    if let Some(logger) = logger {
+        for pair in pairs.iter().filter(|pair| pair.old != pair.requested_new) {
+            check_source_log_safety(&pair.old)?;
+            check_target_log_safety(&pair.requested_new)?;
+        }
+        check_log_conflicts(pairs, logger)?;
     }
     Ok(())
 }
@@ -1591,6 +1601,11 @@ fn template_targets(
         None
     };
 
+    if absolute_target_parents.is_none()
+        && let Some(logger) = logger
+    {
+        check_log_conflicts(&frozen_pairs, logger)?;
+    }
     let source_identities = if session.absolute_sources.is_some() {
         IdentitySnapshot(
             session
@@ -1733,7 +1748,7 @@ impl Renamer {
         check_duplicate_targets(pairs)?;
         if self.checked_log.is_none()
             && !self.exact_targets
-            && let Err(error) = check_ordinary_dependencies(pairs)
+            && let Err(error) = check_ordinary_plan(pairs, self.logger.as_ref())
         {
             return Ok(RenameResult {
                 failed: pairs
@@ -2571,15 +2586,7 @@ impl Renamer {
         logger: Option<RenameLogger>,
     ) -> Result<RenameResult, PipelineError> {
         check_duplicate_targets(pairs)?;
-        check_ordinary_dependencies(pairs)?;
-        if logger.is_some() {
-            for pair in pairs {
-                if pair.old != pair.requested_new {
-                    check_source_log_safety(&pair.old)?;
-                    check_target_log_safety(&pair.requested_new)?;
-                }
-            }
-        }
+        check_ordinary_plan(pairs, logger.as_ref())?;
         let checked = logger
             .as_ref()
             .map(|log| log.begin_checked_session(true))
@@ -2593,15 +2600,7 @@ impl Renamer {
         snapshot: IdentitySnapshot,
     ) -> Result<RenameResult, PipelineError> {
         check_duplicate_targets(pairs)?;
-        check_ordinary_dependencies(pairs)?;
-        if logger.is_some() {
-            for pair in pairs {
-                if pair.old != pair.requested_new {
-                    check_source_log_safety(&pair.old)?;
-                    check_target_log_safety(&pair.requested_new)?;
-                }
-            }
-        }
+        check_ordinary_plan(pairs, logger.as_ref())?;
         let checked = logger
             .as_ref()
             .map(|log| log.begin_checked_session(true))
@@ -2931,7 +2930,9 @@ fn restore_session(
                 restore_entry_refs: Some(phase_refs),
                 ..Renamer::new(None)
             };
-            Ok(renamer.run_pairs(phase_pairs, rename_ensure_parent, Some(checked)))
+            check_log_conflicts(phase_pairs, logger)
+                .map(|()| renamer.run_pairs(phase_pairs, rename_ensure_parent, Some(checked)))
+                .map_err(PipelineError::from)
         };
         if !merge_restore_step(&mut result, checked, phase_pairs, current)? {
             break;
@@ -5520,6 +5521,66 @@ mod tests {
             fs::read_to_string(dir.path().join("b (1).txt")).unwrap(),
             "A"
         );
+    }
+
+    #[test]
+    fn ordinary_and_template_plans_protect_log_directory_before_any_move() {
+        let root = tempfile::tempdir().unwrap();
+        let logger = RenameLogger::new(root.path().join("log"));
+        let file = root.path().join("history.1.log");
+        fs::write(&file, "payload").unwrap();
+        let pipeline = RenamePipeline::new(Config {
+            path_type: PathType::Full,
+            respect_gitignore: false,
+            ..Config::default()
+        });
+        for leaf in ["history.1.log", "${name}"] {
+            for dry_run in [true, false] {
+                let session = pipeline.prepare(&[file.display().to_string()]).unwrap();
+                fs::write(
+                    session.edit_path(),
+                    logger.log_dir.join(leaf).display().to_string(),
+                )
+                .unwrap();
+                let error = pipeline
+                    .complete(session, dry_run, Some(logger.clone()))
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("路径与活动日志目录冲突"),
+                    "{error}"
+                );
+                assert!(!logger.log_dir.exists());
+            }
+        }
+        let session = pipeline.prepare(&[file.display().to_string()]).unwrap();
+        fs::write(
+            session.edit_path(),
+            logger.log_dir.join("${name}").display().to_string(),
+        )
+        .unwrap();
+        let PlanOutcome::Template(plan) = pipeline.finish_plan_outcome(&session).unwrap() else {
+            panic!("template")
+        };
+        assert!(
+            pipeline
+                .execute_template_plan(&plan, &[0], Some(logger.clone()))
+                .is_err()
+        );
+        assert!(!logger.log_dir.exists());
+        logger.begin_session().unwrap();
+        let undo = fs::read(&logger.undo_path).unwrap();
+        for path in [&logger.last_path, &logger.log_dir, root.path()] {
+            assert!(
+                Renamer::run_checked(
+                    &[pair(path, &root.path().join("other"))],
+                    Some(logger.clone())
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(fs::read(&logger.undo_path).unwrap(), undo);
+        assert_eq!(fs::read(&file).unwrap(), b"payload");
+        assert!(logger.read_last().is_empty());
     }
 
     #[test]

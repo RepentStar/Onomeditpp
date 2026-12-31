@@ -39,6 +39,7 @@ fn test_app() -> OnomeditApp {
     let (sender, receiver) = mpsc::channel();
     OnomeditApp {
         window: Default::default(),
+        logger: RenameLogger::new(tempfile::tempdir().unwrap().path().join("log")),
         config: Config {
             exit_after: true,
             ..Config::default()

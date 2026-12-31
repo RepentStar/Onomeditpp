@@ -31,10 +31,95 @@ impl Move {
     }
 }
 
+struct LogProtection {
+    path: PathBuf,
+    parent: Parent,
+    entries: Vec<Identity>,
+}
+
+impl LogProtection {
+    fn read(logger: &RenameLogger) -> io::Result<Self> {
+        let path = std::path::absolute(&logger.log_dir)?;
+        check_log_dir(&path)?;
+        let parent = Parent::read(&path)?;
+        let mut log_entries = Vec::new();
+        if parent.missing.is_empty() {
+            let logger = RenameLogger::new(&parent.resolved);
+            for path in [
+                &logger.last_path,
+                &logger.history_path,
+                &logger.error_path,
+                &logger.identity_path,
+                &logger.undo_path,
+                &logger.log_dir.join("operation.lock"),
+            ] {
+                if let Some(entry) = entry_identity(path)? {
+                    log_entries.push(entry);
+                    if native_move::is_redirect(&fs::symlink_metadata(path)?) {
+                        match native_move::identity(path, true) {
+                            Ok(referent) => log_entries.push(referent),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            path,
+            parent,
+            entries: log_entries,
+        })
+    }
+
+    fn conflicts(&self, path: &Path, parent: &Parent, identity: Option<Identity>) -> bool {
+        let entry_key = parent.child_key(path);
+        let log_key = key(&self.parent.resolved);
+        self.parent
+            .ancestors(&self.path)
+            .any(|ancestor| ancestor == entry_key)
+            || parent
+                .ancestors(parent_of(path))
+                .any(|ancestor| ancestor == log_key)
+            || identity.is_some_and(|id| self.entries.contains(&id))
+    }
+}
+
+pub(crate) fn check_log_conflicts(pairs: &[RenamePair], logger: &RenameLogger) -> io::Result<()> {
+    let protection = LogProtection::read(logger)?;
+    let mut parents = HashMap::new();
+    for (index, pair) in pairs.iter().enumerate() {
+        if pair.old == pair.requested_new {
+            continue;
+        }
+        for path in [&pair.old, &pair.requested_new] {
+            let path = std::path::absolute(path)?;
+            let Some(parent) = path.parent().filter(|_| path.file_name().is_some()) else {
+                return Err(io::Error::other("根目录不能作为移动源"));
+            };
+            let parent = match parents.entry(parent.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(Parent::read(parent)?)
+                }
+            };
+            if protection.conflicts(&path, parent, entry_identity(&path)?) {
+                return Err(io::Error::other(absolute_path::row_error(
+                    index + 1,
+                    &pair.old,
+                    &pair.requested_new,
+                    "路径与活动日志目录冲突",
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct MovePlan {
     moves: Vec<Move>,
     reserved: HashSet<PathBuf>,
-    logs: Option<(PathBuf, Parent)>,
+    logs: Option<LogProtection>,
 }
 
 impl MovePlan {
@@ -72,39 +157,7 @@ impl MovePlan {
         {
             return Err(PipelineError::Absolute("源目录项与编辑计划不匹配".into()));
         }
-        let logs = logger
-            .map(|logger| -> io::Result<_> {
-                let path = absolute_path::lexical(&std::env::current_dir()?.join(&logger.log_dir));
-                check_log_dir(&path)?;
-                let parent = Parent::read(&path)?;
-                Ok((path, parent))
-            })
-            .transpose()?;
-        let mut log_entries = Vec::new();
-        if let Some((_, parent)) = &logs
-            && parent.missing.is_empty()
-        {
-            let logger = RenameLogger::new(&parent.resolved);
-            for path in [
-                &logger.last_path,
-                &logger.history_path,
-                &logger.error_path,
-                &logger.identity_path,
-                &logger.undo_path,
-                &logger.log_dir.join("operation.lock"),
-            ] {
-                if let Some(entry) = entry_identity(path)? {
-                    log_entries.push(entry);
-                    if native_move::is_redirect(&fs::symlink_metadata(path)?) {
-                        match native_move::identity(path, true) {
-                            Ok(referent) => log_entries.push(referent),
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                }
-            }
-        }
+        let logs = logger.map(LogProtection::read).transpose()?;
 
         let mut moves = Vec::<Move>::with_capacity(pairs.len());
         let mut goals = HashMap::<PathBuf, usize>::new();
@@ -125,36 +178,23 @@ impl MovePlan {
             let target_key = movement.target_key();
             let source_parent = parent_of(&movement.source.path);
             let target_parent = parent_of(&movement.target);
-            if let Some((log_path, log_parent)) = &logs {
-                let log_key = key(&log_parent.resolved);
-                if log_parent
-                    .ancestors(log_path)
-                    .any(|ancestor| ancestor == source_key || ancestor == target_key)
-                    || movement
-                        .source
-                        .parent
-                        .ancestors(source_parent)
-                        .any(|ancestor| ancestor == log_key)
-                    || movement
-                        .parent
-                        .ancestors(target_parent)
-                        .any(|ancestor| ancestor == log_key)
-                    || log_entries.contains(&movement.source.identity)
-                    || movement
-                        .occupant
-                        .is_some_and(|entry| log_entries.contains(&entry))
-                {
-                    crate::debug_warn!(
-                        "core.absolute_rename",
-                        "build active_log_conflict row={} source={:?} target={:?}",
-                        movement.row,
-                        movement.source.path.display(),
-                        movement.target.display()
-                    );
-                    return Err(PipelineError::Absolute(
-                        movement.describe("路径与活动日志目录冲突"),
-                    ));
-                }
+            if let Some(log) = &logs
+                && (log.conflicts(
+                    &movement.source.path,
+                    &movement.source.parent,
+                    Some(movement.source.identity),
+                ) || log.conflicts(&movement.target, &movement.parent, movement.occupant))
+            {
+                crate::debug_warn!(
+                    "core.absolute_rename",
+                    "build active_log_conflict row={} source={:?} target={:?}",
+                    movement.row,
+                    movement.source.path.display(),
+                    movement.target.display()
+                );
+                return Err(PipelineError::Absolute(
+                    movement.describe("路径与活动日志目录冲突"),
+                ));
             }
             ancestors.extend(movement.source.parent.ancestors(source_parent));
             if !movement.skipped {
@@ -201,7 +241,7 @@ impl MovePlan {
             moves.len(),
             moves.iter().filter(|m| m.skipped).count(),
             logs.is_some(),
-            log_entries.len()
+            logs.as_ref().map_or(0, |log| log.entries.len())
         );
         Ok(Self {
             moves,
@@ -289,7 +329,7 @@ impl MovePlan {
             checked
         } else {
             opened_log = logs
-                .map(|(path, parent)| {
+                .map(|LogProtection { path, parent, .. }| {
                     check_log_dir(&path)?;
                     runner.check_parent(&path, &parent, true)?;
                     check_log_dir(&path)?;

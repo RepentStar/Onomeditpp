@@ -93,6 +93,7 @@ pub fn run() -> eframe::Result<()> {
 
 pub(crate) struct OnomeditApp {
     window: window::WindowSizing,
+    logger: RenameLogger,
     pub(crate) config: Config,
     pub(crate) raw_paths: Vec<PathBuf>,
     pub(crate) shown_paths: Vec<PathBuf>,
@@ -150,6 +151,7 @@ impl OnomeditApp {
         let (sender, receiver) = mpsc::channel();
         Self {
             window: window::WindowSizing::default(),
+            logger: RenameLogger::new(config::log_dir()),
             path_type: config.path_type,
             expand_subdirs: config.expand_subdirs,
             depth: config.subdirs_depth,
@@ -582,6 +584,7 @@ impl OnomeditApp {
             paths.len()
         );
         self.status = language.text("后台线程：正在生成内置编辑计划…").to_owned();
+        let logger = self.logger.clone();
         self.spawn_busy_worker(context, move |_sender, _repaint| {
             let path_strings: Vec<String> = paths
                 .iter()
@@ -626,7 +629,7 @@ impl OnomeditApp {
             fs::write(session.edit_path(), content.as_bytes())
                 .map_err(|error| translate_core_message(&error.to_string(), language))?;
             let outcome = pipeline
-                .finish_plan_outcome(&session)
+                .finish_plan_outcome_with_logger(&session, Some(&logger))
                 .map_err(|error| translate_core_message(&error.to_string(), language))?;
             let (pairs, template_plan) = match outcome {
                 onomedit_core::pipeline::PlanOutcome::Ordinary(pairs) => (pairs, None),
@@ -732,6 +735,7 @@ impl OnomeditApp {
             None
         };
         let initial_shown_paths = self.shown_paths.clone();
+        let logger = self.logger.clone();
 
         self.busy = true;
         onomedit_core::debug_event!(
@@ -861,7 +865,7 @@ impl OnomeditApp {
                 onomedit_core::debug_event!("gui.plan", "editor_done status=ok");
             }
             let outcome = pipeline
-                .finish_plan_outcome(&session)
+                .finish_plan_outcome_with_logger(&session, Some(&logger))
                 .map_err(|error| translate_core_message(&error.to_string(), language))?;
             let (pairs, template_plan) = match outcome {
                 onomedit_core::pipeline::PlanOutcome::Ordinary(pairs) => (pairs, None),
@@ -892,7 +896,6 @@ impl OnomeditApp {
                     pairs.len(),
                     settings.skip_confirmation
                 );
-                let logger = RenameLogger::new(config::log_dir());
                 let result = Renamer::run_checked_with_snapshot(
                     &pairs,
                     Some(logger),
@@ -924,7 +927,7 @@ impl OnomeditApp {
     }
 
     pub(crate) fn execute_confirmation(&mut self, context: &egui::Context) {
-        self.execute_confirmation_with_logger(context, RenameLogger::new(config::log_dir()));
+        self.execute_confirmation_with_logger(context, self.logger.clone());
     }
 
     pub(crate) fn execute_confirmation_with_logger(
@@ -1009,7 +1012,7 @@ impl OnomeditApp {
     }
 
     pub(crate) fn open_history(&mut self) {
-        let logger = RenameLogger::new(config::log_dir());
+        let logger = self.logger.clone();
         self.open_history_from(&logger);
     }
 
@@ -1039,7 +1042,7 @@ impl OnomeditApp {
         if self.busy {
             return;
         }
-        let logger = RenameLogger::new(config::log_dir());
+        let logger = self.logger.clone();
         self.restore_last_from(&logger);
     }
 
@@ -1106,7 +1109,7 @@ impl OnomeditApp {
     }
 
     pub(crate) fn execute_restore(&mut self, context: &egui::Context, snapshot: RestoreSnapshot) {
-        self.execute_restore_with_logger(context, snapshot, RenameLogger::new(config::log_dir()));
+        self.execute_restore_with_logger(context, snapshot, self.logger.clone());
     }
 
     pub(crate) fn execute_restore_with_logger(
@@ -2131,7 +2134,7 @@ impl eframe::App for OnomeditApp {
                     View::Confirm(_) => self.show_confirmation(context, ui, &palette),
                     View::Settings(_) => self.show_settings(context, ui, &palette),
                     View::ClearHistoryConfirm => {
-                        let logger = RenameLogger::new(config::log_dir());
+                        let logger = self.logger.clone();
                         self.show_clear_history_confirmation(ui, &logger, &palette);
                     }
                     View::RestoreConfirm(_) => self.show_restore_confirm(context, ui, &palette),
